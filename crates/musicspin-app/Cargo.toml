@@ -1,0 +1,16 @@
+[package]
+name = "musicspin-app"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "musicspin-nano"
+path = "src/main.rs"
+
+[dependencies]
+musicspin-core = { path = "../musicspin-core" }
+slint = { workspace = true, features = ["unstable-winit-030"] }
+
+[build-dependencies]
+slint-build.workspace = true

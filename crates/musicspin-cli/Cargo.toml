@@ -1,0 +1,14 @@
+[package]
+name = "musicspin-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "music-spin-nano"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+musicspin-core = { path = "../musicspin-core" }
+serde.workspace = true
+serde_json.workspace = true

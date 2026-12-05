@@ -1,0 +1,876 @@
+import { Palette } from "theme.slint";
+import {
+    IconHamburger, IconSettings, IconQueue, IconPlaylist, IconAlbum, IconRadio,
+    IconPlay, IconPause, IconPrev, IconNext, IconShuffle, IconVolume,
+    IconFolder, IconHeart, IconEqualizer, IconAppearance, IconClose, IconMin
+} from "icons.slint";
+
+export struct QueueTrackItem {
+    index-label: string,
+    title: string,
+    artist: string,
+    duration: string,
+    active: bool,
+    dimmed: bool,
+}
+
+component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <color> accent: #e86a3c;
+    callback toggled(bool);
+
+    width: 36px;
+    height: 20px;
+    border-radius: 10px;
+    background: root.checked ? root.accent : Palette.toggle-off;
+
+    Rectangle {
+        x: root.checked ? 18px : 2px;
+        y: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.checked ? #eef0f4 : #8d94a1;
+    }
+
+    TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+component IconButton inherits Rectangle {
+    in property <bool> active: false;
+    in property <color> active-bg: Palette.control-active;
+    callback clicked;
+
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    background: root.active ? root.active-bg : (ta.has-hover ? Palette.control-hover : transparent);
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    @children
+}
+
+export component MainWindow inherits Window {
+    title: "MusicSpinNano";
+    no-frame: true;
+    width: root.queue-open ? 540px : 264px;
+    height: 334px;
+    background: transparent;
+
+    in-out property <bool> dark-theme: true;
+    in-out property <bool> queue-open: true;
+    in-out property <bool> exclusive-mode: false;
+    in-out property <bool> playing: true;
+    in-out property <bool> shuffle: false;
+    in-out property <bool> menu-open: false;
+    in-out property <bool> settings-open: false;
+    in-out property <int> settings-tab: 0; // 0=Appearance, 1=Library, 2=Audio, 3=Equalizer
+    in-out property <int> queue-mode: 0;   // 0=Playlist, 1=Album, 2=Radio
+    in-out property <bool> radio-on-air: false;
+
+    in-out property <color> accent: #e86a3c;
+    in-out property <angle> disc-angle: 0deg;
+    in-out property <string> track-title: "Nightcall";
+    in-out property <string> track-artist: "Kavinsky";
+    in-out property <float> progress: 0.43;
+    in-out property <string> elapsed-text: "1:48";
+    in-out property <string> total-text: "4:18";
+    in-out property <string> queue-header-title: "Midnight Drive";
+    in-out property <string> radio-pool-text: "73 tracks";
+    in-out property <[QueueTrackItem]> queue-tracks: [];
+
+    // Settings state (matched with MusicSpin AppSettings)
+    in-out property <int> speed-index: 0; // 0=16⅔, 1=33⅓, 2=45
+    in-out property <int> spin-scale: 100;
+    in-out property <bool> volume-levelling: false;
+    in-out property <bool> volume-in-db: false;
+    in-out property <bool> watch-library: false;
+    in-out property <bool> eq-enabled: false;
+    in-out property <string> output-device-label: "System default";
+    in-out property <string> folders-summary: "No folders added";
+
+    callback window-close();
+    callback window-minimize();
+    callback window-drag();
+    callback toggle-play();
+    callback prev-track();
+    callback next-track();
+    callback toggle-shuffle();
+    callback toggle-exclusive();
+    callback toggle-queue();
+    callback select-queue-mode(int);
+    callback select-track(int);
+    callback end-radio();
+    callback select-menu-item(string);
+    callback settings-changed();
+    callback rescan-library();
+
+    changed dark-theme => {
+        Palette.dark = root.dark-theme;
+    }
+
+    // Keyboard focus scope (Space = Play/Pause, Escape = close overlays)
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == " " && !root.settings-open) {
+                root.toggle-play();
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                if (root.settings-open) {
+                    root.settings-open = false;
+                    return accept;
+                }
+                if (root.menu-open) {
+                    root.menu-open = false;
+                    return accept;
+                }
+            }
+            return reject;
+        }
+    }
+
+    // Outer portable player chassis
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Palette.chassis-border;
+        clip: true;
+        background: @linear-gradient(180deg, Palette.chassis-top 0%, Palette.chassis-bottom 100%);
+
+        // ───────── TOP BAR (38px) ─────────
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 38px;
+
+            // Drag handle covering top bar behind buttons
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        key-scope.focus();
+                        root.window-drag();
+                    }
+                }
+            }
+
+            // Bottom hairline
+            Rectangle {
+                x: 0; y: 37px; width: parent.width; height: 1px;
+                background: Palette.hairline;
+            }
+
+            // Left cluster: App icon + Hamburger + Settings cog
+            Image {
+                x: 12px;
+                y: 9px;
+                width: 20px;
+                height: 20px;
+                source: @image-url("../../../assets/app-icon.png");
+            }
+
+            IconButton {
+                x: 38px;
+                y: 6px;
+                active: root.menu-open;
+                clicked => {
+                    root.settings-open = false;
+                    root.menu-open = !root.menu-open;
+                }
+                IconHamburger { x: 5px; y: 5px; tint: root.menu-open ? Palette.fg-primary : Palette.icon-default; }
+            }
+
+            IconButton {
+                x: 66px;
+                y: 6px;
+                active: root.settings-open;
+                clicked => {
+                    root.menu-open = false;
+                    root.settings-open = !root.settings-open;
+                }
+                IconSettings { x: 5.5px; y: 5.5px; tint: root.settings-open ? Palette.fg-primary : Palette.icon-default; }
+            }
+
+            // Right cluster: E (Exclusive) + Queue toggle | Minimize + Close
+            IconButton {
+                x: parent.width - 126px;
+                y: 6px;
+                active: root.exclusive-mode;
+                active-bg: root.accent.transparentize(0.84);
+                clicked => { root.toggle-exclusive(); }
+                Text {
+                    text: "E";
+                    color: root.exclusive-mode ? root.accent : Palette.icon-default;
+                    font-size: 11.5px;
+                    font-weight: root.exclusive-mode ? 700 : 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: 100%;
+                    height: 100%;
+                }
+            }
+
+            IconButton {
+                x: parent.width - 96px;
+                y: 6px;
+                active: root.queue-open;
+                clicked => { root.toggle-queue(); }
+                IconQueue { x: 5px; y: 5px; tint: root.queue-open ? Palette.fg-primary : Palette.icon-default; }
+            }
+
+            Rectangle {
+                x: parent.width - 63px;
+                y: 13px;
+                width: 1px;
+                height: 12px;
+                background: Palette.hairline;
+            }
+
+            IconButton {
+                x: parent.width - 56px;
+                y: 7px;
+                width: 22px;
+                height: 24px;
+                clicked => { root.window-minimize(); }
+                IconMin { x: 6px; y: 7px; tint: Palette.fg-muted; }
+            }
+
+            IconButton {
+                x: parent.width - 32px;
+                y: 7px;
+                width: 22px;
+                height: 24px;
+                clicked => { root.window-close(); }
+                IconClose { x: 6px; y: 7px; tint: Palette.fg-muted; }
+            }
+        }
+
+        // ───────── LEFT DECK (264 × 296) ─────────
+        Rectangle {
+            x: 0;
+            y: 38px;
+            width: 264px;
+            height: 296px;
+
+            // Recessed disc well
+            Rectangle {
+                x: 43px;
+                y: 10px;
+                width: 178px;
+                height: 178px;
+                border-radius: 89px;
+                background: #090a0d;
+                border-width: 1px;
+                border-color: #ffffff0c;
+            }
+
+            // Rotating vinyl disc + cover art
+            Rectangle {
+                x: 48px;
+                y: 15px;
+                width: 168px;
+                height: 168px;
+                border-radius: 84px;
+                background: @radial-gradient(circle, #242730 0%, #121419 65%, #0a0b0e 100%);
+                border-width: 1px;
+                border-color: #ffffff18;
+
+                // Fine vinyl grooves
+                Rectangle { x: 6px; y: 6px; width: 156px; height: 156px; border-radius: 78px; border-width: 0.75px; border-color: #ffffff0c; }
+                Rectangle { x: 12px; y: 12px; width: 144px; height: 144px; border-radius: 72px; border-width: 0.75px; border-color: #ffffff0a; }
+                Rectangle { x: 18px; y: 18px; width: 132px; height: 132px; border-radius: 66px; border-width: 0.75px; border-color: #ffffff0c; }
+                Rectangle { x: 24px; y: 24px; width: 120px; height: 120px; border-radius: 60px; border-width: 0.75px; border-color: #ffffff09; }
+
+                // Rotating cover label (clipped circular)
+                Rectangle {
+                    x: 34px;
+                    y: 34px;
+                    width: 100px;
+                    height: 100px;
+                    border-radius: 50px;
+                    clip: true;
+                    border-width: 2px;
+                    border-color: #00000080;
+
+                    Image {
+                        width: 100px;
+                        height: 100px;
+                        source: @image-url("../../../assets/app-icon.png");
+                        transform-rotation: root.disc-angle;
+                        image-fit: cover;
+                    }
+                }
+
+                // Center spindle collar + hole
+                Rectangle {
+                    x: 75px; y: 75px; width: 18px; height: 18px; border-radius: 9px;
+                    background: @linear-gradient(135deg, #3d414c 0%, #1c1e24 100%);
+                    border-width: 1px; border-color: #ffffff30;
+                }
+                Rectangle {
+                    x: 81px; y: 81px; width: 6px; height: 6px; border-radius: 3px;
+                    background: #07080a;
+                }
+            }
+
+            // Minimal track title + artist
+            Text {
+                x: 22px; y: 193px; width: 220px;
+                text: root.track-title;
+                color: Palette.fg-primary;
+                font-size: 13px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                x: 22px; y: 210px; width: 220px;
+                text: root.track-artist;
+                color: Palette.fg-muted;
+                font-size: 11px;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            // Razor-thin progress scrubber
+            Rectangle {
+                x: 22px; y: 228px; width: 220px; height: 22px;
+
+                Rectangle {
+                    x: 0; y: 3px; width: 220px; height: 3px; border-radius: 1.5px;
+                    background: #ffffff18;
+                }
+                Rectangle {
+                    x: 0; y: 3px; width: 220px * root.progress; height: 3px; border-radius: 1.5px;
+                    background: root.accent;
+                }
+                Rectangle {
+                    x: 220px * root.progress - 4px; y: 0.5px; width: 8px; height: 8px; border-radius: 4px;
+                    background: Palette.fg-primary;
+                }
+                Text {
+                    x: 0; y: 9px;
+                    text: root.elapsed-text;
+                    color: Palette.fg-muted;
+                    font-size: 9.5px;
+                }
+                Text {
+                    x: 170px; y: 9px; width: 50px;
+                    text: root.total-text;
+                    color: Palette.fg-muted;
+                    font-size: 9.5px;
+                    horizontal-alignment: right;
+                }
+            }
+
+            // Transport row
+            Rectangle {
+                x: 22px; y: 252px; width: 220px; height: 32px;
+
+                IconButton {
+                    x: 11px; y: 3px;
+                    opacity: root.radio-on-air ? 0.25 : 1.0;
+                    active: root.shuffle && !root.radio-on-air;
+                    clicked => {
+                        if (!root.radio-on-air) {
+                            root.toggle-shuffle();
+                        }
+                    }
+                    IconShuffle {
+                        x: 5.5px; y: 5.5px;
+                        tint: (root.shuffle && !root.radio-on-air) ? root.accent : Palette.fg-muted;
+                    }
+                }
+
+                IconButton {
+                    x: 51px; y: 3px;
+                    clicked => { root.prev-track(); }
+                    IconPrev { x: 5.5px; y: 5.5px; tint: Palette.fg-secondary; }
+                }
+
+                Rectangle {
+                    x: 94px; y: 0; width: 32px; height: 32px; border-radius: 16px;
+                    background: Palette.fg-primary;
+
+                    if root.playing : IconPause { x: 9px; y: 9px; tint: Palette.chassis-bottom; }
+                    if !root.playing : IconPlay { x: 10px; y: 9px; tint: Palette.chassis-bottom; }
+
+                    TouchArea { clicked => { root.toggle-play(); } }
+                }
+
+                IconButton {
+                    x: 143px; y: 3px;
+                    clicked => { root.next-track(); }
+                    IconNext { x: 5.5px; y: 5.5px; tint: Palette.fg-secondary; }
+                }
+
+                IconButton {
+                    x: 183px; y: 3px;
+                    IconVolume { x: 5.5px; y: 5.5px; tint: Palette.icon-default; }
+                }
+            }
+        }
+
+        // ───────── RIGHT QUEUE PANEL (276 × 296) ─────────
+        if root.queue-open : Rectangle {
+            x: 264px;
+            y: 38px;
+            width: 276px;
+            height: 296px;
+            background: Palette.panel-bg;
+
+            // Left hairline divider
+            Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.hairline; }
+
+            // Queue header
+            Rectangle {
+                x: 1px; y: 0; width: 275px; height: 34px;
+
+                Rectangle { x: 0; y: 33px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                Text {
+                    x: 13px; y: 9px; width: 170px;
+                    text: root.queue-header-title;
+                    color: root.radio-on-air ? root.accent : Palette.fg-secondary;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    overflow: elide;
+                }
+
+                // 3 icon-only source tabs: Playlist | Album | Radio (red when Radio active)
+                IconButton {
+                    x: 191px; y: 6px; width: 22px; height: 22px;
+                    active: root.queue-mode == 0 && !root.radio-on-air;
+                    clicked => { root.select-queue-mode(0); }
+                    IconPlaylist { x: 3.5px; y: 3.5px; tint: (root.queue-mode == 0 && !root.radio-on-air) ? Palette.fg-primary : Palette.icon-default; }
+                }
+                IconButton {
+                    x: 217px; y: 6px; width: 22px; height: 22px;
+                    active: root.queue-mode == 1 && !root.radio-on-air;
+                    clicked => { root.select-queue-mode(1); }
+                    IconAlbum { x: 3.5px; y: 3.5px; tint: (root.queue-mode == 1 && !root.radio-on-air) ? Palette.fg-primary : Palette.icon-default; }
+                }
+                IconButton {
+                    x: 243px; y: 6px; width: 22px; height: 22px;
+                    active: root.radio-on-air || root.queue-mode == 2;
+                    active-bg: Palette.radio-active-bg;
+                    clicked => { root.select-queue-mode(2); }
+                    IconRadio {
+                        x: 3.5px; y: 3.5px;
+                        tint: (root.radio-on-air || root.queue-mode == 2) ? Palette.radio-active-fg : Palette.icon-default;
+                    }
+                }
+            }
+
+            // Track list
+            Flickable {
+                x: 8px;
+                y: 40px;
+                width: 260px;
+                height: root.radio-on-air ? 214px : 248px;
+                content-height: root.queue-tracks.length * 34px;
+
+                for track[idx] in root.queue-tracks : Rectangle {
+                    x: 0;
+                    y: idx * 34px;
+                    width: 256px;
+                    height: 32px;
+                    border-radius: 7px;
+                    background: track.active ? Palette.row-active : (row-ta.has-hover ? Palette.control-hover : transparent);
+
+                    row-ta := TouchArea {
+                        clicked => { root.select-track(idx); }
+                    }
+
+                    if track.active : Rectangle {
+                        x: 10px; y: 10px; width: 10px; height: 12px;
+                        Rectangle { x: 0; y: 6px; width: 2px; height: 5px; border-radius: 0.5px; background: root.accent; }
+                        Rectangle { x: 3.5px; y: 1px; width: 2px; height: 10px; border-radius: 0.5px; background: root.accent; }
+                        Rectangle { x: 7px; y: 4px; width: 2px; height: 7px; border-radius: 0.5px; background: root.accent; }
+                    }
+
+                    if !track.active : Text {
+                        x: 10px; y: 9px; width: 18px;
+                        text: track.index-label;
+                        color: Palette.fg-dim;
+                        font-size: 10px;
+                        font-weight: 500;
+                    }
+
+                    Text {
+                        x: 30px; y: 8px; width: 180px;
+                        text: track.title;
+                        color: track.active ? Palette.fg-primary : (track.dimmed ? Palette.fg-muted : Palette.fg-secondary);
+                        font-size: 12px;
+                        font-weight: track.active ? 600 : 400;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        x: 214px; y: 9px; width: 34px;
+                        text: track.duration;
+                        color: track.active ? Palette.fg-muted : Palette.fg-dim;
+                        font-size: 10.5px;
+                        horizontal-alignment: right;
+                    }
+                }
+            }
+
+            // Offline Radio docked footer
+            if root.radio-on-air : Rectangle {
+                x: 1px; y: 260px; width: 275px; height: 36px;
+                background: Palette.panel-footer;
+
+                Rectangle { x: 0; y: 0; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                IconRadio { x: 12px; y: 10.5px; tint: Palette.radio-active-fg; }
+                Text {
+                    x: 32px; y: 11px;
+                    text: root.radio-pool-text;
+                    color: Palette.fg-muted;
+                    font-size: 10.5px;
+                }
+
+                Rectangle {
+                    x: 196px; y: 7px; width: 68px; height: 22px;
+                    border-radius: 6px;
+                    background: Palette.surface-elevated;
+                    border-width: 1px;
+                    border-color: Palette.chassis-border;
+
+                    Text {
+                        text: "End radio";
+                        color: Palette.fg-secondary;
+                        font-size: 10.5px;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: 100%; height: 100%;
+                    }
+                    TouchArea { clicked => { root.end-radio(); } }
+                }
+            }
+        }
+
+        // ───────── HAMBURGER MENU POPOVER ─────────
+        if root.menu-open : Rectangle {
+            x: 0; y: 38px; width: parent.width; height: 296px;
+            background: #06070a66;
+            TouchArea { clicked => { root.menu-open = false; } }
+
+            Rectangle {
+                x: 36px; y: 0; width: 164px; height: 178px;
+                border-radius: 10px;
+                background: Palette.surface-elevated;
+                border-width: 1px;
+                border-color: Palette.chassis-border;
+
+                TouchArea {}
+
+                // Albums
+                Rectangle {
+                    x: 5px; y: 5px; width: 154px; height: 30px; border-radius: 6px;
+                    background: m1.has-hover ? Palette.row-active : transparent;
+                    m1 := TouchArea { clicked => { root.menu-open = false; root.select-menu-item("albums"); } }
+                    IconAlbum { x: 9px; y: 7.5px; tint: Palette.icon-default; }
+                    Text { x: 32px; y: 7px; text: "Albums"; color: Palette.fg-secondary; font-size: 12px; }
+                }
+                // Playlists
+                Rectangle {
+                    x: 5px; y: 37px; width: 154px; height: 30px; border-radius: 6px;
+                    background: m2.has-hover ? Palette.row-active : transparent;
+                    m2 := TouchArea { clicked => { root.menu-open = false; root.select-menu-item("playlists"); } }
+                    IconPlaylist { x: 9px; y: 7.5px; tint: Palette.icon-default; }
+                    Text { x: 32px; y: 7px; text: "Playlists"; color: Palette.fg-secondary; font-size: 12px; }
+                }
+                // Radio
+                Rectangle {
+                    x: 5px; y: 69px; width: 154px; height: 30px; border-radius: 6px;
+                    background: m3.has-hover ? Palette.row-active : transparent;
+                    m3 := TouchArea { clicked => { root.menu-open = false; root.select-menu-item("radio"); } }
+                    IconRadio { x: 9px; y: 7.5px; tint: root.radio-on-air ? Palette.radio-active-fg : Palette.icon-default; }
+                    Text { x: 32px; y: 7px; text: "Radio"; color: Palette.fg-secondary; font-size: 12px; }
+                }
+                Rectangle { x: 9px; y: 104px; width: 146px; height: 1px; background: Palette.hairline; }
+                // Favorites
+                Rectangle {
+                    x: 5px; y: 110px; width: 154px; height: 30px; border-radius: 6px;
+                    background: m4.has-hover ? Palette.row-active : transparent;
+                    m4 := TouchArea { clicked => { root.menu-open = false; root.select-menu-item("favorites"); } }
+                    IconHeart { x: 9px; y: 7.5px; tint: Palette.icon-default; }
+                    Text { x: 32px; y: 7px; text: "Favorites"; color: Palette.fg-secondary; font-size: 12px; }
+                }
+                // Open folder
+                Rectangle {
+                    x: 5px; y: 142px; width: 154px; height: 30px; border-radius: 6px;
+                    background: m5.has-hover ? Palette.row-active : transparent;
+                    m5 := TouchArea { clicked => { root.menu-open = false; root.select-menu-item("open-folder"); } }
+                    IconFolder { x: 9px; y: 7.5px; tint: Palette.icon-default; }
+                    Text { x: 32px; y: 7px; text: "Open folder…"; color: Palette.fg-secondary; font-size: 12px; }
+                }
+            }
+        }
+
+        // ───────── SETTINGS DIALOG (FROM COG) ─────────
+        if root.settings-open : Rectangle {
+            x: 0; y: 38px; width: parent.width; height: 296px;
+            background: #06070a88;
+            TouchArea { clicked => { root.settings-open = false; } }
+
+            Rectangle {
+                width: root.queue-open ? 388px : 244px;
+                height: 240px;
+                x: (parent.width - self.width) / 2;
+                y: 28px;
+                border-radius: 14px;
+                clip: true;
+                background: Palette.surface-elevated;
+                border-width: 1px;
+                border-color: Palette.chassis-border;
+
+                TouchArea {}
+
+                // Left icon rail (Appearance, Library, Audio, Equalizer)
+                Rectangle {
+                    x: 0; y: 0; width: 46px; height: parent.height;
+                    background: Palette.rail-bg;
+                    Rectangle { x: 45px; y: 0; width: 1px; height: parent.height; background: Palette.hairline; }
+
+                    IconButton {
+                        x: 6px; y: 10px; width: 34px; height: 32px;
+                        active: root.settings-tab == 0;
+                        clicked => { root.settings-tab = 0; }
+                        IconAppearance { x: 9.5px; y: 8.5px; tint: root.settings-tab == 0 ? Palette.fg-primary : Palette.icon-default; }
+                    }
+                    IconButton {
+                        x: 6px; y: 46px; width: 34px; height: 32px;
+                        active: root.settings-tab == 1;
+                        clicked => { root.settings-tab = 1; }
+                        IconFolder { x: 9.5px; y: 8.5px; tint: root.settings-tab == 1 ? Palette.fg-primary : Palette.icon-default; }
+                    }
+                    IconButton {
+                        x: 6px; y: 82px; width: 34px; height: 32px;
+                        active: root.settings-tab == 2;
+                        clicked => { root.settings-tab = 2; }
+                        IconVolume { x: 9.5px; y: 8.5px; tint: root.settings-tab == 2 ? Palette.fg-primary : Palette.icon-default; }
+                    }
+                    IconButton {
+                        x: 6px; y: 118px; width: 34px; height: 32px;
+                        active: root.settings-tab == 3;
+                        clicked => { root.settings-tab = 3; }
+                        IconEqualizer { x: 9.5px; y: 8.5px; tint: root.settings-tab == 3 ? Palette.fg-primary : Palette.icon-default; }
+                    }
+                }
+
+                // Right settings body
+                Rectangle {
+                    x: 46px; y: 0; width: parent.width - 46px; height: parent.height;
+
+                    // Header
+                    Rectangle {
+                        x: 0; y: 0; width: parent.width; height: 38px;
+                        Rectangle { x: 0; y: 37px; width: parent.width; height: 1px; background: Palette.hairline; }
+                        Text {
+                            x: 16px; y: 11px;
+                            text: root.settings-tab == 0 ? "Appearance"
+                                : root.settings-tab == 1 ? "Library"
+                                : root.settings-tab == 2 ? "Audio"
+                                : "Equalizer";
+                            color: Palette.fg-primary;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                        }
+                        IconButton {
+                            x: parent.width - 32px; y: 7px; width: 24px; height: 24px;
+                            clicked => { root.settings-open = false; }
+                            IconClose { x: 7px; y: 7px; tint: Palette.fg-muted; }
+                        }
+                    }
+
+                    // TAB 0: Appearance (Theme, Speed, Visual spin)
+                    if root.settings-tab == 0 : Rectangle {
+                        x: 16px; y: 52px; width: parent.width - 32px; height: 170px;
+
+                        // Theme
+                        Text { x: 0; y: 6px; text: "Theme"; color: Palette.fg-secondary; font-size: 12px; }
+                        Rectangle {
+                            x: parent.width - 112px; y: 0; width: 112px; height: 28px;
+                            border-radius: 7px; background: Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+
+                            Rectangle {
+                                x: 3px; y: 3px; width: 52px; height: 22px; border-radius: 5px;
+                                background: root.dark-theme ? Palette.row-active : transparent;
+                                Text { text: "Dark"; color: root.dark-theme ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                TouchArea { clicked => { root.dark-theme = true; root.settings-changed(); } }
+                            }
+                            Rectangle {
+                                x: 57px; y: 3px; width: 52px; height: 22px; border-radius: 5px;
+                                background: !root.dark-theme ? Palette.row-active : transparent;
+                                Text { text: "Light"; color: !root.dark-theme ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                TouchArea { clicked => { root.dark-theme = false; root.settings-changed(); } }
+                            }
+                        }
+
+                        Rectangle { x: 0; y: 42px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                        // Speed (16⅔ | 33⅓ | 45)
+                        Text { x: 0; y: 60px; text: "Speed"; color: Palette.fg-secondary; font-size: 12px; }
+                        Rectangle {
+                            x: parent.width - 134px; y: 54px; width: 134px; height: 28px;
+                            border-radius: 7px; background: Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+
+                            Rectangle {
+                                x: 3px; y: 3px; width: 44px; height: 22px; border-radius: 5px;
+                                background: root.speed-index == 0 ? Palette.row-active : transparent;
+                                Text { text: "16⅔"; color: root.speed-index == 0 ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                TouchArea { clicked => { root.speed-index = 0; root.settings-changed(); } }
+                            }
+                            Rectangle {
+                                x: 49px; y: 3px; width: 44px; height: 22px; border-radius: 5px;
+                                background: root.speed-index == 1 ? Palette.row-active : transparent;
+                                Text { text: "33⅓"; color: root.speed-index == 1 ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                TouchArea { clicked => { root.speed-index = 1; root.settings-changed(); } }
+                            }
+                            Rectangle {
+                                x: 95px; y: 3px; width: 36px; height: 22px; border-radius: 5px;
+                                background: root.speed-index == 2 ? Palette.row-active : transparent;
+                                Text { text: "45"; color: root.speed-index == 2 ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                TouchArea { clicked => { root.speed-index = 2; root.settings-changed(); } }
+                            }
+                        }
+
+                        Rectangle { x: 0; y: 96px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                        // Visual spin
+                        Text { x: 0; y: 114px; text: "Visual spin"; color: Palette.fg-secondary; font-size: 12px; }
+                        Text {
+                            x: parent.width - 40px; y: 114px; width: 40px;
+                            text: root.spin-scale + "%";
+                            color: Palette.fg-muted;
+                            font-size: 11px;
+                            horizontal-alignment: right;
+                        }
+                        Rectangle {
+                            x: parent.width - 144px; y: 120px; width: 96px; height: 3px; border-radius: 1.5px;
+                            background: #ffffff18;
+                            Rectangle {
+                                x: 0; y: 0;
+                                width: 96px * (root.spin-scale - 10) / 90;
+                                height: 3px; border-radius: 1.5px;
+                                background: root.accent;
+                            }
+                        }
+                    }
+
+                    // TAB 1: Library
+                    if root.settings-tab == 1 : Rectangle {
+                        x: 16px; y: 52px; width: parent.width - 32px; height: 170px;
+
+                        Text { x: 0; y: 4px; text: "Music folders"; color: Palette.fg-secondary; font-size: 12px; }
+                        Text { x: 0; y: 24px; width: parent.width - 76px; text: root.folders-summary; color: Palette.fg-muted; font-size: 10.5px; overflow: elide; }
+                        Rectangle {
+                            x: parent.width - 68px; y: 2px; width: 68px; height: 24px;
+                            border-radius: 6px; background: Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+                            Text { text: "Rescan"; color: Palette.fg-secondary; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            TouchArea { clicked => { root.rescan-library(); } }
+                        }
+
+                        Rectangle { x: 0; y: 54px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                        Text { x: 0; y: 68px; text: "Watch folders"; color: Palette.fg-secondary; font-size: 12px; }
+                        ToggleSwitch {
+                            x: parent.width - 36px; y: 66px;
+                            checked <=> root.watch-library;
+                            accent: root.accent;
+                            toggled => { root.settings-changed(); }
+                        }
+                    }
+
+                    // TAB 2: Audio
+                    if root.settings-tab == 2 : Rectangle {
+                        x: 16px; y: 50px; width: parent.width - 32px; height: 175px;
+
+                        Text { x: 0; y: 6px; text: "Output"; color: Palette.fg-secondary; font-size: 12px; }
+                        Rectangle {
+                            x: parent.width - 132px; y: 0; width: 132px; height: 26px;
+                            border-radius: 6px; background: Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+                            Text { x: 10px; y: 6px; width: 112px; text: root.output-device-label; color: Palette.fg-secondary; font-size: 11px; overflow: elide; }
+                        }
+
+                        Rectangle { x: 0; y: 38px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                        Text { x: 0; y: 50px; text: "Exclusive mode"; color: Palette.fg-secondary; font-size: 12px; }
+                        ToggleSwitch {
+                            x: parent.width - 36px; y: 48px;
+                            checked <=> root.exclusive-mode;
+                            accent: root.accent;
+                            toggled => { root.settings-changed(); }
+                        }
+
+                        Rectangle { x: 0; y: 82px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                        Text { x: 0; y: 94px; text: "Volume levelling"; color: Palette.fg-secondary; font-size: 12px; }
+                        ToggleSwitch {
+                            x: parent.width - 36px; y: 92px;
+                            checked <=> root.volume-levelling;
+                            accent: root.accent;
+                            toggled => { root.settings-changed(); }
+                        }
+
+                        Rectangle { x: 0; y: 126px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                        Text { x: 0; y: 138px; text: "Volume in decibels"; color: Palette.fg-secondary; font-size: 12px; }
+                        ToggleSwitch {
+                            x: parent.width - 36px; y: 136px;
+                            checked <=> root.volume-in-db;
+                            accent: root.accent;
+                            toggled => { root.settings-changed(); }
+                        }
+                    }
+
+                    // TAB 3: Equalizer
+                    if root.settings-tab == 3 : Rectangle {
+                        x: 16px; y: 52px; width: parent.width - 32px; height: 170px;
+
+                        Text { x: 0; y: 4px; text: "Equalizer"; color: Palette.fg-secondary; font-size: 12px; }
+                        ToggleSwitch {
+                            x: parent.width - 36px; y: 2px;
+                            checked <=> root.eq-enabled;
+                            accent: root.accent;
+                            toggled => { root.settings-changed(); }
+                        }
+
+                        Rectangle { x: 0; y: 38px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                        Text { x: 0; y: 54px; text: "Preset"; color: Palette.fg-secondary; font-size: 12px; }
+                        Rectangle {
+                            x: parent.width - 92px; y: 48px; width: 92px; height: 26px;
+                            border-radius: 6px; background: Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+                            Text { x: 10px; y: 6px; text: "Flat"; color: Palette.fg-secondary; font-size: 11px; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

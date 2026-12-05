@@ -1,0 +1,480 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use musicspin_core::db::LibraryDb;
+use musicspin_core::paths::DataDirectory;
+use musicspin_core::radio::{RadioFilter, StationsFile, YearRange};
+use musicspin_core::settings::AppSettings;
+use serde::Serialize;
+
+#[derive(Parser)]
+#[command(
+    name = "music-spin-nano",
+    about = "Minimalist offline music player CLI (agent-friendly)"
+)]
+struct Cli {
+    /// Emit machine-readable JSON
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Override data directory (defaults to OS data dir or MUSICSPIN_NANO_DATA_DIR)
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show data paths, library summary, and active settings
+    Status,
+    /// Manage music folders, scans, tracks, and albums
+    Library {
+        #[command(subcommand)]
+        action: LibraryAction,
+    },
+    /// Manage playlists
+    Playlists {
+        #[command(subcommand)]
+        action: PlaylistAction,
+    },
+    /// Manage favorite tracks
+    Favorites {
+        #[command(subcommand)]
+        action: FavoriteAction,
+    },
+    /// Offline library radio filters and saved stations
+    Radio {
+        #[command(subcommand)]
+        action: RadioAction,
+    },
+    /// Read or update MusicSpin-compatible settings.json
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum LibraryAction {
+    Folders,
+    Add { path: PathBuf },
+    Remove { target: String },
+    Scan,
+    Tracks {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Albums,
+}
+
+#[derive(Subcommand)]
+enum PlaylistAction {
+    List,
+    Create { name: String },
+}
+
+#[derive(Subcommand)]
+enum FavoriteAction {
+    List,
+    Toggle { track_id: String },
+}
+
+#[derive(Args, Clone)]
+struct RadioFilterArgs {
+    #[arg(long)]
+    genre: Vec<String>,
+    #[arg(long)]
+    artist: Vec<String>,
+    #[arg(long)]
+    album: Vec<String>,
+    #[arg(long)]
+    format: Vec<String>,
+    #[arg(long)]
+    years: Vec<String>,
+    #[arg(long)]
+    search: Vec<String>,
+    #[arg(long)]
+    hires: bool,
+    #[arg(long)]
+    favorites: bool,
+    #[arg(long = "exclude-genre")]
+    exclude_genre: Vec<String>,
+    #[arg(long = "exclude-artist")]
+    exclude_artist: Vec<String>,
+    #[arg(long = "exclude-search")]
+    exclude_search: Vec<String>,
+}
+
+impl RadioFilterArgs {
+    fn to_filter(&self) -> musicspin_core::Result<RadioFilter> {
+        let years = if self.years.is_empty() {
+            None
+        } else {
+            Some(
+                self.years
+                    .iter()
+                    .map(|y| YearRange::parse(y))
+                    .collect::<musicspin_core::Result<Vec<_>>>()?,
+            )
+        };
+        Ok(RadioFilter {
+            genres: non_empty(&self.genre),
+            artists: non_empty(&self.artist),
+            albums: non_empty(&self.album),
+            formats: non_empty(&self.format),
+            years,
+            searches: non_empty(&self.search),
+            hi_res: self.hires,
+            favorites: self.favorites,
+            prefer_favorites: false,
+            exclude_genres: non_empty(&self.exclude_genre),
+            exclude_artists: non_empty(&self.exclude_artist),
+            exclude_searches: non_empty(&self.exclude_search),
+            ..Default::default()
+        })
+    }
+}
+
+fn non_empty(list: &[String]) -> Option<Vec<String>> {
+    if list.is_empty() {
+        None
+    } else {
+        Some(list.to_vec())
+    }
+}
+
+#[derive(Subcommand)]
+enum RadioAction {
+    /// Preview matching offline tracks for a filter
+    Pool {
+        #[command(flatten)]
+        filter: RadioFilterArgs,
+    },
+    /// List saved and recent stations from stations.json
+    Stations,
+    /// Save a station into stations.json
+    Save {
+        name: String,
+        #[arg(long)]
+        replace: bool,
+        #[command(flatten)]
+        filter: RadioFilterArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum SettingsAction {
+    Show,
+    Set {
+        #[arg(long)]
+        theme: Option<String>,
+        #[arg(long)]
+        speed: Option<f64>,
+        #[arg(long)]
+        spin_scale: Option<f64>,
+        #[arg(long)]
+        exclusive: Option<bool>,
+        #[arg(long)]
+        normalization: Option<String>,
+        #[arg(long)]
+        volume_db: Option<bool>,
+        #[arg(long)]
+        watch_library: Option<bool>,
+        #[arg(long)]
+        output_device: Option<String>,
+    },
+}
+
+#[derive(Serialize)]
+struct StatusOutput {
+    data_dir: String,
+    library_db: String,
+    settings_file: String,
+    stations_file: String,
+    stats: musicspin_core::db::LibraryStats,
+    settings: AppSettings,
+}
+
+#[derive(Serialize)]
+struct RadioPoolOutput {
+    description: String,
+    track_count: usize,
+    tracks: Vec<musicspin_core::db::TrackRecord>,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(err) = run(&cli) {
+        if cli.json {
+            let payload = serde_json::json!({ "error": err.to_string() });
+            eprintln!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        } else {
+            eprintln!("error: {err}");
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: &Cli) -> musicspin_core::Result<()> {
+    let dir = DataDirectory::resolve(cli.data_dir.clone());
+    dir.ensure_exists()?;
+    let db = LibraryDb::open(&dir.library_db())?;
+
+    match &cli.command {
+        Command::Status => {
+            let settings = AppSettings::load(&dir.settings_file())?;
+            let stats = db.stats()?;
+            let out = StatusOutput {
+                data_dir: dir.root().display().to_string(),
+                library_db: dir.library_db().display().to_string(),
+                settings_file: dir.settings_file().display().to_string(),
+                stations_file: dir.stations_file().display().to_string(),
+                stats,
+                settings,
+            };
+            if cli.json {
+                print_json(&out)?;
+            } else {
+                println!("Data dir:  {}", out.data_dir);
+                println!(
+                    "Library:   {} folders · {} tracks · {} albums · {} playlists · {} favorites",
+                    out.stats.folders,
+                    out.stats.tracks,
+                    out.stats.albums,
+                    out.stats.playlists,
+                    out.stats.favorites
+                );
+                println!(
+                    "Settings:  theme={} speed={}rpm spin={} exclusive={}",
+                    out.settings.theme,
+                    out.settings.record_speed_rpm,
+                    out.settings.spin_scale,
+                    out.settings.exclusive_mode
+                );
+            }
+        }
+        Command::Library { action } => match action {
+            LibraryAction::Folders => {
+                let folders = db.list_folders()?;
+                if cli.json {
+                    print_json(&folders)?;
+                } else if folders.is_empty() {
+                    println!("No folders configured.");
+                } else {
+                    for f in folders {
+                        println!("{}  ({} tracks)  [{}]", f.path, f.track_count, f.id);
+                    }
+                }
+            }
+            LibraryAction::Add { path } => {
+                let record = db.add_folder(path)?;
+                if cli.json {
+                    print_json(&record)?;
+                } else {
+                    println!("Added folder: {} [{}]", record.path, record.id);
+                }
+            }
+            LibraryAction::Remove { target } => {
+                let removed = db.remove_folder(target)?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "removed": removed }))?;
+                } else {
+                    println!("{}", if removed { "Removed." } else { "Not found." });
+                }
+            }
+            LibraryAction::Scan => {
+                let report = db.scan_all_folders()?;
+                if cli.json {
+                    print_json(&report)?;
+                } else {
+                    println!(
+                        "Scanned {} folders: +{} added, ~{} updated, -{} removed",
+                        report.folders_scanned,
+                        report.tracks_added,
+                        report.tracks_updated,
+                        report.tracks_removed
+                    );
+                }
+            }
+            LibraryAction::Tracks { limit } => {
+                let tracks = db.list_tracks(*limit)?;
+                if cli.json {
+                    print_json(&tracks)?;
+                } else {
+                    for t in tracks {
+                        println!("{} — {} [{}]", t.artist, t.title, t.format);
+                    }
+                }
+            }
+            LibraryAction::Albums => {
+                let albums = db.list_albums()?;
+                if cli.json {
+                    print_json(&albums)?;
+                } else {
+                    for a in albums {
+                        println!("{} — {} ({} tracks)", a.album_artist, a.title, a.track_count);
+                    }
+                }
+            }
+        },
+        Command::Playlists { action } => match action {
+            PlaylistAction::List => {
+                let list = db.list_playlists()?;
+                if cli.json {
+                    print_json(&list)?;
+                } else {
+                    for p in list {
+                        println!("{} ({} tracks) [{}]", p.name, p.track_count, p.id);
+                    }
+                }
+            }
+            PlaylistAction::Create { name } => {
+                let created = db.create_playlist(name)?;
+                if cli.json {
+                    print_json(&created)?;
+                } else {
+                    println!("Created playlist '{}' [{}]", created.name, created.id);
+                }
+            }
+        },
+        Command::Favorites { action } => match action {
+            FavoriteAction::List => {
+                let mut ids: Vec<String> = db.list_favorite_ids()?.into_iter().collect();
+                ids.sort();
+                if cli.json {
+                    print_json(&ids)?;
+                } else {
+                    for id in ids {
+                        println!("{id}");
+                    }
+                }
+            }
+            FavoriteAction::Toggle { track_id } => {
+                let is_fav = db.toggle_favorite(track_id)?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "track_id": track_id, "favorite": is_fav }))?;
+                } else {
+                    println!("favorite={is_fav}");
+                }
+            }
+        },
+        Command::Radio { action } => match action {
+            RadioAction::Pool { filter } => {
+                let f = filter.to_filter()?;
+                let tracks = db.radio_pool(&f)?;
+                let out = RadioPoolOutput {
+                    description: f.describe(),
+                    track_count: tracks.len(),
+                    tracks,
+                };
+                if cli.json {
+                    print_json(&out)?;
+                } else {
+                    println!("{} ({} tracks)", out.description, out.track_count);
+                    for t in out.tracks.iter().take(20) {
+                        println!("  {} — {}", t.artist, t.title);
+                    }
+                }
+            }
+            RadioAction::Stations => {
+                let stations = StationsFile::load(&dir.stations_file())?;
+                if cli.json {
+                    print_json(&stations)?;
+                } else {
+                    println!("Saved ({}):", stations.saved.len());
+                    for s in &stations.saved {
+                        println!("  {} — {}", s.name, s.filter.describe());
+                    }
+                    println!("Recent ({}):", stations.recent.len());
+                    for r in &stations.recent {
+                        println!("  {}", r.filter.describe());
+                    }
+                }
+            }
+            RadioAction::Save {
+                name,
+                replace,
+                filter,
+            } => {
+                let f = filter.to_filter()?;
+                let mut stations = StationsFile::load(&dir.stations_file())?;
+                stations.save_station(name.clone(), f.clone(), *replace)?;
+                stations.save(&dir.stations_file())?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "name": name,
+                        "description": f.describe(),
+                    }))?;
+                } else {
+                    println!("Saved station '{name}': {}", f.describe());
+                }
+            }
+        },
+        Command::Settings { action } => match action {
+            SettingsAction::Show => {
+                let settings = AppSettings::load(&dir.settings_file())?;
+                if cli.json {
+                    print_json(&settings)?;
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&settings)?);
+                }
+            }
+            SettingsAction::Set {
+                theme,
+                speed,
+                spin_scale,
+                exclusive,
+                normalization,
+                volume_db,
+                watch_library,
+                output_device,
+            } => {
+                let mut settings = AppSettings::load(&dir.settings_file())?;
+                if let Some(t) = theme {
+                    settings.theme = t.clone();
+                }
+                if let Some(s) = speed {
+                    settings.record_speed_rpm = *s;
+                }
+                if let Some(sc) = spin_scale {
+                    settings.spin_scale = sc.clamp(10.0, 100.0);
+                }
+                if let Some(ex) = exclusive {
+                    settings.exclusive_mode = *ex;
+                }
+                if let Some(norm) = normalization {
+                    settings.normalization = norm.clone();
+                }
+                if let Some(vdb) = volume_db {
+                    settings.volume_in_decibels = *vdb;
+                }
+                if let Some(w) = watch_library {
+                    settings.watch_library = *w;
+                }
+                if let Some(dev) = output_device {
+                    settings.output_device = if dev.is_empty() || dev.eq_ignore_ascii_case("default")
+                    {
+                        None
+                    } else {
+                        Some(dev.clone())
+                    };
+                }
+                settings.save(&dir.settings_file())?;
+                if cli.json {
+                    print_json(&settings)?;
+                } else {
+                    println!("Settings updated.");
+                }
+            }
+        },
+    }
+
+    Ok(())
+}
+
+fn print_json<T: Serialize>(value: &T) -> musicspin_core::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}

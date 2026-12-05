@@ -1,0 +1,94 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::Result;
+
+pub const DEFAULT_RECORD_SPEED_RPM: f64 = 16.667;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct AppSettings {
+    pub schema_version: u32,
+    pub output_device: Option<String>,
+    pub exclusive_mode: bool,
+    pub volume: f64,
+    pub watch_library: bool,
+    pub repeat: String,
+    pub shuffle: bool,
+    pub playback_buffer_ms: u32,
+    pub tray_icon: bool,
+    pub gapless: bool,
+    pub normalization: String,
+    pub normalization_target_lufs: f64,
+    pub normalization_preamp_db: f64,
+    pub theme: String,
+    pub volume_in_decibels: bool,
+    pub record_speed_rpm: f64,
+    pub spin_scale: f64,
+    pub equalizer_enabled: bool,
+    pub equalizer_gains: Option<Vec<f64>>,
+    pub equalizer_preamp_db: f64,
+    pub equalizer_preset: Option<String>,
+    pub equalizer_presets: Option<BTreeMap<String, Vec<f64>>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            output_device: None,
+            exclusive_mode: false,
+            volume: 1.0,
+            watch_library: false,
+            repeat: "off".to_string(),
+            shuffle: false,
+            playback_buffer_ms: 2000,
+            tray_icon: true,
+            gapless: true,
+            normalization: "off".to_string(),
+            normalization_target_lufs: -18.0,
+            normalization_preamp_db: 0.0,
+            theme: "dark".to_string(),
+            volume_in_decibels: false,
+            record_speed_rpm: DEFAULT_RECORD_SPEED_RPM,
+            spin_scale: 100.0,
+            equalizer_enabled: false,
+            equalizer_gains: None,
+            equalizer_preamp_db: 0.0,
+            equalizer_preset: Some("flat".to_string()),
+            equalizer_presets: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let settings = serde_json::from_str(&raw)?;
+        Ok(settings)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(self)?;
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn is_dark(&self) -> bool {
+        !self.theme.eq_ignore_ascii_case("light")
+    }
+}

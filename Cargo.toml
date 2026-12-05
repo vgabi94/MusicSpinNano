@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/musicspin-core",
+    "crates/musicspin-cli",
+    "crates/musicspin-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = "1"
+slint-build = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v7"] }
+walkdir = "2"
