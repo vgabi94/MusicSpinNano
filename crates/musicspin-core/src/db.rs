@@ -1051,4 +1051,346 @@ mod tests {
         assert!(db.toggle_favorite("track-1").unwrap());
         assert!(!db.toggle_favorite("track-1").unwrap());
     }
+
+    #[test]
+    fn add_folder_is_idempotent_and_remove_folder_cascades_tracks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let music_dir = tmp.path().join("lib");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        crate::tags::test_helpers::write_test_wav(&music_dir.join("a.wav"), 44_100, 16, 2, 4_410);
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        let f1 = db.add_folder(&music_dir).unwrap();
+        let f2 = db.add_folder(&music_dir).unwrap();
+        assert_eq!(f1.id, f2.id);
+        assert_eq!(db.list_folders().unwrap().len(), 1);
+
+        db.scan_all_folders().unwrap();
+        assert_eq!(db.list_tracks(10).unwrap().len(), 1);
+
+        // Remove by ID cascades tracks
+        assert!(db.remove_folder(&f1.id).unwrap());
+        assert!(db.list_folders().unwrap().is_empty());
+        assert!(db.list_tracks(10).unwrap().is_empty());
+        assert!(!db.remove_folder(&f1.id).unwrap());
+
+        // Re-add, scan, then remove by path cascades tracks too
+        db.add_folder(&music_dir).unwrap();
+        db.scan_all_folders().unwrap();
+        assert_eq!(db.list_tracks(10).unwrap().len(), 1);
+        assert!(db.remove_folder(music_dir.to_str().unwrap()).unwrap());
+        assert!(db.list_tracks(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rescan_updates_modified_file_preserving_track_id_and_ignores_non_audio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Artist").join("Album");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wav = dir.join("song.wav");
+        crate::tags::test_helpers::write_test_wav(&wav, 44_100, 16, 2, 22_050);
+        std::fs::write(dir.join("notes.txt"), b"liner notes").unwrap();
+        std::fs::write(dir.join("cover.jpg"), b"not scanned as audio").unwrap();
+        std::fs::write(dir.join("album.nfo"), b"info").unwrap();
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.add_folder(tmp.path()).unwrap();
+
+        let r1 = db.scan_all_folders().unwrap();
+        assert_eq!(r1.tracks_added, 1);
+        assert_eq!(r1.tracks_updated, 0);
+        assert_eq!(r1.issues_recorded, 0);
+
+        let before = db.list_tracks(10).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].is_hi_res);
+        let original_id = before[0].id.clone();
+
+        // Replace with a larger 96 kHz / 24-bit file at the same path
+        crate::tags::test_helpers::write_test_wav(&wav, 96_000, 24, 2, 48_000);
+        let r2 = db.scan_all_folders().unwrap();
+        assert_eq!(r2.tracks_added, 0);
+        assert_eq!(r2.tracks_updated, 1);
+        assert_eq!(r2.tracks_removed, 0);
+        assert_eq!(r2.issues_recorded, 0);
+
+        let after = db.list_tracks(10).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, original_id);
+        assert_eq!(after[0].sample_rate, 96_000);
+        assert_eq!(after[0].bits_per_sample, Some(24));
+        assert!(after[0].is_hi_res);
+    }
+
+    #[test]
+    fn scan_multiple_folders_is_isolated_per_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder_a = tmp.path().join("folder_a");
+        let folder_b = tmp.path().join("folder_b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+
+        let file_a = folder_a.join("a.wav");
+        let file_b = folder_b.join("b.wav");
+        crate::tags::test_helpers::write_test_wav(&file_a, 44_100, 16, 2, 4_410);
+        crate::tags::test_helpers::write_test_wav(&file_b, 44_100, 16, 2, 4_410);
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.add_folder(&folder_a).unwrap();
+        db.add_folder(&folder_b).unwrap();
+
+        let r1 = db.scan_all_folders().unwrap();
+        assert_eq!(r1.folders_scanned, 2);
+        assert_eq!(r1.tracks_added, 2);
+
+        std::fs::remove_file(&file_a).unwrap();
+        let r2 = db.scan_all_folders().unwrap();
+        assert_eq!(r2.tracks_removed, 1);
+        let remaining = db.list_tracks(10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].title, "b");
+
+        let folders = db.list_folders().unwrap();
+        assert_eq!(folders.iter().find(|f| f.path.ends_with("folder_a")).unwrap().track_count, 0);
+        assert_eq!(folders.iter().find(|f| f.path.ends_with("folder_b")).unwrap().track_count, 1);
+    }
+
+    #[test]
+    fn list_albums_aggregates_and_list_album_tracks_sorts_by_disc_track_title() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let folder = db.add_folder(Path::new("/music")).unwrap();
+        let aid = album_key("Pink Floyd", "The Wall");
+
+        let mk = |id: &str, title: &str, disc: Option<i32>, num: Option<i32>, dur: f64, hi_res: bool| TrackRecord {
+            id: id.into(),
+            path: format!("/music/{id}.flac"),
+            path_key: format!("/music/{id}.flac"),
+            folder_id: folder.id.clone(),
+            title: title.into(),
+            artist: "Pink Floyd".into(),
+            album_artist: "Pink Floyd".into(),
+            album: "The Wall".into(),
+            album_id: aid.clone(),
+            track_number: num,
+            disc_number: disc,
+            year: Some(1979),
+            genre: Some("Rock".into()),
+            duration_seconds: dur,
+            format: "flac".into(),
+            sample_rate: if hi_res { 96_000 } else { 44_100 },
+            bits_per_sample: Some(if hi_res { 24 } else { 16 }),
+            bitrate_kbps: Some(900),
+            channels: 2,
+            is_lossless: true,
+            is_hi_res: hi_res,
+            has_embedded_cover: false,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            size_bytes: 100,
+            modified_utc: 1,
+        };
+
+        db.upsert_track(&mk("d2t1", "Hey You", Some(2), Some(1), 280.0, true)).unwrap();
+        db.upsert_track(&mk("d1t2", "The Thin Ice", Some(1), Some(2), 147.0, false)).unwrap();
+        db.upsert_track(&mk("d1t1", "In the Flesh?", Some(1), Some(1), 199.0, false)).unwrap();
+
+        let albums = db.list_albums().unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].track_count, 3);
+        assert!((albums[0].duration_seconds - 626.0).abs() < 0.01);
+        assert!(albums[0].is_hi_res);
+        assert_eq!(albums[0].year, Some(1979));
+
+        let ordered: Vec<String> = db
+            .list_album_tracks(&aid)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ordered, vec!["d1t1", "d1t2", "d2t1"]);
+        assert!(db.list_album_tracks("unknown::album").unwrap().is_empty());
+    }
+
+    #[test]
+    fn find_track_by_id_path_and_limit() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let folder = db.add_folder(Path::new("/music")).unwrap();
+        for (id, title) in [("id-a", "Alpha"), ("id-b", "Beta"), ("id-c", "Gamma")] {
+            let p = format!("/Music/{title}.flac");
+            let t = TrackRecord {
+                id: id.into(),
+                path: p.clone(),
+                path_key: path_key(&p),
+                folder_id: folder.id.clone(),
+                title: title.into(),
+                artist: "Artist".into(),
+                album_artist: "Artist".into(),
+                album: "Album".into(),
+                album_id: album_key("Artist", "Album"),
+                track_number: None,
+                disc_number: None,
+                year: None,
+                genre: None,
+                duration_seconds: 100.0,
+                format: "flac".into(),
+                sample_rate: 44_100,
+                bits_per_sample: Some(16),
+                bitrate_kbps: None,
+                channels: 2,
+                is_lossless: true,
+                is_hi_res: false,
+                has_embedded_cover: false,
+                replaygain_track_gain: None,
+                replaygain_track_peak: None,
+                replaygain_album_gain: None,
+                replaygain_album_peak: None,
+                size_bytes: 10,
+                modified_utc: 1,
+            };
+            db.upsert_track(&t).unwrap();
+        }
+
+        assert_eq!(db.list_tracks(2).unwrap().len(), 2);
+        assert_eq!(db.find_track("id-b").unwrap().unwrap().title, "Beta");
+        assert_eq!(db.find_track("/Music/Alpha.flac").unwrap().unwrap().id, "id-a");
+        if cfg!(windows) {
+            assert_eq!(db.find_track("/music/alpha.flac").unwrap().unwrap().id, "id-a");
+        }
+        assert!(db.find_track("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn radio_pool_full_filter_matrix_and_exclude_precedence() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        let folder = db.add_folder(Path::new("/music")).unwrap();
+
+        let mk = |id: &str, artist: &str, album: &str, genre: &str, year: i32, fmt: &str, hi_res: bool| TrackRecord {
+            id: id.into(),
+            path: format!("/music/{id}.{fmt}"),
+            path_key: format!("/music/{id}.{fmt}"),
+            folder_id: folder.id.clone(),
+            title: format!("Title {id}"),
+            artist: artist.into(),
+            album_artist: artist.into(),
+            album: album.into(),
+            album_id: album_key(artist, album),
+            track_number: Some(1),
+            disc_number: Some(1),
+            year: Some(year),
+            genre: Some(genre.into()),
+            duration_seconds: 200.0,
+            format: fmt.into(),
+            sample_rate: if hi_res { 96_000 } else { 44_100 },
+            bits_per_sample: Some(if hi_res { 24 } else { 16 }),
+            bitrate_kbps: Some(900),
+            channels: 2,
+            is_lossless: fmt == "flac",
+            is_hi_res: hi_res,
+            has_embedded_cover: false,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            size_bytes: 100,
+            modified_utc: 1,
+        };
+
+        db.upsert_track(&mk("t1", "Miles Davis", "Kind of Blue", "Jazz; Modal", 1959, "flac", true)).unwrap();
+        db.upsert_track(&mk("t2", "Bill Evans", "Waltz for Debby", "Jazz / Acoustic", 1961, "mp3", false)).unwrap();
+        db.upsert_track(&mk("t3", "Brian Eno", "Music for Airports", "Ambient | Electronic", 1978, "flac", false)).unwrap();
+        db.toggle_favorite("t2").unwrap();
+
+        // Empty filter = whole library
+        assert_eq!(db.radio_pool(&RadioFilter::default()).unwrap().len(), 3);
+
+        // Multi-genre delimiter splitting (case-insensitive)
+        let pool = db.radio_pool(&RadioFilter {
+            genres: Some(vec!["modal".into(), "electronic".into()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(pool.len(), 2);
+
+        // Hi-Res only
+        let pool = db.radio_pool(&RadioFilter { hi_res: true, ..Default::default() }).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].id, "t1");
+
+        // Favorites only
+        let pool = db.radio_pool(&RadioFilter { favorites: true, ..Default::default() }).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].id, "t2");
+
+        // Artist + Album + Format filters
+        let pool = db.radio_pool(&RadioFilter {
+            artists: Some(vec!["brian eno".into()]),
+            albums: Some(vec!["Music for Airports".into()]),
+            formats: Some(vec!["FLAC".into()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].id, "t3");
+
+        // Exclude always overrides include
+        let pool = db.radio_pool(&RadioFilter {
+            genres: Some(vec!["Jazz".into()]),
+            exclude_artists: Some(vec!["Miles Davis".into()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].id, "t2");
+
+        // Exclude genres, formats, years, albums
+        let pool = db.radio_pool(&RadioFilter {
+            exclude_genres: Some(vec!["Ambient".into()]),
+            exclude_formats: Some(vec!["mp3".into()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].id, "t1");
+
+        let pool = db.radio_pool(&RadioFilter {
+            exclude_years: Some(vec![YearRange { from: 1950, to: 1970 }]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].id, "t3");
+
+        let pool = db.radio_pool(&RadioFilter {
+            exclude_albums: Some(vec!["Kind of Blue".into(), "Waltz for Debby".into()]),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].id, "t3");
+    }
+
+    #[test]
+    fn database_persists_across_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("library.db");
+        let music_dir = tmp.path().join("music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        crate::tags::test_helpers::write_test_wav(&music_dir.join("song.wav"), 44_100, 16, 2, 4_410);
+
+        let track_id = {
+            let db = LibraryDb::open(&db_path).unwrap();
+            db.add_folder(&music_dir).unwrap();
+            db.scan_all_folders().unwrap();
+            db.create_playlist("Favorites Mix").unwrap();
+            let id = db.list_tracks(10).unwrap()[0].id.clone();
+            db.toggle_favorite(&id).unwrap();
+            id
+        };
+
+        let reopened = LibraryDb::open(&db_path).unwrap();
+        let stats = reopened.stats().unwrap();
+        assert_eq!(stats.folders, 1);
+        assert_eq!(stats.tracks, 1);
+        assert_eq!(stats.albums, 1);
+        assert_eq!(stats.playlists, 1);
+        assert_eq!(stats.favorites, 1);
+        assert!(reopened.list_favorite_ids().unwrap().contains(&track_id));
+    }
 }
