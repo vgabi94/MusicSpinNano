@@ -1,8 +1,11 @@
+pub mod accent;
+pub mod covers;
 pub mod db;
 pub mod paths;
 pub mod queue;
 pub mod radio;
 pub mod settings;
+pub mod tags;
 
 use thiserror::Error;
 

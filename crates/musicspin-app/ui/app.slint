@@ -78,6 +78,8 @@ export component MainWindow inherits Window {
 
     in-out property <color> accent: #e86a3c;
     in-out property <angle> disc-angle: 0deg;
+    in-out property <bool> has-cover: false;
+    in-out property <image> cover-image: @image-url("../../../assets/app-icon.png");
     in-out property <string> track-title: "Nightcall";
     in-out property <string> track-artist: "Kavinsky";
     in-out property <float> progress: 0.43;
@@ -111,6 +113,7 @@ export component MainWindow inherits Window {
     callback end-radio();
     callback select-menu-item(string);
     callback settings-changed();
+    callback add-folder();
     callback rescan-library();
 
     changed dark-theme => {
@@ -310,7 +313,7 @@ export component MainWindow inherits Window {
                     Image {
                         width: 100px;
                         height: 100px;
-                        source: @image-url("../../../assets/app-icon.png");
+                        source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
                         transform-rotation: root.disc-angle;
                         image-fit: cover;
                     }
@@ -784,9 +787,16 @@ export component MainWindow inherits Window {
                         x: 16px; y: 52px; width: parent.width - 32px; height: 170px;
 
                         Text { x: 0; y: 4px; text: "Music folders"; color: Palette.fg-secondary; font-size: 12px; }
-                        Text { x: 0; y: 24px; width: parent.width - 76px; text: root.folders-summary; color: Palette.fg-muted; font-size: 10.5px; overflow: elide; }
+                        Text { x: 0; y: 24px; width: parent.width - 148px; text: root.folders-summary; color: Palette.fg-muted; font-size: 10.5px; overflow: elide; }
                         Rectangle {
-                            x: parent.width - 68px; y: 2px; width: 68px; height: 24px;
+                            x: parent.width - 140px; y: 2px; width: 72px; height: 24px;
+                            border-radius: 6px; background: Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+                            Text { text: "Add folder"; color: Palette.fg-secondary; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            TouchArea { clicked => { root.add-folder(); } }
+                        }
+                        Rectangle {
+                            x: parent.width - 62px; y: 2px; width: 62px; height: 24px;
                             border-radius: 6px; background: Palette.control-well;
                             border-width: 1px; border-color: Palette.hairline;
                             Text { text: "Rescan"; color: Palette.fg-secondary; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }

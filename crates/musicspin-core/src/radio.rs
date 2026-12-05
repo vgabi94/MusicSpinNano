@@ -263,3 +263,47 @@ impl StationsFile {
         self.recent.truncate(RECENT_STATION_LIMIT);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn year_range_parse_happy_and_unhappy() {
+        assert_eq!(YearRange::parse("1959").unwrap(), YearRange { from: 1959, to: 1959 });
+        let sixties = YearRange::parse("1960-1969").unwrap();
+        assert_eq!(sixties.label(), "1960s");
+        assert!(sixties.contains(Some(1965)));
+        assert!(!sixties.contains(Some(1970)));
+        assert!(!sixties.contains(None));
+
+        assert!(YearRange::parse("1970-1960").is_err());
+        assert!(YearRange::parse("abc").is_err());
+        assert!(YearRange::parse("10000").is_err());
+        assert!(YearRange::parse("").is_err());
+    }
+
+    #[test]
+    fn station_save_replace_and_recent_cap() {
+        let mut file = StationsFile::default();
+        let filter = RadioFilter {
+            genres: Some(vec!["Jazz".into()]),
+            ..Default::default()
+        };
+
+        assert!(file.save_station("   ".into(), filter.clone(), false).is_err());
+        file.save_station("Jazz Night".into(), filter.clone(), false).unwrap();
+        assert!(file.save_station("jazz night".into(), filter.clone(), false).is_err());
+        file.save_station("Jazz Night".into(), filter.clone(), true).unwrap();
+        assert_eq!(file.saved.len(), 1);
+
+        for i in 0..10 {
+            file.record_recent(RadioFilter {
+                genres: Some(vec![format!("Genre{i}")]),
+                ..Default::default()
+            });
+        }
+        assert_eq!(file.recent.len(), RECENT_STATION_LIMIT);
+        assert_eq!(file.recent[0].filter.describe(), "Genre9");
+    }
+}

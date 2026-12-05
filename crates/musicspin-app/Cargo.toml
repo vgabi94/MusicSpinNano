@@ -9,8 +9,19 @@ name = "musicspin-nano"
 path = "src/main.rs"
 
 [dependencies]
+image.workspace = true
 musicspin-core = { path = "../musicspin-core" }
-slint = { workspace = true, features = ["unstable-winit-030"] }
+rfd.workspace = true
+slint = { workspace = true, default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-skia",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+    "system-tray",
+    "unstable-winit-030",
+] }
 
 [build-dependencies]
 slint-build.workspace = true

@@ -1,14 +1,27 @@
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use musicspin_core::db::LibraryDb;
+use musicspin_core::accent::{AccentPalette, Rgb};
+use musicspin_core::covers;
+use musicspin_core::db::{LibraryDb, TrackRecord};
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::settings::AppSettings;
 use slint::winit_030::WinitWindowAccessor;
-use slint::{Color, LogicalSize, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{
+    Color, Image, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
+    TimerMode, VecModel,
+};
 
 slint::include_modules!();
+
+struct AppState {
+    tracks: Vec<TrackRecord>,
+    current_index: usize,
+    current_accent: AccentPalette,
+    covers_dir: PathBuf,
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = DataDirectory::resolve(None);
@@ -16,11 +29,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings_path = data_dir.settings_file();
     let settings = Rc::new(RefCell::new(AppSettings::load(&settings_path)?));
     let db = Rc::new(RefCell::new(LibraryDb::open(&data_dir.library_db())?));
+    let state = Rc::new(RefCell::new(AppState {
+        tracks: Vec::new(),
+        current_index: 0,
+        current_accent: AccentPalette::default(),
+        covers_dir: data_dir.covers_dir(),
+    }));
 
     let window = MainWindow::new()?;
     apply_settings_to_ui(&window, &settings.borrow());
     refresh_library_summary(&window, &db.borrow());
-    load_queue_items(&window, &db.borrow(), false);
+    reload_queue(&window, &db.borrow(), &mut state.borrow_mut(), false);
 
     // Disc rotation timer (the only animation Nano runs)
     let spin_timer = Timer::default();
@@ -79,6 +98,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_select_track(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let idx = idx.max(0) as usize;
+            if idx < st.tracks.len() {
+                st.current_index = idx;
+                sync_active_track(&win, &mut st, win.get_radio_on_air());
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_prev_track(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            if st.tracks.is_empty() {
+                return;
+            }
+            st.current_index = if st.current_index == 0 {
+                st.tracks.len() - 1
+            } else {
+                st.current_index - 1
+            };
+            sync_active_track(&win, &mut st, win.get_radio_on_air());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_next_track(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            if st.tracks.is_empty() {
+                return;
+            }
+            st.current_index = (st.current_index + 1) % st.tracks.len();
+            sync_active_track(&win, &mut st, win.get_radio_on_air());
+        });
+    }
+    {
+        let weak = window.as_weak();
         let settings = Rc::clone(&settings);
         let path = settings_path.clone();
         window.on_toggle_shuffle(move || {
@@ -117,35 +179,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
+        let state = Rc::clone(&state);
         window.on_select_queue_mode(move |mode| {
             if let Some(win) = weak.upgrade() {
                 win.set_queue_mode(mode);
                 let is_radio = mode == 2;
                 win.set_radio_on_air(is_radio);
-                if is_radio {
-                    win.set_accent(Color::from_rgb_u8(212, 162, 78));
-                } else {
-                    win.set_accent(Color::from_rgb_u8(232, 106, 60));
-                }
-                load_queue_items(&win, &db.borrow(), is_radio);
+                reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), is_radio);
             }
         });
     }
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
+        let state = Rc::clone(&state);
         window.on_end_radio(move || {
             if let Some(win) = weak.upgrade() {
                 win.set_radio_on_air(false);
                 win.set_queue_mode(0);
-                win.set_accent(Color::from_rgb_u8(232, 106, 60));
-                load_queue_items(&win, &db.borrow(), false);
+                reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), false);
             }
         });
     }
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
+        let state = Rc::clone(&state);
         window.on_select_menu_item(move |item| {
             if let Some(win) = weak.upgrade() {
                 match item.as_str() {
@@ -154,25 +213,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         win.window().set_size(LogicalSize::new(540.0, 334.0));
                         win.set_queue_mode(1);
                         win.set_radio_on_air(false);
-                        load_queue_items(&win, &db.borrow(), false);
+                        reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), false);
                     }
                     "playlists" | "favorites" => {
                         win.set_queue_open(true);
                         win.window().set_size(LogicalSize::new(540.0, 334.0));
                         win.set_queue_mode(0);
                         win.set_radio_on_air(false);
-                        load_queue_items(&win, &db.borrow(), false);
+                        reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), false);
                     }
                     "radio" => {
                         win.set_queue_open(true);
                         win.window().set_size(LogicalSize::new(540.0, 334.0));
                         win.set_queue_mode(2);
                         win.set_radio_on_air(true);
-                        load_queue_items(&win, &db.borrow(), true);
+                        reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), true);
                     }
                     "open-folder" => {
-                        win.set_settings_tab(1);
-                        win.set_settings_open(true);
+                        pick_and_scan_folder(&win, &db.borrow(), &mut state.borrow_mut());
                     }
                     _ => {}
                 }
@@ -181,7 +239,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let state = Rc::clone(&state);
+        window.on_add_folder(move || {
+            if let Some(win) = weak.upgrade() {
+                pick_and_scan_folder(&win, &db.borrow(), &mut state.borrow_mut());
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
         let settings = Rc::clone(&settings);
+        let state = Rc::clone(&state);
         let path = settings_path.clone();
         window.on_settings_changed(move || {
             let Some(win) = weak.upgrade() else { return };
@@ -199,22 +268,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.watch_library = win.get_watch_library();
             s.equalizer_enabled = win.get_eq_enabled();
             let _ = s.save(&path);
+
+            let palette = state.borrow().current_accent;
+            apply_accent_to_ui(&win, palette);
         });
     }
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
+        let state = Rc::clone(&state);
         window.on_rescan_library(move || {
             if let Some(win) = weak.upgrade() {
                 let _ = db.borrow().scan_all_folders();
                 refresh_library_summary(&win, &db.borrow());
-                load_queue_items(&win, &db.borrow(), win.get_radio_on_air());
+                reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), win.get_radio_on_air());
             }
         });
     }
 
     window.run()?;
     Ok(())
+}
+
+fn pick_and_scan_folder(win: &MainWindow, db: &LibraryDb, state: &mut AppState) {
+    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+        if db.add_folder(&folder).is_ok() {
+            let _ = db.scan_all_folders();
+            refresh_library_summary(win, db);
+            reload_queue(win, db, state, win.get_radio_on_air());
+        }
+    }
 }
 
 fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
@@ -249,38 +332,35 @@ fn refresh_library_summary(win: &MainWindow, db: &LibraryDb) {
     }
 }
 
-fn load_queue_items(win: &MainWindow, db: &LibraryDb, radio: bool) {
-    if let Ok(tracks) = db.list_tracks(50) {
+fn reload_queue(win: &MainWindow, db: &LibraryDb, state: &mut AppState, radio: bool) {
+    if let Ok(tracks) = db.list_tracks(200) {
         if !tracks.is_empty() {
-            let items: Vec<QueueTrackItem> = tracks
-                .iter()
-                .enumerate()
-                .map(|(i, t)| QueueTrackItem {
-                    index_label: SharedString::from(format!("{:02}", i + 1)),
-                    title: SharedString::from(t.title.as_str()),
-                    artist: SharedString::from(t.artist.as_str()),
-                    duration: SharedString::from(format_duration(t.duration_seconds)),
-                    active: i == 0,
-                    dimmed: radio && i > 0,
-                })
-                .collect();
-            win.set_track_title(SharedString::from(tracks[0].title.as_str()));
-            win.set_track_artist(SharedString::from(tracks[0].artist.as_str()));
+            state.tracks = tracks;
+            if state.current_index >= state.tracks.len() {
+                state.current_index = 0;
+            }
             win.set_queue_header_title(SharedString::from(if radio {
                 "Whole library"
             } else {
-                "Library"
+                &state.tracks[state.current_index].album
             }));
-            win.set_radio_pool_text(SharedString::from(format!("{} tracks", tracks.len())));
-            win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
+            win.set_radio_pool_text(SharedString::from(format!("{} tracks", state.tracks.len())));
+            sync_active_track(win, state, radio);
             return;
         }
     }
 
-    // Starter preview items when the library is empty so the skin renders cleanly on first launch
+    state.tracks.clear();
+    state.current_index = 0;
+    state.current_accent = AccentPalette::default();
+    win.set_has_cover(false);
+    apply_accent_to_ui(win, state.current_accent);
+
+    // Starter preview items when no music folder has been added yet
     let items = if radio {
         win.set_track_title("Blue in Green".into());
         win.set_track_artist("Miles Davis".into());
+        win.set_total_text("5:27".into());
         win.set_queue_header_title("Whole library".into());
         win.set_radio_pool_text("0 tracks (add folder)".into());
         vec![
@@ -292,6 +372,7 @@ fn load_queue_items(win: &MainWindow, db: &LibraryDb, radio: bool) {
     } else {
         win.set_track_title("Nightcall".into());
         win.set_track_artist("Kavinsky".into());
+        win.set_total_text("4:18".into());
         win.set_queue_header_title("Queue".into());
         vec![
             sample("01", "Prelude", "Kavinsky", "1:54", false, false),
@@ -303,7 +384,72 @@ fn load_queue_items(win: &MainWindow, db: &LibraryDb, radio: bool) {
     win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
 }
 
-fn sample(idx: &str, title: &str, artist: &str, dur: &str, active: bool, dimmed: bool) -> QueueTrackItem {
+fn sync_active_track(win: &MainWindow, state: &mut AppState, radio: bool) {
+    let Some(active) = state.tracks.get(state.current_index).cloned() else {
+        return;
+    };
+
+    win.set_track_title(SharedString::from(active.title.as_str()));
+    win.set_track_artist(SharedString::from(active.artist.as_str()));
+    win.set_elapsed_text("0:00".into());
+    win.set_total_text(SharedString::from(format_duration(active.duration_seconds)));
+    win.set_progress(0.0);
+    if !radio {
+        win.set_queue_header_title(SharedString::from(active.album.as_str()));
+    }
+
+    match covers::load_or_cache_cover(&state.covers_dir, &active.album_id, Path::new(&active.path))
+    {
+        Ok(Some(decoded)) => {
+            let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                &decoded.rgba,
+                decoded.width,
+                decoded.height,
+            );
+            win.set_cover_image(Image::from_rgba8(buffer));
+            win.set_has_cover(true);
+            state.current_accent = decoded.accent;
+        }
+        _ => {
+            win.set_has_cover(false);
+            state.current_accent = AccentPalette::default();
+        }
+    }
+    apply_accent_to_ui(win, state.current_accent);
+
+    let items: Vec<QueueTrackItem> = state
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| QueueTrackItem {
+            index_label: SharedString::from(format!("{:02}", i + 1)),
+            title: SharedString::from(t.title.as_str()),
+            artist: SharedString::from(t.artist.as_str()),
+            duration: SharedString::from(format_duration(t.duration_seconds)),
+            active: i == state.current_index,
+            dimmed: radio && i > state.current_index,
+        })
+        .collect();
+    win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
+}
+
+fn apply_accent_to_ui(win: &MainWindow, palette: AccentPalette) {
+    let rgb: Rgb = if win.get_dark_theme() {
+        palette.dark
+    } else {
+        palette.light
+    };
+    win.set_accent(Color::from_rgb_u8(rgb.r, rgb.g, rgb.b));
+}
+
+fn sample(
+    idx: &str,
+    title: &str,
+    artist: &str,
+    dur: &str,
+    active: bool,
+    dimmed: bool,
+) -> QueueTrackItem {
     QueueTrackItem {
         index_label: idx.into(),
         title: title.into(),

@@ -8,6 +8,7 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::radio::RadioFilter;
+use crate::tags;
 use crate::{Error, Result};
 
 pub const SCHEMA_VERSION: i32 = 1;
@@ -44,8 +45,15 @@ pub struct TrackRecord {
     pub format: String,
     pub sample_rate: i32,
     pub bits_per_sample: Option<i32>,
+    pub bitrate_kbps: Option<i32>,
+    pub channels: i32,
     pub is_lossless: bool,
     pub is_hi_res: bool,
+    pub has_embedded_cover: bool,
+    pub replaygain_track_gain: Option<f64>,
+    pub replaygain_track_peak: Option<f64>,
+    pub replaygain_album_gain: Option<f64>,
+    pub replaygain_album_peak: Option<f64>,
     pub size_bytes: i64,
     pub modified_utc: i64,
 }
@@ -70,6 +78,15 @@ pub struct PlaylistSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanIssueRecord {
+    pub id: String,
+    pub path: String,
+    pub kind: String,
+    pub message: String,
+    pub at_utc: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryStats {
     pub folders: i64,
     pub tracks: i64,
@@ -84,11 +101,18 @@ pub struct ScanReport {
     pub tracks_added: usize,
     pub tracks_updated: usize,
     pub tracks_removed: usize,
+    pub issues_recorded: usize,
 }
 
 pub struct LibraryDb {
     conn: Connection,
 }
+
+const TRACK_COLUMNS: &str = "id, path, path_key, folder_id, title, artist, album_artist, album, album_id,
+    track_number, disc_number, year, genre, duration_seconds, format, sample_rate,
+    bits_per_sample, bitrate_kbps, channels, is_lossless, is_hi_res, has_embedded_cover,
+    replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
+    size_bytes, modified_utc";
 
 impl LibraryDb {
     pub fn open(path: &Path) -> Result<Self> {
@@ -147,8 +171,15 @@ impl LibraryDb {
                     format TEXT NOT NULL DEFAULT '',
                     sample_rate INTEGER NOT NULL DEFAULT 44100,
                     bits_per_sample INTEGER,
+                    bitrate_kbps INTEGER,
+                    channels INTEGER NOT NULL DEFAULT 2,
                     is_lossless INTEGER NOT NULL DEFAULT 0,
                     is_hi_res INTEGER NOT NULL DEFAULT 0,
+                    has_embedded_cover INTEGER NOT NULL DEFAULT 0,
+                    replaygain_track_gain REAL,
+                    replaygain_track_peak REAL,
+                    replaygain_album_gain REAL,
+                    replaygain_album_peak REAL,
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     modified_utc INTEGER NOT NULL DEFAULT 0
                 );
@@ -269,11 +300,15 @@ impl LibraryDb {
             "INSERT INTO tracks (
                 id, path, path_key, folder_id, title, artist, album_artist, album, album_id,
                 track_number, disc_number, year, genre, duration_seconds, format, sample_rate,
-                bits_per_sample, is_lossless, is_hi_res, size_bytes, modified_utc
+                bits_per_sample, bitrate_kbps, channels, is_lossless, is_hi_res, has_embedded_cover,
+                replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,
+                size_bytes, modified_utc
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20, ?21
+                ?17, ?18, ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26,
+                ?27, ?28
             )
             ON CONFLICT(path_key) DO UPDATE SET
                 path = excluded.path,
@@ -291,8 +326,15 @@ impl LibraryDb {
                 format = excluded.format,
                 sample_rate = excluded.sample_rate,
                 bits_per_sample = excluded.bits_per_sample,
+                bitrate_kbps = excluded.bitrate_kbps,
+                channels = excluded.channels,
                 is_lossless = excluded.is_lossless,
                 is_hi_res = excluded.is_hi_res,
+                has_embedded_cover = excluded.has_embedded_cover,
+                replaygain_track_gain = excluded.replaygain_track_gain,
+                replaygain_track_peak = excluded.replaygain_track_peak,
+                replaygain_album_gain = excluded.replaygain_album_gain,
+                replaygain_album_peak = excluded.replaygain_album_peak,
                 size_bytes = excluded.size_bytes,
                 modified_utc = excluded.modified_utc",
             params![
@@ -313,8 +355,15 @@ impl LibraryDb {
                 track.format,
                 track.sample_rate,
                 track.bits_per_sample,
+                track.bitrate_kbps,
+                track.channels,
                 i32::from(track.is_lossless),
                 i32::from(track.is_hi_res),
+                i32::from(track.has_embedded_cover),
+                track.replaygain_track_gain,
+                track.replaygain_track_peak,
+                track.replaygain_album_gain,
+                track.replaygain_album_peak,
                 track.size_bytes,
                 track.modified_utc,
             ],
@@ -324,16 +373,21 @@ impl LibraryDb {
 
     pub fn scan_all_folders(&self) -> Result<ScanReport> {
         let folders = self.list_folders()?;
+        self.conn.execute("DELETE FROM scan_issues", [])?;
+
         let mut report = ScanReport {
             folders_scanned: 0,
             tracks_added: 0,
             tracks_updated: 0,
             tracks_removed: 0,
+            issues_recorded: 0,
         };
 
         for folder in folders {
             let root = Path::new(&folder.path);
             if !root.exists() {
+                self.record_scan_issue(&folder.path, "folder_missing", "folder does not exist")?;
+                report.issues_recorded += 1;
                 continue;
             }
             report.folders_scanned += 1;
@@ -353,10 +407,12 @@ impl LibraryDb {
                     continue;
                 }
                 let path_str = normalize_path(entry.path());
-                let path_key = path_key(&path_str);
-                seen_keys.insert(path_key.clone());
+                let key = path_key(&path_str);
+                seen_keys.insert(key.clone());
 
                 let Ok(meta) = entry.metadata() else {
+                    self.record_scan_issue(&path_str, "unreadable", "could not read file metadata")?;
+                    report.issues_recorded += 1;
                     continue;
                 };
                 let size_bytes = meta.len() as i64;
@@ -371,69 +427,67 @@ impl LibraryDb {
                     .conn
                     .query_row(
                         "SELECT id, size_bytes, modified_utc FROM tracks WHERE path_key = ?1",
-                        params![path_key],
+                        params![key],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
 
-                if let Some((_, old_size, old_mtime)) = &existing {
+                let is_update = if let Some((_, old_size, old_mtime)) = &existing {
                     if *old_size == size_bytes && *old_mtime == modified_utc {
                         continue;
                     }
+                    true
+                } else {
+                    false
+                };
+
+                let track_id = existing
+                    .map(|(id, _, _)| id)
+                    .unwrap_or_else(|| Uuid::now_v7().to_string());
+
+                let record = match tags::read_track_metadata(entry.path()) {
+                    Ok(m) => TrackRecord {
+                        id: track_id,
+                        path: path_str,
+                        path_key: key,
+                        folder_id: folder.id.clone(),
+                        title: m.title,
+                        artist: m.artist,
+                        album_id: album_key(&m.album_artist, &m.album),
+                        album_artist: m.album_artist,
+                        album: m.album,
+                        track_number: m.track_number,
+                        disc_number: m.disc_number,
+                        year: m.year,
+                        genre: m.genre,
+                        duration_seconds: m.duration_seconds,
+                        format: m.format,
+                        sample_rate: m.sample_rate,
+                        bits_per_sample: m.bits_per_sample,
+                        bitrate_kbps: m.bitrate_kbps,
+                        channels: m.channels,
+                        is_lossless: m.is_lossless,
+                        is_hi_res: m.is_hi_res,
+                        has_embedded_cover: m.has_embedded_cover,
+                        replaygain_track_gain: m.replaygain_track_gain,
+                        replaygain_track_peak: m.replaygain_track_peak,
+                        replaygain_album_gain: m.replaygain_album_gain,
+                        replaygain_album_peak: m.replaygain_album_peak,
+                        size_bytes,
+                        modified_utc,
+                    },
+                    Err(reason) => {
+                        self.record_scan_issue(&path_str, "unreadable", &reason)?;
+                        report.issues_recorded += 1;
+                        continue;
+                    }
+                };
+                self.upsert_track(&record)?;
+                if is_update {
                     report.tracks_updated += 1;
                 } else {
                     report.tracks_added += 1;
                 }
-
-                let title = entry
-                    .path()
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Unknown")
-                    .to_string();
-                let album = entry
-                    .path()
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Unknown Album")
-                    .to_string();
-                let artist = entry
-                    .path()
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Unknown Artist")
-                    .to_string();
-                let is_lossless = matches!(ext.as_str(), "flac" | "wav" | "aiff" | "aif" | "wv" | "alac" | "dsf" | "dff");
-
-                let record = TrackRecord {
-                    id: existing
-                        .map(|(id, _, _)| id)
-                        .unwrap_or_else(|| Uuid::now_v7().to_string()),
-                    path: path_str,
-                    path_key,
-                    folder_id: folder.id.clone(),
-                    title,
-                    artist: artist.clone(),
-                    album_artist: artist.clone(),
-                    album: album.clone(),
-                    album_id: album_key(&artist, &album),
-                    track_number: None,
-                    disc_number: None,
-                    year: None,
-                    genre: None,
-                    duration_seconds: 0.0,
-                    format: ext,
-                    sample_rate: 44100,
-                    bits_per_sample: None,
-                    is_lossless,
-                    is_hi_res: false,
-                    size_bytes,
-                    modified_utc,
-                };
-                self.upsert_track(&record)?;
             }
 
             let mut stmt = self
@@ -464,16 +518,64 @@ impl LibraryDb {
         Ok(report)
     }
 
-    pub fn list_tracks(&self, limit: usize) -> Result<Vec<TrackRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, path_key, folder_id, title, artist, album_artist, album, album_id,
-                    track_number, disc_number, year, genre, duration_seconds, format, sample_rate,
-                    bits_per_sample, is_lossless, is_hi_res, size_bytes, modified_utc
-             FROM tracks
-             ORDER BY album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE
-             LIMIT ?1",
+    fn record_scan_issue(&self, path: &str, kind: &str, message: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO scan_issues (id, path, kind, message, at_utc) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                Uuid::now_v7().to_string(),
+                path,
+                kind,
+                message,
+                Utc::now().timestamp()
+            ],
         )?;
+        Ok(())
+    }
+
+    pub fn list_scan_issues(&self) -> Result<Vec<ScanIssueRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, path, kind, message, at_utc FROM scan_issues ORDER BY at_utc DESC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ScanIssueRecord {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                kind: r.get(2)?,
+                message: r.get(3)?,
+                at_utc: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn find_track(&self, id_or_path: &str) -> Result<Option<TrackRecord>> {
+        let normalized = path_key(&normalize_path(Path::new(id_or_path)));
+        let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = ?1 OR path_key = ?2 LIMIT 1");
+        self.conn
+            .query_row(&sql, params![id_or_path, normalized], map_track)
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn list_tracks(&self, limit: usize) -> Result<Vec<TrackRecord>> {
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks
+             ORDER BY album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE
+             LIMIT ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], map_track)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_album_tracks(&self, album_id: &str) -> Result<Vec<TrackRecord>> {
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks
+             WHERE album_id = ?1
+             ORDER BY disc_number, track_number, title COLLATE NOCASE"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![album_id], map_track)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -630,10 +732,17 @@ fn map_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
         format: r.get(14)?,
         sample_rate: r.get(15)?,
         bits_per_sample: r.get(16)?,
-        is_lossless: r.get::<_, i32>(17)? != 0,
-        is_hi_res: r.get::<_, i32>(18)? != 0,
-        size_bytes: r.get(19)?,
-        modified_utc: r.get(20)?,
+        bitrate_kbps: r.get(17)?,
+        channels: r.get(18)?,
+        is_lossless: r.get::<_, i32>(19)? != 0,
+        is_hi_res: r.get::<_, i32>(20)? != 0,
+        has_embedded_cover: r.get::<_, i32>(21)? != 0,
+        replaygain_track_gain: r.get(22)?,
+        replaygain_track_peak: r.get(23)?,
+        replaygain_album_gain: r.get(24)?,
+        replaygain_album_peak: r.get(25)?,
+        size_bytes: r.get(26)?,
+        modified_utc: r.get(27)?,
     })
 }
 
@@ -773,7 +882,11 @@ pub fn path_key(path: &str) -> String {
 }
 
 pub fn album_key(album_artist: &str, album: &str) -> String {
-    format!("{}::{}", album_artist.trim().to_lowercase(), album.trim().to_lowercase())
+    format!(
+        "{}::{}",
+        album_artist.trim().to_lowercase(),
+        album.trim().to_lowercase()
+    )
 }
 
 #[cfg(test)]
@@ -805,8 +918,15 @@ mod tests {
                 format: format.into(),
                 sample_rate: if hi_res { 96000 } else { 44100 },
                 bits_per_sample: Some(if hi_res { 24 } else { 16 }),
+                bitrate_kbps: Some(900),
+                channels: 2,
                 is_lossless: format == "flac",
                 is_hi_res: hi_res,
+                has_embedded_cover: false,
+                replaygain_track_gain: None,
+                replaygain_track_peak: None,
+                replaygain_album_gain: None,
+                replaygain_album_peak: None,
                 size_bytes: 1024,
                 modified_utc: 1,
             }
@@ -830,5 +950,105 @@ mod tests {
         let pool = db.radio_pool(&filter).unwrap();
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].id, "t1");
+    }
+
+    #[test]
+    fn scan_adds_skips_unchanged_removes_deleted_and_records_corrupt_issues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let album_dir = tmp.path().join("Artist").join("Album");
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        let good = album_dir.join("01 - Good.wav");
+        crate::tags::test_helpers::write_test_wav(&good, 44_100, 16, 2, 22_050);
+        let bad = album_dir.join("02 - Broken.flac");
+        std::fs::write(&bad, b"garbage flac data").unwrap();
+
+        let db = LibraryDb::open(&tmp.path().join("library.db")).unwrap();
+        db.add_folder(tmp.path()).unwrap();
+
+        let r1 = db.scan_all_folders().unwrap();
+        assert_eq!(r1.folders_scanned, 1);
+        assert_eq!(r1.tracks_added, 1);
+        assert_eq!(r1.issues_recorded, 1);
+        assert_eq!(db.list_tracks(10).unwrap().len(), 1);
+        assert_eq!(db.list_scan_issues().unwrap()[0].kind, "unreadable");
+
+        // Second scan skips unchanged valid file
+        std::fs::remove_file(&bad).unwrap();
+        let r2 = db.scan_all_folders().unwrap();
+        assert_eq!(r2.tracks_added, 0);
+        assert_eq!(r2.tracks_updated, 0);
+        assert_eq!(r2.issues_recorded, 0);
+
+        // Removing the valid file deletes it from DB
+        std::fs::remove_file(&good).unwrap();
+        let r3 = db.scan_all_folders().unwrap();
+        assert_eq!(r3.tracks_removed, 1);
+        assert!(db.list_tracks(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_folder_is_recorded_as_scan_issue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vanished = tmp.path().join("vanished");
+        std::fs::create_dir_all(&vanished).unwrap();
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.add_folder(&vanished).unwrap();
+        std::fs::remove_dir_all(&vanished).unwrap();
+
+        let report = db.scan_all_folders().unwrap();
+        assert_eq!(report.folders_scanned, 0);
+        assert_eq!(report.issues_recorded, 1);
+        assert_eq!(db.list_scan_issues().unwrap()[0].kind, "folder_missing");
+    }
+
+    #[test]
+    fn playlists_and_favorites_happy_and_unhappy_paths() {
+        let db = LibraryDb::open_in_memory().unwrap();
+        assert!(db.create_playlist("   ").is_err());
+        let pl = db.create_playlist("Late Night").unwrap();
+        assert_eq!(pl.name, "Late Night");
+        assert!(db.create_playlist("late night").is_err());
+
+        // Toggling favorite on missing track errors
+        assert!(matches!(
+            db.toggle_favorite("nonexistent-id"),
+            Err(Error::NotFound(_))
+        ));
+
+        let folder = db.add_folder(Path::new("/music")).unwrap();
+        let track = TrackRecord {
+            id: "track-1".into(),
+            path: "/music/a.flac".into(),
+            path_key: "/music/a.flac".into(),
+            folder_id: folder.id,
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album_artist: "Artist".into(),
+            album: "Album".into(),
+            album_id: album_key("Artist", "Album"),
+            track_number: Some(1),
+            disc_number: Some(1),
+            year: Some(2020),
+            genre: Some("Electronic".into()),
+            duration_seconds: 180.0,
+            format: "flac".into(),
+            sample_rate: 44100,
+            bits_per_sample: Some(16),
+            bitrate_kbps: Some(800),
+            channels: 2,
+            is_lossless: true,
+            is_hi_res: false,
+            has_embedded_cover: false,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            size_bytes: 500,
+            modified_utc: 1,
+        };
+        db.upsert_track(&track).unwrap();
+        assert!(db.toggle_favorite("track-1").unwrap());
+        assert!(!db.toggle_favorite("track-1").unwrap());
     }
 }

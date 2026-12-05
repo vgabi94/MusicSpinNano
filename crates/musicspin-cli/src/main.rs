@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use musicspin_core::covers;
 use musicspin_core::db::LibraryDb;
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::radio::{RadioFilter, StationsFile, YearRange};
@@ -62,6 +63,11 @@ enum LibraryAction {
     Add { path: PathBuf },
     Remove { target: String },
     Scan,
+    Issues,
+    Cover {
+        /// Track ID or audio file path
+        target: String,
+    },
     Tracks {
         #[arg(long, default_value_t = 50)]
         limit: usize,
@@ -290,12 +296,58 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                     print_json(&report)?;
                 } else {
                     println!(
-                        "Scanned {} folders: +{} added, ~{} updated, -{} removed",
+                        "Scanned {} folders: +{} added, ~{} updated, -{} removed ({} issues)",
                         report.folders_scanned,
                         report.tracks_added,
                         report.tracks_updated,
-                        report.tracks_removed
+                        report.tracks_removed,
+                        report.issues_recorded
                     );
+                }
+            }
+            LibraryAction::Issues => {
+                let issues = db.list_scan_issues()?;
+                if cli.json {
+                    print_json(&issues)?;
+                } else if issues.is_empty() {
+                    println!("No scan issues.");
+                } else {
+                    for issue in issues {
+                        println!("[{}] {} — {}", issue.kind, issue.path, issue.message);
+                    }
+                }
+            }
+            LibraryAction::Cover { target } => {
+                let (album_key, track_path) = if let Some(track) = db.find_track(target)? {
+                    (track.album_id, PathBuf::from(track.path))
+                } else {
+                    let p = PathBuf::from(target);
+                    (target.to_lowercase(), p)
+                };
+                let cover = covers::load_or_cache_cover(&dir.covers_dir(), &album_key, &track_path)?;
+                if cli.json {
+                    if let Some(c) = cover {
+                        print_json(&serde_json::json!({
+                            "found": true,
+                            "cache_path": c.cache_path,
+                            "width": c.width,
+                            "height": c.height,
+                            "accent_dark": c.accent.dark.to_hex(),
+                            "accent_light": c.accent.light.to_hex(),
+                            "accent_base": c.accent.base.to_hex(),
+                        }))?;
+                    } else {
+                        print_json(&serde_json::json!({ "found": false }))?;
+                    }
+                } else if let Some(c) = cover {
+                    println!(
+                        "{}  (dark={} light={})",
+                        c.cache_path.display(),
+                        c.accent.dark.to_hex(),
+                        c.accent.light.to_hex()
+                    );
+                } else {
+                    println!("No cover found.");
                 }
             }
             LibraryAction::Tracks { limit } => {
@@ -304,7 +356,11 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                     print_json(&tracks)?;
                 } else {
                     for t in tracks {
-                        println!("{} — {} [{}]", t.artist, t.title, t.format);
+                        let hires = if t.is_hi_res { " HI-RES" } else { "" };
+                        println!(
+                            "{} — {} ({}) [{} {}Hz{}]",
+                            t.artist, t.title, t.album, t.format, t.sample_rate, hires
+                        );
                     }
                 }
             }

@@ -48,4 +48,8 @@ impl DataDirectory {
     pub fn stations_file(&self) -> PathBuf {
         self.root.join("stations.json")
     }
+
+    pub fn covers_dir(&self) -> PathBuf {
+        self.root.join("covers")
+    }
 }

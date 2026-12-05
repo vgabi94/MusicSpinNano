@@ -92,3 +92,49 @@ impl AppSettings {
         !self.theme.eq_ignore_ascii_case("light")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_unknown_musicspin_desktop_fields_on_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{
+                "SchemaVersion": 1,
+                "Theme": "light",
+                "ExclusiveMode": true,
+                "TurntableDesign": "walnut",
+                "ShelfTilt": 62.0
+            }"#,
+        )
+        .unwrap();
+
+        let mut loaded = AppSettings::load(&file).unwrap();
+        assert!(!loaded.is_dark());
+        assert!(loaded.exclusive_mode);
+        assert_eq!(loaded.extra.get("TurntableDesign"), Some(&Value::from("walnut")));
+
+        loaded.spin_scale = 50.0;
+        loaded.save(&file).unwrap();
+
+        let reloaded = AppSettings::load(&file).unwrap();
+        assert_eq!(reloaded.spin_scale, 50.0);
+        assert_eq!(reloaded.extra.get("TurntableDesign"), Some(&Value::from("walnut")));
+        assert_eq!(reloaded.extra.get("ShelfTilt"), Some(&Value::from(62.0)));
+    }
+
+    #[test]
+    fn missing_file_returns_default_and_corrupt_json_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist.json");
+        assert_eq!(AppSettings::load(&missing).unwrap(), AppSettings::default());
+
+        let bad = tmp.path().join("bad.json");
+        std::fs::write(&bad, "{ not valid json").unwrap();
+        assert!(AppSettings::load(&bad).is_err());
+    }
+}
