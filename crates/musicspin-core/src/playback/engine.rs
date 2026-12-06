@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -21,6 +21,11 @@ use crate::{Error, Result};
 
 const RING_SECONDS: usize = 2;
 const PREV_RESTART_THRESHOLD_SECS: f64 = 3.0;
+const DECLICK_MS: u32 = 5;
+const CONSUMER_IDLE: usize = 2;
+const FADE_NONE: u8 = 0;
+const FADE_OUT_REQUESTED: u8 = 1;
+const FADE_OUT_DONE: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkippedTrack {
@@ -175,7 +180,13 @@ struct TrackBoundary {
 struct TimelineBookkeeping {
     boundaries: VecDeque<TrackBoundary>,
     pending_reopen: Option<usize>,
-    skipped: Vec<SkippedTrack>,
+}
+
+impl TimelineBookkeeping {
+    fn clear(&mut self) {
+        self.boundaries.clear();
+        self.pending_reopen = None;
+    }
 }
 
 /// Commands delivered from the control thread to the live decode thread so seeking and
@@ -194,74 +205,250 @@ enum DecodeCmd {
     Stop,
 }
 
-/// Interleaved PCM ring buffer guarded by a short-lived lock (matching MusicSpin's `PlaybackBuffer`).
-/// Audio callbacks use bounded `try_lock` (never blocking); seek/retarget flushes synchronously
-/// in O(1) so fresh post-seek audio is ready before the very next hardware audio interrupt.
+/// Lock-free single-producer single-consumer (SPSC) PCM ring buffer.
+/// Stores `f32` samples as `AtomicU32` bit patterns so the real-time audio callback
+/// never acquires a mutex, never spins on a lock, and never suffers priority inversion.
 struct PcmRing {
-    buf: Vec<f32>,
-    read: usize,
-    write: usize,
-    len: usize,
+    buf: Box<[AtomicU32]>,
+    read: AtomicUsize,
+    write: AtomicUsize,
 }
 
 impl PcmRing {
     fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let buf = (0..cap)
+            .map(|_| AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            buf: vec![0.0; capacity.max(1)],
-            read: 0,
-            write: 0,
-            len: 0,
+            buf,
+            read: AtomicUsize::new(0),
+            write: AtomicUsize::new(0),
         }
     }
 
-    fn clear(&mut self) {
-        self.read = 0;
-        self.write = 0;
-        self.len = 0;
+    fn clear(&self) {
+        self.read.store(0, Ordering::Release);
+        self.write.store(0, Ordering::Release);
     }
 
+    #[cfg(test)]
     fn vacant(&self) -> usize {
-        self.buf.len() - self.len
+        let w = self.write.load(Ordering::Acquire);
+        let r = self.read.load(Ordering::Acquire);
+        self.buf.len().saturating_sub(w.wrapping_sub(r))
     }
 
-    fn push_slice(&mut self, src: &[f32]) -> usize {
-        let count = src.len().min(self.vacant());
+    fn push_slice(&self, src: &[f32]) -> usize {
+        let cap = self.buf.len();
+        let w = self.write.load(Ordering::Relaxed);
+        let r = self.read.load(Ordering::Acquire);
+        let used = w.wrapping_sub(r);
+        let count = src.len().min(cap.saturating_sub(used));
         if count == 0 {
             return 0;
         }
-        let cap = self.buf.len();
-        let first = count.min(cap - self.write);
-        self.buf[self.write..self.write + first].copy_from_slice(&src[..first]);
-        let rem = count - first;
-        if rem > 0 {
-            self.buf[..rem].copy_from_slice(&src[first..count]);
+        let mut idx = w % cap;
+        for &sample in &src[..count] {
+            self.buf[idx].store(sample.to_bits(), Ordering::Relaxed);
+            idx += 1;
+            if idx == cap {
+                idx = 0;
+            }
         }
-        self.write = (self.write + count) % cap;
-        self.len += count;
+        self.write.store(w.wrapping_add(count), Ordering::Release);
         count
     }
 
-    fn pop_slice(&mut self, dst: &mut [f32]) -> usize {
-        let count = dst.len().min(self.len);
+    fn pop_slice(&self, dst: &mut [f32]) -> usize {
+        let cap = self.buf.len();
+        let r = self.read.load(Ordering::Relaxed);
+        let w = self.write.load(Ordering::Acquire);
+        let avail = w.wrapping_sub(r);
+        let count = dst.len().min(avail);
         if count == 0 {
             return 0;
         }
-        let cap = self.buf.len();
-        let first = count.min(cap - self.read);
-        dst[..first].copy_from_slice(&self.buf[self.read..self.read + first]);
-        let rem = count - first;
-        if rem > 0 {
-            dst[first..count].copy_from_slice(&self.buf[..rem]);
+        let mut idx = r % cap;
+        for slot in &mut dst[..count] {
+            *slot = f32::from_bits(self.buf[idx].load(Ordering::Relaxed));
+            idx += 1;
+            if idx == cap {
+                idx = 0;
+            }
         }
-        self.read = (self.read + count) % cap;
-        self.len -= count;
+        self.read.store(r.wrapping_add(count), Ordering::Release);
         count
     }
 }
 
-struct SessionShared {
-    ring: Mutex<PcmRing>,
-    volume_bits: Arc<AtomicU32>,
+fn declick_frames_for_rate(sample_rate: u32) -> usize {
+    ((sample_rate as usize * DECLICK_MS as usize) / 1000).max(1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeclickMode {
+    Idle,
+    Splice,
+    FadeIn,
+    FadeOut,
+    Silenced,
+}
+
+/// Real-time ~5 ms raised-cosine de-click processor for the audio callback.
+/// Completely bypasses audio (zero samples modified) in `Idle` mode so normal playback
+/// and gapless transitions stay 100% bit-exact.
+struct DeclickProcessor {
+    mode: DeclickMode,
+    pos: usize,
+    total_frames: usize,
+    channels: usize,
+    last_sample: Vec<f32>,
+    splice_from: Vec<f32>,
+}
+
+impl DeclickProcessor {
+    fn new(sample_rate: u32, channels: usize) -> Self {
+        let ch = channels.max(1);
+        Self {
+            mode: DeclickMode::Idle,
+            pos: 0,
+            total_frames: declick_frames_for_rate(sample_rate),
+            channels: ch,
+            last_sample: vec![0.0; ch],
+            splice_from: vec![0.0; ch],
+        }
+    }
+
+    fn configure(&mut self, sample_rate: u32, channels: usize) {
+        let ch = channels.max(1);
+        let total = declick_frames_for_rate(sample_rate);
+        if self.channels != ch {
+            self.channels = ch;
+            self.last_sample.resize(ch, 0.0);
+            self.splice_from.resize(ch, 0.0);
+        }
+        self.total_frames = total;
+    }
+
+    fn raised_cosine(step: usize, total: usize) -> f32 {
+        let t = (step as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+        0.5 * (1.0 - (std::f32::consts::PI * t).cos())
+    }
+
+    fn trigger_splice(&mut self) {
+        if self.last_sample.iter().any(|&s| s.abs() > 1e-6) {
+            self.splice_from.copy_from_slice(&self.last_sample);
+            self.mode = DeclickMode::Splice;
+            self.pos = 0;
+        }
+    }
+
+    fn trigger_fade_in(&mut self) {
+        self.mode = DeclickMode::FadeIn;
+        self.pos = 0;
+    }
+
+    fn trigger_fade_out(&mut self) {
+        match self.mode {
+            DeclickMode::FadeOut | DeclickMode::Silenced => {}
+            _ => {
+                if self.last_sample.iter().all(|&s| s.abs() <= 1e-6) {
+                    self.mode = DeclickMode::Silenced;
+                } else {
+                    self.mode = DeclickMode::FadeOut;
+                    self.pos = 0;
+                }
+            }
+        }
+    }
+
+    fn reset_from_fade_out(&mut self) {
+        if matches!(self.mode, DeclickMode::FadeOut | DeclickMode::Silenced) {
+            self.mode = DeclickMode::Idle;
+            self.pos = 0;
+        }
+    }
+
+    fn mark_silenced(&mut self) {
+        self.mode = DeclickMode::Silenced;
+        self.last_sample.fill(0.0);
+    }
+
+    /// Processes interleaved samples in-place. Returns `true` when fade-out has reached `Silenced`.
+    fn process(&mut self, buf: &mut [f32]) -> bool {
+        let ch = self.channels;
+        if buf.is_empty() || ch == 0 {
+            return self.mode == DeclickMode::Silenced;
+        }
+        let frames = buf.len() / ch;
+        if frames == 0 {
+            return self.mode == DeclickMode::Silenced;
+        }
+
+        if self.mode == DeclickMode::Idle {
+            let last_base = (frames - 1) * ch;
+            self.last_sample.copy_from_slice(&buf[last_base..last_base + ch]);
+            return false;
+        }
+
+        if self.mode == DeclickMode::Silenced {
+            buf.fill(0.0);
+            self.last_sample.fill(0.0);
+            return true;
+        }
+
+        for f in 0..frames {
+            let base = f * ch;
+            match self.mode {
+                DeclickMode::Idle => break,
+                DeclickMode::Splice => {
+                    self.pos += 1;
+                    let w = Self::raised_cosine(self.pos, self.total_frames);
+                    let inv = 1.0 - w;
+                    for c in 0..ch {
+                        buf[base + c] = self.splice_from[c] * inv + buf[base + c] * w;
+                    }
+                    if self.pos >= self.total_frames {
+                        self.mode = DeclickMode::Idle;
+                    }
+                }
+                DeclickMode::FadeIn => {
+                    self.pos += 1;
+                    let w = Self::raised_cosine(self.pos, self.total_frames);
+                    for c in 0..ch {
+                        buf[base + c] *= w;
+                    }
+                    if self.pos >= self.total_frames {
+                        self.mode = DeclickMode::Idle;
+                    }
+                }
+                DeclickMode::FadeOut => {
+                    self.pos += 1;
+                    let w = 1.0 - Self::raised_cosine(self.pos, self.total_frames);
+                    for c in 0..ch {
+                        buf[base + c] *= w;
+                    }
+                    if self.pos >= self.total_frames {
+                        self.mode = DeclickMode::Silenced;
+                    }
+                }
+                DeclickMode::Silenced => {
+                    buf[base..].fill(0.0);
+                    break;
+                }
+            }
+        }
+
+        let last_base = (frames - 1) * ch;
+        self.last_sample.copy_from_slice(&buf[last_base..last_base + ch]);
+        self.mode == DeclickMode::Silenced
+    }
+}
+
+struct RingBank {
+    ring: PcmRing,
     frames_played: AtomicU64,
     track_start_frame: AtomicU64,
     track_seek_offset_secs_bits: AtomicU64,
@@ -270,13 +457,67 @@ struct SessionShared {
     next_boundary_frame: AtomicU64,
     eos_frame: AtomicU64,
     eos_reached: AtomicBool,
+    buffered_ready: AtomicBool,
+    timeline: Mutex<TimelineBookkeeping>,
+}
+
+impl RingBank {
+    fn new(ring_cap: usize, queue_index: usize, seek_offset_secs: f64, duration_secs: f64) -> Self {
+        Self {
+            ring: PcmRing::new(ring_cap),
+            frames_played: AtomicU64::new(0),
+            track_start_frame: AtomicU64::new(0),
+            track_seek_offset_secs_bits: AtomicU64::new(seek_offset_secs.to_bits()),
+            active_queue_index: AtomicUsize::new(queue_index),
+            active_duration_bits: AtomicU64::new(duration_secs.to_bits()),
+            next_boundary_frame: AtomicU64::new(u64::MAX),
+            eos_frame: AtomicU64::new(u64::MAX),
+            eos_reached: AtomicBool::new(false),
+            buffered_ready: AtomicBool::new(false),
+            timeline: Mutex::new(TimelineBookkeeping {
+                boundaries: VecDeque::new(),
+                pending_reopen: None,
+            }),
+        }
+    }
+
+    fn reset(&self, queue_index: usize, seek_offset_secs: f64, duration_secs: f64) {
+        self.ring.clear();
+        self.frames_played.store(0, Ordering::Release);
+        self.track_start_frame.store(0, Ordering::Release);
+        self.track_seek_offset_secs_bits
+            .store(seek_offset_secs.to_bits(), Ordering::Release);
+        self.active_queue_index.store(queue_index, Ordering::Release);
+        self.active_duration_bits
+            .store(duration_secs.to_bits(), Ordering::Release);
+        self.next_boundary_frame.store(u64::MAX, Ordering::Release);
+        self.eos_frame.store(u64::MAX, Ordering::Release);
+        self.eos_reached.store(false, Ordering::Release);
+        self.buffered_ready.store(false, Ordering::Release);
+        self.timeline.lock().unwrap().clear();
+    }
+}
+
+struct SessionShared {
+    banks: [RingBank; 2],
+    active_bank: AtomicUsize,
+    consumer_bank: AtomicUsize,
+    generation: AtomicU64,
+    volume_bits: Arc<AtomicU32>,
     underruns: AtomicU64,
     /// Number of in-flight control commands (`Seek`/`Retarget`) waiting for the decode thread,
     /// used to immediately interrupt a full-ring push sleep even when playback is paused.
     cmd_pending: AtomicU64,
-    /// True while decode thread has finished pushing fresh post-flush samples (or EOS).
-    buffered_ready: AtomicBool,
-    timeline: Mutex<TimelineBookkeeping>,
+    /// Coordinates ~5 ms de-click fade-out on pause/stop and fade-in on resume.
+    fade_out_state: AtomicU8,
+    fade_in_requested: AtomicBool,
+    skipped: Mutex<Vec<SkippedTrack>>,
+}
+
+impl SessionShared {
+    fn active_bank_ref(&self) -> &RingBank {
+        &self.banks[self.active_bank.load(Ordering::Acquire)]
+    }
 }
 
 struct ActiveSession {
@@ -473,7 +714,11 @@ impl PlaybackEngine {
             nav.decode_order_pos = 0;
             self.current_index = Some(0);
             if let Some(session) = &self.session {
-                session.shared.active_queue_index.store(0, Ordering::Release);
+                session
+                    .shared
+                    .active_bank_ref()
+                    .active_queue_index
+                    .store(0, Ordering::Release);
             }
         }
     }
@@ -485,11 +730,20 @@ impl PlaybackEngine {
 
     pub fn play(&mut self) -> Result<()> {
         if let Some(session) = &mut self.session {
-            if session.shared.eos_reached.load(Ordering::Acquire) {
+            if session
+                .shared
+                .active_bank_ref()
+                .eos_reached
+                .load(Ordering::Acquire)
+            {
                 if let Some(idx) = self.current_index {
                     return self.start_or_retarget_index(idx, 0.0, true, false);
                 }
             }
+            session
+                .shared
+                .fade_out_state
+                .store(FADE_NONE, Ordering::Release);
             session.stream.play()?;
             self.state = PlaybackState::Playing;
             return Ok(());
@@ -504,9 +758,15 @@ impl PlaybackEngine {
     }
 
     pub fn pause(&mut self) -> Result<()> {
+        let was_playing = self.state == PlaybackState::Playing;
         if let Some(session) = &mut self.session {
+            fade_out_and_wait(session, was_playing);
             session.stream.pause()?;
-            if self.state == PlaybackState::Playing {
+            if was_playing {
+                session
+                    .shared
+                    .fade_in_requested
+                    .store(true, Ordering::Release);
                 self.state = PlaybackState::Paused;
             }
         }
@@ -521,7 +781,9 @@ impl PlaybackEngine {
     }
 
     pub fn stop(&mut self) {
+        let was_playing = self.state == PlaybackState::Playing;
         if let Some(mut session) = self.session.take() {
+            fade_out_and_wait(&session, was_playing);
             self.collect_skipped(&session);
             session.close();
         }
@@ -622,13 +884,14 @@ impl PlaybackEngine {
         if let Some(session) = &self.session {
             // Only seek in-place if the decode thread is still on the currently playing track
             // (not already decoded ahead into a different gapless track).
-            let active_idx = session.shared.active_queue_index.load(Ordering::Acquire);
+            let bank = session.shared.active_bank_ref();
+            let active_idx = bank.active_queue_index.load(Ordering::Acquire);
             let same_track = {
                 let nav = self.nav.lock().unwrap();
                 nav.play_order.get(nav.decode_order_pos).copied() == Some(active_idx)
             };
 
-            if same_track && !session.shared.eos_reached.load(Ordering::Acquire) {
+            if same_track && !bank.eos_reached.load(Ordering::Acquire) {
                 let (tx, rx) = mpsc::sync_channel(1);
                 session.shared.cmd_pending.fetch_add(1, Ordering::AcqRel);
                 if session
@@ -667,9 +930,10 @@ impl PlaybackEngine {
 
     pub fn poll(&mut self) -> Result<()> {
         let action = if let Some(session) = &self.session {
-            self.current_index = Some(session.shared.active_queue_index.load(Ordering::Acquire));
-            if session.shared.eos_reached.load(Ordering::Acquire) {
-                let pending = session.shared.timeline.lock().unwrap().pending_reopen;
+            let bank = session.shared.active_bank_ref();
+            self.current_index = Some(bank.active_queue_index.load(Ordering::Acquire));
+            if bank.eos_reached.load(Ordering::Acquire) {
+                let pending = bank.timeline.lock().unwrap().pending_reopen;
                 Some(pending)
             } else {
                 None
@@ -709,7 +973,7 @@ impl PlaybackEngine {
 
         let (stream_format, output_device_name, exclusive_active, underruns, mut skipped) =
             if let Some(session) = &self.session {
-                let s_skipped = session.shared.timeline.lock().unwrap().skipped.clone();
+                let s_skipped = session.shared.skipped.lock().unwrap().clone();
                 let mut merged = self.skipped.clone();
                 merged.extend(s_skipped);
                 (
@@ -767,7 +1031,13 @@ impl PlaybackEngine {
 
     fn active_queue_index(&self) -> Option<usize> {
         if let Some(session) = &self.session {
-            Some(session.shared.active_queue_index.load(Ordering::Acquire))
+            Some(
+                session
+                    .shared
+                    .active_bank_ref()
+                    .active_queue_index
+                    .load(Ordering::Acquire),
+            )
         } else {
             self.current_index
         }
@@ -777,16 +1047,12 @@ impl PlaybackEngine {
         let Some(session) = &self.session else {
             return 0.0;
         };
-        let offset = f64::from_bits(
-            session
-                .shared
-                .track_seek_offset_secs_bits
-                .load(Ordering::Acquire),
-        );
+        let bank = session.shared.active_bank_ref();
+        let offset = f64::from_bits(bank.track_seek_offset_secs_bits.load(Ordering::Acquire));
         let dur = self.current_duration_seconds();
         let sr = session.stream.format().sample_rate.max(1) as f64;
-        let played = session.shared.frames_played.load(Ordering::Acquire);
-        let start = session.shared.track_start_frame.load(Ordering::Acquire);
+        let played = bank.frames_played.load(Ordering::Acquire);
+        let start = bank.track_start_frame.load(Ordering::Acquire);
         let elapsed = offset + played.saturating_sub(start) as f64 / sr;
         if dur > 0.0 {
             elapsed.min(dur)
@@ -797,7 +1063,13 @@ impl PlaybackEngine {
 
     fn current_duration_seconds(&self) -> f64 {
         if let Some(session) = &self.session {
-            f64::from_bits(session.shared.active_duration_bits.load(Ordering::Acquire))
+            f64::from_bits(
+                session
+                    .shared
+                    .active_bank_ref()
+                    .active_duration_bits
+                    .load(Ordering::Acquire),
+            )
         } else {
             let nav = self.nav.lock().unwrap();
             self.current_index
@@ -808,7 +1080,7 @@ impl PlaybackEngine {
     }
 
     fn collect_skipped(&mut self, session: &ActiveSession) {
-        let more = session.shared.timeline.lock().unwrap().skipped.clone();
+        let more = session.shared.skipped.lock().unwrap().clone();
         self.skipped.extend(more);
     }
 
@@ -898,6 +1170,10 @@ impl PlaybackEngine {
                     } else if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
                         self.current_index = Some(chosen_idx);
                         if auto_play {
+                            session
+                                .shared
+                                .fade_out_state
+                                .store(FADE_NONE, Ordering::Release);
                             session.stream.play()?;
                             self.state = PlaybackState::Playing;
                         } else {
@@ -920,62 +1196,84 @@ impl PlaybackEngine {
         self.stop();
 
         let initial_duration = decoder.duration_seconds();
-        let ring_cap = (new_format.sample_rate.max(48_000) as usize)
+        let ring_cap = ((new_format.sample_rate.max(48_000) as usize)
             * (new_format.channels as usize)
-            * RING_SECONDS;
+            * RING_SECONDS)
+            .max(8192);
 
         let shared = Arc::new(SessionShared {
-            ring: Mutex::new(PcmRing::new(ring_cap.max(8192))),
+            banks: [
+                RingBank::new(ring_cap, chosen_idx, actual_seek_secs, initial_duration),
+                RingBank::new(ring_cap, chosen_idx, actual_seek_secs, initial_duration),
+            ],
+            active_bank: AtomicUsize::new(0),
+            consumer_bank: AtomicUsize::new(CONSUMER_IDLE),
+            generation: AtomicU64::new(0),
             volume_bits: Arc::clone(&self.volume_bits),
-            frames_played: AtomicU64::new(0),
-            track_start_frame: AtomicU64::new(0),
-            track_seek_offset_secs_bits: AtomicU64::new(actual_seek_secs.to_bits()),
-            active_queue_index: AtomicUsize::new(chosen_idx),
-            active_duration_bits: AtomicU64::new(initial_duration.to_bits()),
-            next_boundary_frame: AtomicU64::new(u64::MAX),
-            eos_frame: AtomicU64::new(u64::MAX),
-            eos_reached: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             cmd_pending: AtomicU64::new(0),
-            buffered_ready: AtomicBool::new(false),
-            timeline: Mutex::new(TimelineBookkeeping {
-                boundaries: VecDeque::new(),
-                pending_reopen: None,
-                skipped: Vec::new(),
-            }),
+            fade_out_state: AtomicU8::new(FADE_NONE),
+            fade_in_requested: AtomicBool::new(false),
+            skipped: Mutex::new(Vec::new()),
         });
 
         let cb_shared = Arc::clone(&shared);
         let stream_channels_arc = Arc::new(AtomicUsize::new(new_format.channels as usize));
+        let stream_rate_arc = Arc::new(AtomicU32::new(new_format.sample_rate));
         let cb_channels = Arc::clone(&stream_channels_arc);
+        let cb_rate = Arc::clone(&stream_rate_arc);
+        let mut last_gen: u64 = 0;
+        let mut declick = DeclickProcessor::new(new_format.sample_rate, new_format.channels as usize);
 
         let callback = Box::new(move |out: &mut [f32]| {
             let channels = cb_channels.load(Ordering::Relaxed).max(1);
+            let sample_rate = cb_rate.load(Ordering::Relaxed).max(1);
+            declick.configure(sample_rate, channels);
 
-            // Bounded non-blocking try-lock on the PCM ring (never blocks the audio thread)
-            let read = {
-                let mut locked = None;
-                for _ in 0..64 {
-                    if let Ok(g) = cb_shared.ring.try_lock() {
-                        locked = Some(g);
-                        break;
-                    }
-                    std::hint::spin_loop();
-                }
-                if let Some(mut ring) = locked {
-                    ring.pop_slice(out)
-                } else {
-                    0
+            let fo = cb_shared.fade_out_state.load(Ordering::Acquire);
+            if fo == FADE_OUT_DONE {
+                out.fill(0.0);
+                declick.mark_silenced();
+                return;
+            }
+            if fo == FADE_OUT_REQUESTED {
+                declick.trigger_fade_out();
+            } else {
+                declick.reset_from_fade_out();
+            }
+
+            // Lock-free bank claim: guarantees the decode thread never recycles this bank
+            // while the audio callback is reading from it.
+            let bank_idx = loop {
+                let idx = cb_shared.active_bank.load(Ordering::Acquire);
+                cb_shared.consumer_bank.store(idx, Ordering::SeqCst);
+                if cb_shared.active_bank.load(Ordering::SeqCst) == idx {
+                    break idx;
                 }
             };
+            let cur_gen = cb_shared.generation.load(Ordering::Acquire);
+            let bank = &cb_shared.banks[bank_idx];
+
+            if fo == FADE_NONE {
+                if cb_shared.fade_in_requested.swap(false, Ordering::AcqRel) {
+                    declick.trigger_fade_in();
+                    last_gen = cur_gen;
+                } else if cur_gen != last_gen {
+                    last_gen = cur_gen;
+                    declick.trigger_splice();
+                }
+            }
+
+            // Completely lock-free SPSC pop (zero mutexes, zero spinning).
+            let read = bank.ring.pop_slice(out);
             if read < out.len() {
                 out[read..].fill(0.0);
-                if !cb_shared.eos_reached.load(Ordering::Acquire) {
-                    let eos = cb_shared.eos_frame.load(Ordering::Acquire);
-                    let cur = cb_shared.frames_played.load(Ordering::Acquire);
+                if !bank.eos_reached.load(Ordering::Acquire) {
+                    let eos = bank.eos_frame.load(Ordering::Acquire);
+                    let cur = bank.frames_played.load(Ordering::Acquire);
                     if cur + (read / channels) as u64 >= eos {
-                        cb_shared.eos_reached.store(true, Ordering::Release);
-                    } else if cb_shared.buffered_ready.load(Ordering::Acquire) {
+                        bank.eos_reached.store(true, Ordering::Release);
+                    } else if bank.buffered_ready.load(Ordering::Acquire) {
                         cb_shared.underruns.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -984,29 +1282,31 @@ impl PlaybackEngine {
             let vol = f32::from_bits(cb_shared.volume_bits.load(Ordering::Relaxed));
             apply_volume_in_place(&mut out[..read], vol);
 
+            if declick.process(out) && fo == FADE_OUT_REQUESTED {
+                cb_shared
+                    .fade_out_state
+                    .store(FADE_OUT_DONE, Ordering::Release);
+            }
+
             let frames_read = (read / channels) as u64;
-            let new_played = cb_shared
+            let new_played = bank
                 .frames_played
                 .fetch_add(frames_read, Ordering::AcqRel)
                 + frames_read;
 
-            let mut next_b = cb_shared.next_boundary_frame.load(Ordering::Acquire);
+            let mut next_b = bank.next_boundary_frame.load(Ordering::Acquire);
             if new_played >= next_b {
-                if let Ok(mut tl) = cb_shared.timeline.try_lock() {
+                if let Ok(mut tl) = bank.timeline.try_lock() {
                     while let Some(front) = tl.boundaries.front() {
                         if new_played >= front.at_stream_frame {
                             let b = tl.boundaries.pop_front().unwrap();
-                            cb_shared
-                                .active_queue_index
+                            bank.active_queue_index
                                 .store(b.queue_index, Ordering::Release);
-                            cb_shared
-                                .track_start_frame
+                            bank.track_start_frame
                                 .store(b.at_stream_frame, Ordering::Release);
-                            cb_shared
-                                .track_seek_offset_secs_bits
+                            bank.track_seek_offset_secs_bits
                                 .store(0.0_f64.to_bits(), Ordering::Release);
-                            cb_shared
-                                .active_duration_bits
+                            bank.active_duration_bits
                                 .store(b.duration_seconds.to_bits(), Ordering::Release);
                         } else {
                             break;
@@ -1017,16 +1317,18 @@ impl PlaybackEngine {
                         .front()
                         .map(|b| b.at_stream_frame)
                         .unwrap_or(u64::MAX);
-                    cb_shared
-                        .next_boundary_frame
-                        .store(next_b, Ordering::Release);
+                    bank.next_boundary_frame.store(next_b, Ordering::Release);
                 }
             }
 
-            let eos = cb_shared.eos_frame.load(Ordering::Acquire);
+            let eos = bank.eos_frame.load(Ordering::Acquire);
             if new_played >= eos {
-                cb_shared.eos_reached.store(true, Ordering::Release);
+                bank.eos_reached.store(true, Ordering::Release);
             }
+
+            cb_shared
+                .consumer_bank
+                .store(CONSUMER_IDLE, Ordering::Release);
         });
 
         let mut stream = self.provider.open_stream(
@@ -1039,6 +1341,7 @@ impl PlaybackEngine {
         let is_exclusive = stream.is_exclusive();
         self.last_notice = stream.notice();
         stream_channels_arc.store(opened_format.channels as usize, Ordering::Release);
+        stream_rate_arc.store(opened_format.sample_rate, Ordering::Release);
 
         let stop_decoder = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel::<DecodeCmd>();
@@ -1065,7 +1368,7 @@ impl PlaybackEngine {
 
         // Wait briefly (up to 40 ms) until the first decoded chunk is ready in the ring buffer
         for _ in 0..40 {
-            if shared.buffered_ready.load(Ordering::Acquire) {
+            if shared.active_bank_ref().buffered_ready.load(Ordering::Acquire) {
                 break;
             }
             thread::sleep(Duration::from_millis(1));
@@ -1087,6 +1390,25 @@ impl PlaybackEngine {
             shared,
         });
         Ok(())
+    }
+}
+
+fn fade_out_and_wait(session: &ActiveSession, is_playing: bool) {
+    if !is_playing {
+        return;
+    }
+    session
+        .shared
+        .fade_out_state
+        .store(FADE_OUT_REQUESTED, Ordering::Release);
+    if !session.stream.supports_fade_wait() {
+        return;
+    }
+    for _ in 0..25 {
+        if session.shared.fade_out_state.load(Ordering::Acquire) == FADE_OUT_DONE {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1112,6 +1434,7 @@ fn decode_loop(
 
     let mut raw_buf = Vec::<f32>::with_capacity(8192);
     let mut out_buf = Vec::<f32>::with_capacity(8192);
+    let mut active_bank_idx: usize = shared.active_bank.load(Ordering::Acquire);
     let mut total_pushed_frames: u64 = 0;
     let mut finished_stream = false;
 
@@ -1144,13 +1467,23 @@ fn decode_loop(
                             if let Some(r) = &mut resampler {
                                 r.reset();
                             }
-                            clear_ring_and_reset_timeline(&shared, actual_secs);
+                            let cur_queue_idx = shared.banks[active_bank_idx]
+                                .active_queue_index
+                                .load(Ordering::Acquire);
+                            let cur_dur = decoder.duration_seconds();
+                            let next_bank_idx = prepare_inactive_bank(
+                                &shared,
+                                active_bank_idx,
+                                cur_queue_idx,
+                                actual_secs,
+                                cur_dur,
+                            );
                             total_pushed_frames = 0;
                             finished_stream = false;
 
-                            // Decode & push the first fresh post-seek chunk immediately before
-                            // replying so the very next audio interrupt plays the new position
-                            // with zero silent buffer gap.
+                            // Pre-fill fresh post-seek audio into the inactive bank BEFORE
+                            // swapping, so the audio callback switches directly to populated
+                            // samples with zero underrun and zero lock contention.
                             prefill_after_reset(
                                 &mut decoder,
                                 source_format,
@@ -1158,9 +1491,11 @@ fn decode_loop(
                                 &mut resampler,
                                 &mut raw_buf,
                                 &mut out_buf,
-                                &shared,
+                                &shared.banks[next_bank_idx],
                                 &mut total_pushed_frames,
                             );
+                            publish_bank(&shared, next_bank_idx);
+                            active_bank_idx = next_bank_idx;
                             let _ = reply.send(Ok(actual_secs));
                         }
                         Err(e) => {
@@ -1184,11 +1519,13 @@ fn decode_loop(
                         out_channels,
                     )
                     .ok();
-                    shared.active_queue_index.store(queue_index, Ordering::Release);
-                    shared
-                        .active_duration_bits
-                        .store(decoder.duration_seconds().to_bits(), Ordering::Release);
-                    clear_ring_and_reset_timeline(&shared, seek_offset_secs);
+                    let next_bank_idx = prepare_inactive_bank(
+                        &shared,
+                        active_bank_idx,
+                        queue_index,
+                        seek_offset_secs,
+                        decoder.duration_seconds(),
+                    );
                     total_pushed_frames = 0;
                     finished_stream = false;
 
@@ -1199,9 +1536,11 @@ fn decode_loop(
                         &mut resampler,
                         &mut raw_buf,
                         &mut out_buf,
-                        &shared,
+                        &shared.banks[next_bank_idx],
                         &mut total_pushed_frames,
                     );
+                    publish_bank(&shared, next_bank_idx);
+                    active_bank_idx = next_bank_idx;
                     let _ = reply.send(());
                     continue;
                 }
@@ -1212,13 +1551,14 @@ fn decode_loop(
             continue;
         }
 
+        let bank = &shared.banks[active_bank_idx];
         raw_buf.clear();
         match decoder.read_packet(&mut raw_buf) {
             Ok(0) => {
                 if let Some(r) = &mut resampler {
                     out_buf.clear();
                     if r.flush(&mut out_buf).is_ok() && !out_buf.is_empty() {
-                        if !push_all_interruptible(&out_buf, &stop, &shared) {
+                        if !push_all_interruptible(&out_buf, &stop, &shared, bank) {
                             continue;
                         }
                         total_pushed_frames += (out_buf.len() / out_channels) as u64;
@@ -1238,7 +1578,7 @@ fn decode_loop(
                             break;
                         }
                         Err(e) => {
-                            shared.timeline.lock().unwrap().skipped.push(SkippedTrack {
+                            shared.skipped.lock().unwrap().push(SkippedTrack {
                                 path: next_track.path,
                                 reason: e.to_string(),
                             });
@@ -1247,10 +1587,8 @@ fn decode_loop(
                 }
 
                 let Some((next_idx, next_dec)) = opened_next else {
-                    shared
-                        .eos_frame
-                        .store(total_pushed_frames, Ordering::Release);
-                    shared.buffered_ready.store(true, Ordering::Release);
+                    bank.eos_frame.store(total_pushed_frames, Ordering::Release);
+                    bank.buffered_ready.store(true, Ordering::Release);
                     finished_stream = true;
                     continue;
                 };
@@ -1263,15 +1601,14 @@ fn decode_loop(
                 if can_gapless {
                     let next_dur = next_dec.duration_seconds();
                     {
-                        let mut tl = shared.timeline.lock().unwrap();
+                        let mut tl = bank.timeline.lock().unwrap();
                         tl.boundaries.push_back(TrackBoundary {
                             at_stream_frame: total_pushed_frames,
                             queue_index: next_idx,
                             duration_seconds: next_dur,
                         });
                         if let Some(front) = tl.boundaries.front() {
-                            shared
-                                .next_boundary_frame
+                            bank.next_boundary_frame
                                 .store(front.at_stream_frame, Ordering::Release);
                         }
                     }
@@ -1289,11 +1626,9 @@ fn decode_loop(
                     source_format = next_fmt;
                     continue;
                 } else {
-                    shared.timeline.lock().unwrap().pending_reopen = Some(next_idx);
-                    shared
-                        .eos_frame
-                        .store(total_pushed_frames, Ordering::Release);
-                    shared.buffered_ready.store(true, Ordering::Release);
+                    bank.timeline.lock().unwrap().pending_reopen = Some(next_idx);
+                    bank.eos_frame.store(total_pushed_frames, Ordering::Release);
+                    bank.buffered_ready.store(true, Ordering::Release);
                     finished_stream = true;
                     continue;
                 }
@@ -1310,45 +1645,42 @@ fn decode_loop(
                 }
 
                 if !out_buf.is_empty() {
-                    if !push_all_interruptible(&out_buf, &stop, &shared) {
+                    if !push_all_interruptible(&out_buf, &stop, &shared, bank) {
                         continue;
                     }
                     total_pushed_frames += (out_buf.len() / out_channels) as u64;
-                    shared.buffered_ready.store(true, Ordering::Release);
+                    bank.buffered_ready.store(true, Ordering::Release);
                 }
             }
             Err(_) => {
-                shared
-                    .eos_frame
-                    .store(total_pushed_frames, Ordering::Release);
-                shared.buffered_ready.store(true, Ordering::Release);
+                bank.eos_frame.store(total_pushed_frames, Ordering::Release);
+                bank.buffered_ready.store(true, Ordering::Release);
                 finished_stream = true;
             }
         }
     }
 }
 
-/// Atomically clears stale pre-seek PCM samples from the ring buffer and resets timeline
-/// counters so the very next audio callback starts cleanly at `seek_offset_secs`.
-fn clear_ring_and_reset_timeline(shared: &SessionShared, seek_offset_secs: f64) {
-    {
-        let mut ring = shared.ring.lock().unwrap();
-        ring.clear();
-        shared.frames_played.store(0, Ordering::Release);
-        shared.track_start_frame.store(0, Ordering::Release);
-        shared
-            .track_seek_offset_secs_bits
-            .store(seek_offset_secs.to_bits(), Ordering::Release);
+/// Waits (almost always 0 iterations) until the audio callback is not inside the inactive bank,
+/// then clears and initializes it for a lock-free double-buffered swap.
+fn prepare_inactive_bank(
+    shared: &SessionShared,
+    cur_bank_idx: usize,
+    queue_index: usize,
+    seek_offset_secs: f64,
+    duration_secs: f64,
+) -> usize {
+    let next = 1 - cur_bank_idx;
+    while shared.consumer_bank.load(Ordering::SeqCst) == next {
+        std::hint::spin_loop();
     }
-    {
-        let mut tl = shared.timeline.lock().unwrap();
-        tl.boundaries.clear();
-        tl.pending_reopen = None;
-    }
-    shared.next_boundary_frame.store(u64::MAX, Ordering::Release);
-    shared.eos_frame.store(u64::MAX, Ordering::Release);
-    shared.eos_reached.store(false, Ordering::Release);
-    shared.buffered_ready.store(false, Ordering::Release);
+    shared.banks[next].reset(queue_index, seek_offset_secs, duration_secs);
+    next
+}
+
+fn publish_bank(shared: &SessionShared, next_bank_idx: usize) {
+    shared.active_bank.store(next_bank_idx, Ordering::SeqCst);
+    shared.generation.fetch_add(1, Ordering::AcqRel);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1359,10 +1691,10 @@ fn prefill_after_reset(
     resampler: &mut Option<StreamResampler>,
     raw_buf: &mut Vec<f32>,
     out_buf: &mut Vec<f32>,
-    shared: &SessionShared,
+    bank: &RingBank,
     total_pushed_frames: &mut u64,
 ) {
-    // Decode just enough packets (typically 1-2, <0.5 ms from RAM) to seed the empty ring buffer.
+    // Decode just enough packets (typically 1-2, <0.5 ms from RAM) to seed the fresh ring bank.
     for _ in 0..8 {
         raw_buf.clear();
         out_buf.clear();
@@ -1379,9 +1711,9 @@ fn prefill_after_reset(
                     out_buf.extend_from_slice(&converted);
                 }
                 if !out_buf.is_empty() {
-                    let pushed = shared.ring.lock().unwrap().push_slice(out_buf);
+                    let pushed = bank.ring.push_slice(out_buf);
                     *total_pushed_frames += (pushed / out_channels) as u64;
-                    shared.buffered_ready.store(true, Ordering::Release);
+                    bank.buffered_ready.store(true, Ordering::Release);
                     break;
                 }
             }
@@ -1412,18 +1744,19 @@ pub(crate) fn adapt_channels(input: &[f32], in_ch: usize, out_ch: usize) -> Vec<
     out
 }
 
-/// Pushes samples to the ring buffer, yielding immediately if `stop` is raised or a new
+/// Pushes samples to the lock-free ring buffer, yielding immediately if `stop` is raised or a new
 /// control command (`Seek`/`Retarget`) arrives — preventing stalls when paused with a full buffer.
 fn push_all_interruptible(
     mut slice: &[f32],
     stop: &AtomicBool,
     shared: &SessionShared,
+    bank: &RingBank,
 ) -> bool {
     while !slice.is_empty() {
         if stop.load(Ordering::Acquire) || shared.cmd_pending.load(Ordering::Acquire) > 0 {
             return false;
         }
-        let pushed = shared.ring.lock().unwrap().push_slice(slice);
+        let pushed = bank.ring.push_slice(slice);
         slice = &slice[pushed..];
         if !slice.is_empty() {
             thread::sleep(Duration::from_millis(1));
@@ -1475,7 +1808,7 @@ mod tests {
     fn wait_for_buffer(engine: &PlaybackEngine) {
         for _ in 0..80 {
             if let Some(s) = &engine.session {
-                if s.shared.buffered_ready.load(Ordering::Acquire) {
+                if s.shared.active_bank_ref().buffered_ready.load(Ordering::Acquire) {
                     return;
                 }
             }
@@ -1486,7 +1819,7 @@ mod tests {
     fn wait_for_eos_queued(engine: &PlaybackEngine) {
         for _ in 0..80 {
             if let Some(s) = &engine.session {
-                if s.shared.eos_frame.load(Ordering::Acquire) != u64::MAX {
+                if s.shared.active_bank_ref().eos_frame.load(Ordering::Acquire) != u64::MAX {
                     return;
                 }
             }
@@ -1550,16 +1883,20 @@ mod tests {
         let first = cap.pull_frames(100);
         assert!(first.iter().all(|&s| (s - 0.5).abs() < 1e-3));
 
-        // Jump forward into negative half (2.5s) — very first pull must immediately render -0.5
+        // Jump forward into negative half (2.5s): first 5 ms (5 frames = 10 stereo samples at 1 kHz)
+        // smoothly crossfade from +0.5 to -0.5 to eliminate pops, then every remaining frame is exact -0.5
         // with ZERO silent flush callback gap!
+        let ramp_samples = declick_frames_for_rate(1000) * 2;
         engine.seek(2.5).unwrap();
         let after_fwd = cap.pull_frames(100);
-        assert!(after_fwd.iter().all(|&s| (s + 0.5).abs() < 1e-3));
+        assert!(after_fwd[0] < 0.5 && after_fwd[0] > 0.0, "expected smooth splice start, got {}", after_fwd[0]);
+        assert!(after_fwd[ramp_samples..].iter().all(|&s| (s + 0.5).abs() < 1e-3));
 
-        // Jump backward into positive half (0.5s) — very first pull must immediately render +0.5
+        // Jump backward into positive half (0.5s): smooth 5 ms splice from -0.5 -> +0.5, then exact +0.5
         engine.seek(0.5).unwrap();
         let after_back = cap.pull_frames(100);
-        assert!(after_back.iter().all(|&s| (s - 0.5).abs() < 1e-3));
+        assert!(after_back[0] > -0.5 && after_back[0] < 0.0, "expected smooth splice start, got {}", after_back[0]);
+        assert!(after_back[ramp_samples..].iter().all(|&s| (s - 0.5).abs() < 1e-3));
 
         // Critical invariant: audio device was opened ONLY ONCE across all seeks!
         assert_eq!(cap.opened_formats().len(), 1);
@@ -1774,7 +2111,10 @@ mod tests {
         let target = engine.seek_syntax("1.2").unwrap();
         assert!((target - 1.2).abs() < 0.01);
         let after_seek = cap.pull_frames(100);
-        assert!(after_seek.iter().all(|&s| (s + 0.25).abs() < 1e-3));
+        let ramp_samples = declick_frames_for_rate(1000) * 2;
+        // First 5 ms ramps smoothly from 0.0 -> -0.25 after resume; steady state is exact -0.25
+        assert!(after_seek[0] < 0.0 && after_seek[0] > -0.25);
+        assert!(after_seek[ramp_samples..].iter().all(|&s| (s + 0.25).abs() < 1e-3));
 
         engine.end_radio();
         assert!(!engine.status().is_radio);
@@ -1876,13 +2216,13 @@ mod tests {
 
     #[test]
     fn pcm_ring_handles_wraparound_capacity_and_clear() {
-        let mut ring = PcmRing::new(6);
+        let ring = PcmRing::new(6);
         assert_eq!(ring.push_slice(&[1.0, 2.0, 3.0, 4.0]), 4);
         let mut out = [0.0; 3];
         assert_eq!(ring.pop_slice(&mut out), 3);
         assert_eq!(out, [1.0, 2.0, 3.0]);
 
-        // Wrap around the end of the internal Vec
+        // Wrap around the end of the internal buffer
         assert_eq!(ring.push_slice(&[5.0, 6.0, 7.0, 8.0, 9.0, 10.0]), 5);
         assert_eq!(ring.vacant(), 0);
         let mut all = [0.0; 6];
@@ -1893,6 +2233,95 @@ mod tests {
         ring.clear();
         assert_eq!(ring.vacant(), 6);
         assert_eq!(ring.pop_slice(&mut out), 0);
+    }
+
+    #[test]
+    fn lock_free_pcm_ring_concurrent_spsc_transfers_exact_stream() {
+        let ring = Arc::new(PcmRing::new(64));
+        let total = 100_000usize;
+
+        let prod_ring = Arc::clone(&ring);
+        let producer = thread::spawn(move || {
+            let mut next = 0usize;
+            let mut chunk = [0.0_f32; 37];
+            while next < total {
+                let n = chunk.len().min(total - next);
+                for (i, slot) in chunk[..n].iter_mut().enumerate() {
+                    *slot = (next + i) as f32;
+                }
+                let mut pushed = 0;
+                while pushed < n {
+                    pushed += prod_ring.push_slice(&chunk[pushed..n]);
+                    if pushed < n {
+                        std::hint::spin_loop();
+                    }
+                }
+                next += n;
+            }
+        });
+
+        let mut received = 0usize;
+        let mut out = [0.0_f32; 29];
+        while received < total {
+            let n = ring.pop_slice(&mut out);
+            for &val in &out[..n] {
+                assert_eq!(val, received as f32);
+                received += 1;
+            }
+            if n == 0 {
+                std::hint::spin_loop();
+            }
+        }
+        producer.join().unwrap();
+        assert_eq!(received, total);
+    }
+
+    #[test]
+    fn declick_processor_ramps_smoothly_and_bypasses_when_idle() {
+        // 1000 Hz stereo -> 5 ms = 5 frames
+        let mut dc = DeclickProcessor::new(1000, 2);
+        assert_eq!(dc.total_frames, 5);
+
+        // Idle mode is 100% bit-exact pass-through
+        let mut idle_buf = vec![0.75_f32; 20];
+        assert!(!dc.process(&mut idle_buf));
+        assert!(idle_buf.iter().all(|&s| s == 0.75));
+
+        // Splice from +0.75 to -0.75 ramps monotonically over 5 frames then passes exact -0.75
+        dc.trigger_splice();
+        let mut splice_buf = vec![-0.75_f32; 20];
+        assert!(!dc.process(&mut splice_buf));
+        let mut prev = 0.75_f32;
+        for f in 0..5 {
+            let v = splice_buf[f * 2];
+            assert!(v < prev, "expected monotonic splice decrease at frame {f}: {v} vs {prev}");
+            assert!((v - splice_buf[f * 2 + 1]).abs() < 1e-6);
+            prev = v;
+        }
+        assert!((splice_buf[4 * 2] + 0.75).abs() < 1e-6);
+        assert!(splice_buf[10..].iter().all(|&s| s == -0.75));
+
+        // Fade-out ramps from -0.75 -> 0.0 over 5 frames and silences the rest of the buffer
+        dc.trigger_fade_out();
+        let mut fo_buf = vec![-0.75_f32; 20];
+        assert!(dc.process(&mut fo_buf));
+        assert!(fo_buf[0].abs() < 0.75 && fo_buf[0].abs() > 0.0);
+        assert!(fo_buf[4 * 2].abs() < 1e-6);
+        assert!(fo_buf[10..].iter().all(|&s| s == 0.0));
+
+        // Subsequent buffers stay silenced until reset + fade-in
+        let mut silent_buf = vec![0.5_f32; 10];
+        assert!(dc.process(&mut silent_buf));
+        assert!(silent_buf.iter().all(|&s| s == 0.0));
+
+        // Resume with fade-in ramps 0.0 -> +0.5 over 5 frames, then bit-exact +0.5
+        dc.reset_from_fade_out();
+        dc.trigger_fade_in();
+        let mut fi_buf = vec![0.5_f32; 20];
+        assert!(!dc.process(&mut fi_buf));
+        assert!(fi_buf[0] > 0.0 && fi_buf[0] < 0.5);
+        assert!((fi_buf[4 * 2] - 0.5).abs() < 1e-6);
+        assert!(fi_buf[10..].iter().all(|&s| s == 0.5));
     }
 
     #[test]
@@ -1910,9 +2339,21 @@ mod tests {
         assert!(pos1 > 0.02, "expected real-time progress, got {pos1}");
 
         engine.pause().unwrap();
+        assert_eq!(
+            engine
+                .session
+                .as_ref()
+                .unwrap()
+                .shared
+                .fade_out_state
+                .load(Ordering::Acquire),
+            FADE_OUT_DONE,
+            "real-time pause should complete 5 ms de-click fade-out before pausing stream"
+        );
         let paused_pos = engine.status().position_seconds;
         thread::sleep(Duration::from_millis(50));
         assert!((engine.status().position_seconds - paused_pos).abs() < 0.015);
+        assert_eq!(engine.status().underruns, 0);
         engine.stop();
     }
 

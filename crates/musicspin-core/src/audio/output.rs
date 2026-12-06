@@ -19,6 +19,11 @@ pub trait AudioOutputStream: Send {
         None
     }
     fn notice(&self) -> Option<OutputNotice>;
+    /// Whether this stream drives its audio callback asynchronously in real time,
+    /// allowing `pause()`/`stop()` to wait briefly for a 5 ms de-click fade-out.
+    fn supports_fade_wait(&self) -> bool {
+        true
+    }
     fn play(&mut self) -> Result<()>;
     fn pause(&mut self) -> Result<()>;
     fn close(&mut self);
@@ -1074,6 +1079,10 @@ impl AudioOutputStream for CaptureStream {
 
     fn notice(&self) -> Option<OutputNotice> {
         self.notice.clone()
+    }
+
+    fn supports_fade_wait(&self) -> bool {
+        false
     }
 
     fn play(&mut self) -> Result<()> {
