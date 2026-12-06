@@ -68,6 +68,7 @@ pub struct AlbumSummary {
     pub track_count: i64,
     pub duration_seconds: f64,
     pub is_hi_res: bool,
+    pub representative_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +76,7 @@ pub struct PlaylistSummary {
     pub id: String,
     pub name: String,
     pub track_count: i64,
+    pub duration_seconds: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,7 +584,7 @@ impl LibraryDb {
     pub fn list_albums(&self) -> Result<Vec<AlbumSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT album_id, album, album_artist, MAX(year), MAX(genre),
-                    COUNT(*), COALESCE(SUM(duration_seconds), 0), MAX(is_hi_res)
+                    COUNT(*), COALESCE(SUM(duration_seconds), 0), MAX(is_hi_res), MIN(path)
              FROM tracks
              GROUP BY album_id
              ORDER BY album_artist COLLATE NOCASE, album COLLATE NOCASE",
@@ -597,6 +599,7 @@ impl LibraryDb {
                 track_count: r.get(5)?,
                 duration_seconds: r.get(6)?,
                 is_hi_res: r.get::<_, i32>(7)? != 0,
+                representative_path: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -617,14 +620,109 @@ impl LibraryDb {
             id,
             name: trimmed.to_string(),
             track_count: 0,
+            duration_seconds: 0.0,
         })
+    }
+
+    /// Creates a new playlist (or replaces entries of an existing playlist with the same name)
+    /// from the given track list.
+    pub fn save_queue_as_playlist(
+        &self,
+        name: &str,
+        tracks: &[TrackRecord],
+    ) -> Result<PlaylistSummary> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidArgument("playlist name must not be empty".into()));
+        }
+        let now = Utc::now().timestamp();
+        let key = trimmed.to_lowercase();
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM playlists WHERE name_key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let playlist_id = if let Some(id) = existing_id {
+            self.conn.execute(
+                "DELETE FROM playlist_entries WHERE playlist_id = ?1",
+                params![id],
+            )?;
+            self.conn.execute(
+                "UPDATE playlists SET name = ?1, modified_utc = ?2 WHERE id = ?3",
+                params![trimmed, now, id],
+            )?;
+            id
+        } else {
+            let id = Uuid::now_v7().to_string();
+            self.conn.execute(
+                "INSERT INTO playlists (id, name, name_key, created_utc, modified_utc) VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![id, trimmed, key, now],
+            )?;
+            id
+        };
+
+        for (pos, track) in tracks.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO playlist_entries (playlist_id, position, track_id, path, title, artist, duration_seconds)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    playlist_id,
+                    pos as i64,
+                    track.id,
+                    track.path,
+                    track.title,
+                    track.artist,
+                    track.duration_seconds
+                ],
+            )?;
+        }
+
+        let duration_seconds: f64 = tracks.iter().map(|t| t.duration_seconds).sum();
+        Ok(PlaylistSummary {
+            id: playlist_id,
+            name: trimmed.to_string(),
+            track_count: tracks.len() as i64,
+            duration_seconds,
+        })
+    }
+
+    pub fn add_track_to_playlist(&self, playlist_id: &str, track: &TrackRecord) -> Result<()> {
+        let next_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_entries WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO playlist_entries (playlist_id, position, track_id, path, title, artist, duration_seconds)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                playlist_id,
+                next_pos,
+                track.id,
+                track.path,
+                track.title,
+                track.artist,
+                track.duration_seconds
+            ],
+        )?;
+        self.conn.execute(
+            "UPDATE playlists SET modified_utc = ?1 WHERE id = ?2",
+            params![Utc::now().timestamp(), playlist_id],
+        )?;
+        Ok(())
     }
 
     pub fn list_playlists(&self) -> Result<Vec<PlaylistSummary>> {
         let mut stmt = self.conn.prepare(
-            "SELECT p.id, p.name, COUNT(e.position)
+            "SELECT p.id, p.name, COUNT(e.position),
+                    COALESCE(SUM(COALESCE(t.duration_seconds, e.duration_seconds, 0)), 0)
              FROM playlists p
              LEFT JOIN playlist_entries e ON e.playlist_id = p.id
+             LEFT JOIN tracks t ON t.id = e.track_id
              GROUP BY p.id
              ORDER BY p.name COLLATE NOCASE",
         )?;
@@ -633,8 +731,27 @@ impl LibraryDb {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 track_count: r.get(2)?,
+                duration_seconds: r.get(3)?,
             })
         })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_playlist_tracks(&self, playlist_id: &str) -> Result<Vec<TrackRecord>> {
+        let qualified: String = TRACK_COLUMNS
+            .split(',')
+            .map(|c| format!("t.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {qualified}
+             FROM playlist_entries e
+             JOIN tracks t ON t.id = e.track_id OR t.path = e.path
+             WHERE e.playlist_id = ?1
+             ORDER BY e.position ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![playlist_id], map_track)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -672,6 +789,23 @@ impl LibraryDb {
         let mut stmt = self.conn.prepare("SELECT track_id FROM favorites")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<HashSet<_>, _>>()?)
+    }
+
+    pub fn list_favorite_tracks(&self) -> Result<Vec<TrackRecord>> {
+        let qualified: String = TRACK_COLUMNS
+            .split(',')
+            .map(|c| format!("t.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {qualified}
+             FROM favorites f
+             JOIN tracks t ON t.id = f.track_id
+             ORDER BY f.added_utc DESC, t.title COLLATE NOCASE"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_track)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn radio_pool(&self, filter: &RadioFilter) -> Result<Vec<TrackRecord>> {
@@ -1392,5 +1526,59 @@ mod tests {
         assert_eq!(stats.playlists, 1);
         assert_eq!(stats.favorites, 1);
         assert!(reopened.list_favorite_ids().unwrap().contains(&track_id));
+    }
+
+    #[test]
+    fn playlist_entries_favorite_tracks_and_album_representative_path_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("alb");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::tags::test_helpers::write_test_wav(&dir.join("01.wav"), 44_100, 16, 2, 44_100);
+        crate::tags::test_helpers::write_test_wav(&dir.join("02.wav"), 44_100, 16, 2, 88_200);
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.add_folder(&dir).unwrap();
+        db.scan_all_folders().unwrap();
+
+        let tracks = db.list_tracks(10).unwrap();
+        assert_eq!(tracks.len(), 2);
+
+        let albums = db.list_albums().unwrap();
+        assert_eq!(albums.len(), 1);
+        assert!(!albums[0].representative_path.is_empty());
+
+        let pl = db.create_playlist("Night Drive").unwrap();
+        db.add_track_to_playlist(&pl.id, &tracks[1]).unwrap();
+        db.add_track_to_playlist(&pl.id, &tracks[0]).unwrap();
+
+        let pls = db.list_playlists().unwrap();
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].track_count, 2);
+        assert!(pls[0].duration_seconds > 2.5);
+
+        let pl_tracks = db.list_playlist_tracks(&pl.id).unwrap();
+        assert_eq!(pl_tracks.len(), 2);
+        assert_eq!(pl_tracks[0].id, tracks[1].id);
+        assert_eq!(pl_tracks[1].id, tracks[0].id);
+
+        db.toggle_favorite(&tracks[0].id).unwrap();
+        db.toggle_favorite(&tracks[1].id).unwrap();
+        assert_eq!(db.list_favorite_tracks().unwrap().len(), 2);
+
+        db.toggle_favorite(&tracks[0].id).unwrap();
+        let remaining = db.list_favorite_tracks().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, tracks[1].id);
+
+        // Saving queue as playlist creates & replaces cleanly
+        let saved = db.save_queue_as_playlist("Road Trip", &tracks).unwrap();
+        assert_eq!(saved.track_count, 2);
+        let replaced = db
+            .save_queue_as_playlist("road trip", &tracks[..1])
+            .unwrap();
+        assert_eq!(replaced.id, saved.id);
+        assert_eq!(replaced.track_count, 1);
+        assert_eq!(db.list_playlist_tracks(&saved.id).unwrap().len(), 1);
+        assert!(db.save_queue_as_playlist("   ", &tracks).is_err());
     }
 }

@@ -15,6 +15,9 @@ pub type AudioRenderCallback = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
 pub trait AudioOutputStream: Send {
     fn format(&self) -> PcmFormat;
     fn is_exclusive(&self) -> bool;
+    fn device_name(&self) -> Option<&str> {
+        None
+    }
     fn notice(&self) -> Option<OutputNotice>;
     fn play(&mut self) -> Result<()>;
     fn pause(&mut self) -> Result<()>;
@@ -119,6 +122,7 @@ struct CpalStream {
     tx: Option<mpsc::Sender<CpalCmd>>,
     thread: Option<JoinHandle<()>>,
     format: PcmFormat,
+    device_name: Option<String>,
     notice: Option<OutputNotice>,
     #[cfg(target_os = "windows")]
     exclusive_requested_failed: bool,
@@ -132,7 +136,7 @@ impl CpalStream {
         notice: Option<OutputNotice>,
     ) -> Result<Self> {
         let (ready_tx, ready_rx) =
-            mpsc::sync_channel::<Result<(PcmFormat, Option<OutputNotice>)>>(1);
+            mpsc::sync_channel::<Result<(PcmFormat, Option<String>, Option<OutputNotice>)>>(1);
         let (cmd_tx, cmd_rx) = mpsc::channel::<CpalCmd>();
         let dev_name = device_name.map(|s| s.to_string());
 
@@ -141,8 +145,8 @@ impl CpalStream {
             .spawn(move || {
                 let opened = build_cpal_stream(dev_name.as_deref(), callback, notice);
                 let stream = match opened {
-                    Ok((stream, fmt, resolved_notice)) => {
-                        let _ = ready_tx.send(Ok((fmt, resolved_notice)));
+                    Ok((stream, fmt, resolved_name, resolved_notice)) => {
+                        let _ = ready_tx.send(Ok((fmt, resolved_name, resolved_notice)));
                         stream
                     }
                     Err(err) => {
@@ -172,7 +176,7 @@ impl CpalStream {
             })
             .map_err(|e| Error::Audio(format!("cannot spawn cpal thread: {e}")))?;
 
-        let (format, resolved_notice) = ready_rx
+        let (format, resolved_name, resolved_notice) = ready_rx
             .recv()
             .map_err(|_| Error::Audio("cpal thread terminated during init".into()))??;
 
@@ -180,6 +184,7 @@ impl CpalStream {
             tx: Some(cmd_tx),
             thread: Some(handle),
             format,
+            device_name: resolved_name,
             notice: resolved_notice,
             #[cfg(target_os = "windows")]
             exclusive_requested_failed: false,
@@ -191,7 +196,7 @@ fn build_cpal_stream(
     device_name: Option<&str>,
     mut callback: AudioRenderCallback,
     mut notice: Option<OutputNotice>,
-) -> Result<(Stream, PcmFormat, Option<OutputNotice>)> {
+) -> Result<(Stream, PcmFormat, Option<String>, Option<OutputNotice>)> {
     let host = cpal::default_host();
     let device = if let Some(target) = device_name.filter(|s| !s.trim().is_empty()) {
         let found = host
@@ -214,6 +219,7 @@ fn build_cpal_stream(
             .ok_or_else(|| Error::Audio("no default output audio device".into()))?
     };
 
+    let resolved_name = device.name().ok();
     let default_cfg = device
         .default_output_config()
         .map_err(|e| Error::Audio(format!("cannot read device output config: {e}")))?;
@@ -292,7 +298,7 @@ fn build_cpal_stream(
         }
     };
 
-    Ok((stream, pcm_format, notice))
+    Ok((stream, pcm_format, resolved_name, notice))
 }
 
 impl AudioOutputStream for CpalStream {
@@ -302,6 +308,10 @@ impl AudioOutputStream for CpalStream {
 
     fn is_exclusive(&self) -> bool {
         false
+    }
+
+    fn device_name(&self) -> Option<&str> {
+        self.device_name.as_deref()
     }
 
     fn notice(&self) -> Option<OutputNotice> {
@@ -418,6 +428,7 @@ mod wasapi_exclusive {
 
     pub struct WasapiExclusiveStream {
         format: PcmFormat,
+        device_name: Option<String>,
         notice: Option<OutputNotice>,
         tx: Option<mpsc::Sender<Cmd>>,
         thread: Option<JoinHandle<()>>,
@@ -430,7 +441,7 @@ mod wasapi_exclusive {
             callback_slot: Arc<Mutex<Option<AudioRenderCallback>>>,
         ) -> Result<Self> {
             let (ready_tx, ready_rx) =
-                mpsc::sync_channel::<Result<(PcmFormat, Option<OutputNotice>)>>(1);
+                mpsc::sync_channel::<Result<(PcmFormat, Option<String>, Option<OutputNotice>)>>(1);
             let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
             let dev_name = device_name.map(|s| s.to_string());
 
@@ -455,7 +466,7 @@ mod wasapi_exclusive {
                         return;
                     };
 
-                    let _ = ready_tx.send(Ok((opened_pcm, notice)));
+                    let _ = ready_tx.send(Ok((opened_pcm, resolved_name.clone(), notice)));
 
                     run_wasapi_loop(
                         resolved_name,
@@ -470,12 +481,13 @@ mod wasapi_exclusive {
                 })
                 .map_err(|e| Error::Audio(format!("cannot spawn wasapi thread: {e}")))?;
 
-            let (format, notice) = ready_rx
+            let (format, resolved_name, notice) = ready_rx
                 .recv()
                 .map_err(|_| Error::Audio("wasapi thread terminated during init".into()))??;
 
             Ok(Self {
                 format,
+                device_name: resolved_name,
                 notice,
                 tx: Some(cmd_tx),
                 thread: Some(handle),
@@ -784,6 +796,10 @@ mod wasapi_exclusive {
             true
         }
 
+        fn device_name(&self) -> Option<&str> {
+            self.device_name.as_deref()
+        }
+
         fn notice(&self) -> Option<OutputNotice> {
             self.notice.clone()
         }
@@ -886,6 +902,10 @@ impl AudioOutputStream for NullStream {
 
     fn is_exclusive(&self) -> bool {
         self.exclusive
+    }
+
+    fn device_name(&self) -> Option<&str> {
+        Some("Null Output")
     }
 
     fn notice(&self) -> Option<OutputNotice> {
@@ -1046,6 +1066,10 @@ impl AudioOutputStream for CaptureStream {
 
     fn is_exclusive(&self) -> bool {
         self.is_exclusive
+    }
+
+    fn device_name(&self) -> Option<&str> {
+        Some("Capture Test Device")
     }
 
     fn notice(&self) -> Option<OutputNotice> {

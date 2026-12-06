@@ -11,6 +11,7 @@ use crate::accent::{self, AccentPalette};
 use crate::Result;
 
 pub const COVER_CACHE_SIZE: u32 = 256;
+pub const THUMB_CACHE_SIZE: u32 = 72;
 
 const FOLDER_COVER_NAMES: &[&str] = &[
     "cover", "folder", "front", "album", "artwork", "albumart", "disc",
@@ -29,6 +30,14 @@ pub struct DecodedCover {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub accent: AccentPalette,
+    pub cache_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedThumb {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
     pub cache_path: PathBuf,
 }
 
@@ -119,6 +128,60 @@ pub fn load_or_cache_cover(
     let _ = square.save(&cache_path);
 
     Ok(Some(decoded_from_image(square, cache_path)))
+}
+
+/// Fast low-resolution (72x72) thumbnail loader for album lists.
+/// Skips accent extraction and caches a dedicated `<hash>_72.png` so list rendering stays instant.
+pub fn load_or_cache_thumb(
+    covers_dir: &Path,
+    album_key: &str,
+    track_path: &Path,
+) -> Result<Option<DecodedThumb>> {
+    let hash = fnv1a_hex(album_key);
+    let thumb_path = covers_dir.join(format!("{hash}_{THUMB_CACHE_SIZE}.png"));
+
+    if thumb_path.exists() {
+        if let Ok(img) = image::open(&thumb_path) {
+            return Ok(Some(thumb_from_image(img, thumb_path)));
+        }
+    }
+
+    // Reuse existing 256x256 full cover cache if present instead of re-reading the audio file
+    let full_path = covers_dir.join(format!("{hash}.png"));
+    let src_img = if full_path.exists() {
+        image::open(&full_path).ok()
+    } else {
+        None
+    };
+
+    let img = match src_img {
+        Some(i) => i,
+        None => {
+            let Some(bytes) = extract_cover_bytes(track_path) else {
+                return Ok(None);
+            };
+            let Ok(i) = image::load_from_memory(&bytes) else {
+                return Ok(None);
+            };
+            i
+        }
+    };
+
+    let thumb = crop_and_resize_square(&img, THUMB_CACHE_SIZE);
+    std::fs::create_dir_all(covers_dir)?;
+    let _ = thumb.save(&thumb_path);
+    Ok(Some(thumb_from_image(thumb, thumb_path)))
+}
+
+fn thumb_from_image(img: DynamicImage, cache_path: PathBuf) -> DecodedThumb {
+    let rgba_img = img.to_rgba8();
+    let (width, height) = rgba_img.dimensions();
+    DecodedThumb {
+        width,
+        height,
+        rgba: rgba_img.into_raw(),
+        cache_path,
+    }
 }
 
 fn decoded_from_image(img: DynamicImage, cache_path: PathBuf) -> DecodedCover {
@@ -227,5 +290,34 @@ mod tests {
         assert!(load_or_cache_cover(&covers_dir, "corrupt::album", &track)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn loads_and_caches_low_res_72px_thumbnail_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let album_dir = tmp.path().join("alb");
+        let covers_dir = tmp.path().join("covers");
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        let cover_file = album_dir.join("cover.png");
+        ImageBuffer::from_pixel(300, 200, Rgba([230u8, 100, 60, 255]))
+            .save(&cover_file)
+            .unwrap();
+        let fake_track = album_dir.join("01.flac");
+        std::fs::write(&fake_track, b"").unwrap();
+
+        let thumb = load_or_cache_thumb(&covers_dir, "a::b", &fake_track)
+            .unwrap()
+            .expect("should build 72px thumb");
+        assert_eq!(thumb.width, THUMB_CACHE_SIZE);
+        assert_eq!(thumb.height, THUMB_CACHE_SIZE);
+        assert!(thumb.cache_path.exists());
+
+        // Cached thumbnail works even after original cover is removed
+        std::fs::remove_file(&cover_file).unwrap();
+        let cached = load_or_cache_thumb(&covers_dir, "a::b", &fake_track)
+            .unwrap()
+            .expect("should hit thumb cache");
+        assert_eq!(cached.width, THUMB_CACHE_SIZE);
     }
 }

@@ -42,12 +42,27 @@ pub struct PlaybackStatus {
     pub exclusive_active: bool,
     pub gapless: bool,
     pub stream_format: Option<PcmFormat>,
+    pub output_device_name: Option<String>,
+    pub queue_count: usize,
+    pub queue_duration_seconds: f64,
     pub notice: Option<OutputNotice>,
     pub underruns: u64,
     pub skipped: Vec<SkippedTrack>,
     pub is_radio: bool,
     pub radio_description: Option<String>,
     pub radio_pool_count: usize,
+}
+
+impl PlaybackStatus {
+    /// True when the user enabled Exclusive mode, but the active output fell back to shared mode.
+    pub fn is_exclusive_refused(&self) -> bool {
+        self.exclusive_requested
+            && ((self.stream_format.is_some() && !self.exclusive_active)
+                || matches!(
+                    self.notice,
+                    Some(OutputNotice::ExclusiveFellBackToShared { .. })
+                ))
+    }
 }
 
 struct ActiveRadio {
@@ -334,6 +349,9 @@ impl PlaybackEngine {
             return Ok(());
         }
         self.exclusive = exclusive;
+        if !exclusive {
+            self.last_notice = None;
+        }
         self.reopen_current_if_active()
     }
 
@@ -385,6 +403,39 @@ impl PlaybackEngine {
         }
 
         self.start_or_retarget_index(start, 0.0, auto_play, true)
+    }
+
+    /// Appends tracks to the end of the current queue without interrupting playback.
+    /// If the queue is empty, loads the tracks paused and ready to play.
+    pub fn append_tracks(&mut self, tracks: Vec<TrackRecord>) -> Result<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let was_empty = self.nav.lock().unwrap().queue.is_empty();
+        if was_empty {
+            return self.load_queue(tracks, 0, false);
+        }
+        let mut nav = self.nav.lock().unwrap();
+        nav.radio = None;
+        let base = nav.queue.len();
+        let added = tracks.len();
+        nav.queue.extend(tracks);
+        for idx in base..base + added {
+            nav.play_order.push(idx);
+        }
+        Ok(())
+    }
+
+    /// Stops playback and clears the entire queue (and any active radio session).
+    pub fn clear_queue(&mut self) {
+        self.stop();
+        self.skipped.clear();
+        self.current_index = None;
+        let mut nav = self.nav.lock().unwrap();
+        nav.queue.clear();
+        nav.play_order.clear();
+        nav.decode_order_pos = 0;
+        nav.radio = None;
     }
 
     pub fn start_radio(
@@ -648,21 +699,32 @@ impl PlaybackEngine {
         let is_radio = nav.is_radio();
         let repeat = nav.repeat;
         let shuffle = nav.shuffle && !is_radio;
+        let queue_count = if is_radio {
+            radio_pool_count
+        } else {
+            nav.queue.len()
+        };
+        let queue_duration_seconds: f64 = nav.queue.iter().map(|t| t.duration_seconds).sum();
         drop(nav);
 
-        let (stream_format, exclusive_active, underruns, mut skipped) =
+        let (stream_format, output_device_name, exclusive_active, underruns, mut skipped) =
             if let Some(session) = &self.session {
                 let s_skipped = session.shared.timeline.lock().unwrap().skipped.clone();
                 let mut merged = self.skipped.clone();
                 merged.extend(s_skipped);
                 (
                     Some(session.stream.format()),
+                    session
+                        .stream
+                        .device_name()
+                        .map(|s| s.to_string())
+                        .or_else(|| self.device_name.clone()),
                     session.stream.is_exclusive(),
                     session.shared.underruns.load(Ordering::Acquire),
                     merged,
                 )
             } else {
-                (None, false, 0, self.skipped.clone())
+                (None, self.device_name.clone(), false, 0, self.skipped.clone())
             };
         skipped.dedup_by(|a, b| a.path == b.path && a.reason == b.reason);
 
@@ -679,6 +741,9 @@ impl PlaybackEngine {
             exclusive_active,
             gapless: self.gapless,
             stream_format,
+            output_device_name,
+            queue_count,
+            queue_duration_seconds,
             notice: self.last_notice.clone(),
             underruns,
             skipped,
@@ -1624,11 +1689,18 @@ mod tests {
         let st = engine.status();
         assert!(st.exclusive_requested);
         assert!(!st.exclusive_active);
+        assert!(st.is_exclusive_refused());
         assert!(matches!(
             st.notice,
             Some(OutputNotice::ExclusiveFellBackToShared { .. })
         ));
         assert_eq!(st.stream_format.unwrap().sample_rate, 48_000);
+
+        // Turning Exclusive off clears the refused state & notice
+        engine.set_exclusive(false).unwrap();
+        let st_off = engine.status();
+        assert!(!st_off.is_exclusive_refused());
+        assert!(st_off.notice.is_none());
     }
 
     #[test]
@@ -1842,5 +1914,47 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert!((engine.status().position_seconds - paused_pos).abs() < 0.015);
         engine.stop();
+    }
+
+    #[test]
+    fn append_tracks_clear_queue_and_status_runtime_and_device_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p1 = tmp.path().join("one.wav");
+        let p2 = tmp.path().join("two.wav");
+        write_pcm16_wav(&p1, 44_100, 2, &vec![4000i16; 8820]);
+        write_pcm16_wav(&p2, 44_100, 2, &vec![-4000i16; 8820]);
+
+        let cap = CaptureAudioProvider::new();
+        let mut engine = PlaybackEngine::new(Arc::new(cap));
+        let t1 = make_track_record("one", &p1, 44_100, 120.0);
+        let t2 = make_track_record("two", &p2, 44_100, 185.0);
+
+        // Appending onto empty queue loads track paused & ready
+        engine.append_tracks(vec![t1]).unwrap();
+        let st1 = engine.status();
+        assert_eq!(st1.queue_count, 1);
+        assert!((st1.queue_duration_seconds - 120.0).abs() < 1e-6);
+        assert_eq!(st1.output_device_name.as_deref(), Some("Capture Test Device"));
+        assert_eq!(st1.state, PlaybackState::Paused);
+
+        // Start playing then append another track without stopping playback
+        engine.play().unwrap();
+        engine.append_tracks(vec![t2]).unwrap();
+        let st2 = engine.status();
+        assert_eq!(st2.state, PlaybackState::Playing);
+        assert_eq!(st2.queue_count, 2);
+        assert!((st2.queue_duration_seconds - 305.0).abs() < 1e-6);
+
+        // Empty append is a safe no-op
+        engine.append_tracks(Vec::new()).unwrap();
+        assert_eq!(engine.status().queue_count, 2);
+
+        // Clear queue stops playback and empties queue & duration
+        engine.clear_queue();
+        let st3 = engine.status();
+        assert_eq!(st3.state, PlaybackState::Stopped);
+        assert_eq!(st3.queue_count, 0);
+        assert_eq!(st3.queue_duration_seconds, 0.0);
+        assert!(st3.current_track.is_none());
     }
 }

@@ -1,13 +1,16 @@
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
 
 use musicspin_core::accent::{AccentPalette, Rgb};
 use musicspin_core::audio::output::{AudioOutputProvider, SystemAudioProvider};
+use musicspin_core::audio::TrackFormat;
 use musicspin_core::covers;
-use musicspin_core::db::LibraryDb;
+use musicspin_core::db::{AlbumSummary, LibraryDb, PlaylistSummary, TrackRecord};
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
@@ -21,13 +24,61 @@ use slint::{
 
 slint::include_modules!();
 
+const EXPANDED_W: f32 = 560.0;
+const COMPACT_W: f32 = 264.0;
+const WINDOW_H: f32 = 382.0;
+
+const MARQUEE_SPEED_PX_PER_SEC: f32 = 36.0;
+const MARQUEE_REST_SECS: f64 = 1.2;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ListOptions {
+    pub sort_by: i32,     // 0=Name, 1=Artist, 2=Album, 3=Year, 4=Duration
+    pub sort_desc: bool,
+    pub group_by: i32,    // 0=None, 1=Artist, 2=Album, 3=Year, 4=Genre
+    pub filter_mode: i32, // 0=All, 1=Hi-Res, 2=Lossless, 3=Favorites
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum GroupedRow<T> {
+    Header(String),
+    Item(T),
+}
+
+struct ThumbReq {
+    album_id: String,
+    sample_path: PathBuf,
+}
+
+struct ThumbRes {
+    album_id: String,
+    rgba: Option<(Vec<u8>, u32, u32)>,
+}
+
 struct UiState {
     engine: PlaybackEngine,
     current_accent: AccentPalette,
     last_track_id: Option<String>,
+    last_queue_sig: (usize, Option<usize>, bool),
     saved_volume: f32,
     covers_dir: PathBuf,
     output_devices: Vec<Option<String>>,
+    default_device_name: String,
+    configured_device: Option<String>,
+    thumb_cache: HashMap<String, Option<Image>>,
+    thumb_pending: HashSet<String>,
+    thumb_tx: mpsc::Sender<ThumbReq>,
+    thumb_rx: mpsc::Receiver<ThumbRes>,
+    search_query: String,
+    list_options: ListOptions,
+    view_mode: i32,
+    all_tracks: Vec<TrackRecord>,
+    all_albums: Vec<AlbumSummary>,
+    all_playlists: Vec<PlaylistSummary>,
+    lossless_albums: HashSet<String>,
+    favorite_ids: HashSet<String>,
+    favorite_albums: HashSet<String>,
+    favorite_tracks: Vec<TrackRecord>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,14 +90,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let provider: Arc<dyn AudioOutputProvider> = Arc::new(SystemAudioProvider);
     let mut output_devices: Vec<Option<String>> = vec![None];
+    let mut default_device_name = "System default".to_string();
     if let Ok(devs) = provider.list_devices() {
         for d in devs {
+            if d.is_default {
+                default_device_name = d.name.clone();
+            }
             output_devices.push(Some(d.name));
         }
     }
 
     let mut engine = PlaybackEngine::new(provider);
-    {
+    let configured_device = {
         let s = settings.borrow();
         engine.set_gapless(s.gapless);
         engine.set_volume(s.volume as f32);
@@ -54,47 +109,129 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine.set_shuffle(s.shuffle);
         let _ = engine.set_exclusive(s.exclusive_mode);
         let _ = engine.set_device_name(s.output_device.clone());
-    }
+        s.output_device.clone()
+    };
+
+    let (thumb_tx, worker_rx) = mpsc::channel::<ThumbReq>();
+    let (worker_tx, thumb_rx) = mpsc::channel::<ThumbRes>();
+    let worker_covers_dir = data_dir.covers_dir();
+    let _ = thread::Builder::new()
+        .name("musicspin-thumbs".into())
+        .spawn(move || {
+            while let Ok(req) = worker_rx.recv() {
+                let rgba = covers::load_or_cache_thumb(
+                    &worker_covers_dir,
+                    &req.album_id,
+                    &req.sample_path,
+                )
+                .ok()
+                .flatten()
+                .map(|t| (t.rgba, t.width, t.height));
+                if worker_tx
+                    .send(ThumbRes {
+                        album_id: req.album_id,
+                        rgba,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
 
     let ui_state = Rc::new(RefCell::new(UiState {
         engine,
         current_accent: AccentPalette::default(),
         last_track_id: None,
+        last_queue_sig: (usize::MAX, None, false),
         saved_volume: settings.borrow().volume.clamp(0.05, 1.0) as f32,
         covers_dir: data_dir.covers_dir(),
         output_devices,
+        default_device_name,
+        configured_device,
+        thumb_cache: HashMap::new(),
+        thumb_pending: HashSet::new(),
+        thumb_tx,
+        thumb_rx,
+        search_query: String::new(),
+        list_options: ListOptions::default(),
+        view_mode: 0,
+        all_tracks: Vec::new(),
+        all_albums: Vec::new(),
+        all_playlists: Vec::new(),
+        lossless_albums: HashSet::new(),
+        favorite_ids: HashSet::new(),
+        favorite_albums: HashSet::new(),
+        favorite_tracks: Vec::new(),
     }));
 
     let window = MainWindow::new()?;
     apply_settings_to_ui(&window, &settings.borrow());
-    refresh_library_summary(&window, &db.borrow());
-    reload_queue(&window, &db.borrow(), &mut ui_state.borrow_mut(), false, false);
+    refresh_library_cache(&window, &db.borrow(), &mut ui_state.borrow_mut());
+    load_initial_queue(&window, &db.borrow(), &mut ui_state.borrow_mut());
 
-    // Disc rotation timer (the only animation Nano runs)
+    // 60fps animation timer: disc rotation + hover bar ping-pong marquee
     let spin_timer = Timer::default();
     {
         let weak = window.as_weak();
         let settings = Rc::clone(&settings);
+        let marquee_state = RefCell::new((String::new(), 0.0_f64));
         spin_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             let Some(win) = weak.upgrade() else { return };
-            if !win.get_playing() {
-                return;
+
+            // 1. Disc rotation (honors spin_enabled; locks at 0deg upright when disabled)
+            if !win.get_spin_enabled() {
+                if win.get_disc_angle() != 0.0 {
+                    win.set_disc_angle(0.0);
+                }
+            } else if win.get_playing() {
+                let s = settings.borrow();
+                let deg_per_sec = (s.record_speed_rpm / 60.0) * 360.0 * (s.spin_scale / 100.0);
+                let next = (win.get_disc_angle() + (deg_per_sec * 0.016) as f32) % 360.0;
+                win.set_disc_angle(next);
             }
-            let s = settings.borrow();
-            let deg_per_sec = (s.record_speed_rpm / 60.0) * 360.0 * (s.spin_scale / 100.0);
-            let next = (win.get_disc_angle() + (deg_per_sec * 0.016) as f32) % 360.0;
-            win.set_disc_angle(next);
+
+            // 2. Second bottom bar ping-pong marquee (runs regardless of playback/spin state)
+            let cur_hover = win.get_hover_info_text();
+            let mut ms = marquee_state.borrow_mut();
+            if cur_hover.as_str() != ms.0.as_str() {
+                ms.0.clear();
+                ms.0.push_str(cur_hover.as_str());
+                ms.1 = 0.0;
+                if win.get_hover_marquee_offset() != 0.0 {
+                    win.set_hover_marquee_offset(0.0);
+                }
+            } else if !ms.0.is_empty() {
+                let overflow = win.get_hover_marquee_overflow();
+                if overflow > 0.5 {
+                    ms.1 += 0.016;
+                    let off = marquee_offset(
+                        ms.1,
+                        overflow,
+                        MARQUEE_SPEED_PX_PER_SEC,
+                        MARQUEE_REST_SECS,
+                    );
+                    win.set_hover_marquee_offset(off);
+                } else {
+                    ms.1 = 0.0;
+                    if win.get_hover_marquee_offset() != 0.0 {
+                        win.set_hover_marquee_offset(0.0);
+                    }
+                }
+            }
         });
     }
 
-    // Playback progress & gapless track-advance sync timer (50 ms)
+    // Playback progress, gapless advance, and background album-thumbnail sync timer (50 ms)
     let sync_timer = Timer::default();
     {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
         sync_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
             let Some(win) = weak.upgrade() else { return };
-            sync_playback_to_ui(&win, &mut ui_state.borrow_mut());
+            let mut st = ui_state.borrow_mut();
+            drain_ready_thumbs(&win, &mut st);
+            sync_playback_to_ui(&win, &mut st);
         });
     }
 
@@ -129,7 +266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Playback & transport controls
+    // Transport controls
     {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
@@ -138,17 +275,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut st = ui_state.borrow_mut();
             let _ = st.engine.toggle_play();
             sync_playback_to_ui(&win, &mut st);
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let ui_state = Rc::clone(&ui_state);
-        window.on_select_track(move |idx| {
-            let Some(win) = weak.upgrade() else { return };
-            let mut st = ui_state.borrow_mut();
-            if st.engine.select_index(idx.max(0) as usize, true).is_ok() {
-                sync_playback_to_ui(&win, &mut st);
-            }
         });
     }
     {
@@ -229,7 +355,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(win) = weak.upgrade() {
                 let next = !win.get_exclusive_mode();
                 win.set_exclusive_mode(next);
-                let _ = ui_state.borrow_mut().engine.set_exclusive(next);
+                let mut st = ui_state.borrow_mut();
+                let _ = st.engine.set_exclusive(next);
+                sync_playback_to_ui(&win, &mut st);
                 settings.borrow_mut().exclusive_mode = next;
                 let _ = settings.borrow().save(&path);
             }
@@ -242,7 +370,181 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let open = !win.get_queue_open();
                 win.set_queue_open(open);
                 win.window()
-                    .set_size(LogicalSize::new(if open { 540.0 } else { 264.0 }, 334.0));
+                    .set_size(LogicalSize::new(if open { EXPANDED_W } else { COMPACT_W }, WINDOW_H));
+            }
+        });
+    }
+
+    // Search bar & Filter / Sort / Group
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_search_changed(move |query| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.search_query = query.to_string();
+            refresh_active_view(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_filter_changed(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.list_options = ListOptions {
+                sort_by: win.get_sort_by(),
+                sort_desc: win.get_sort_desc(),
+                group_by: win.get_group_by(),
+                filter_mode: win.get_filter_mode(),
+            };
+            refresh_active_view(&win, &mut st);
+        });
+    }
+
+    // View tabs (0=Queue, 1=Albums, 2=AllSongs, 3=Playlists, 4=Favorites, 5=Radio)
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_select_view_mode(move |mode| {
+            let Some(win) = weak.upgrade() else { return };
+            switch_view_mode(&win, &db.borrow(), &mut ui_state.borrow_mut(), mode);
+        });
+    }
+
+    // Queue actions
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_select_queue_track(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if idx >= 0 && st.engine.select_index(idx as usize, true).is_ok() {
+                sync_playback_to_ui(&win, &mut st);
+                refresh_active_view(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_clear_queue(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.engine.clear_queue();
+            st.last_track_id = None;
+            st.last_queue_sig = (usize::MAX, None, false);
+            apply_empty_deck(&win, &st);
+            refresh_active_view(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_save_queue_as_playlist(move |name| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let tracks: Vec<TrackRecord> = st
+                .engine
+                .visible_queue()
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            if tracks.is_empty() {
+                return;
+            }
+            if db
+                .borrow()
+                .save_queue_as_playlist(name.as_str(), &tracks)
+                .is_ok()
+            {
+                st.all_playlists = db.borrow().list_playlists().unwrap_or_default();
+                refresh_active_view(&win, &mut st);
+            }
+        });
+    }
+
+    // Album actions
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_play_album(move |album_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let Ok(tracks) = db.borrow().list_album_tracks(album_id.as_str()) else {
+                return;
+            };
+            if tracks.is_empty() {
+                return;
+            }
+            let mut st = ui_state.borrow_mut();
+            let _ = st.engine.load_queue(tracks, 0, true);
+            sync_playback_to_ui(&win, &mut st);
+            refresh_active_view(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_add_album_to_queue(move |album_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let Ok(tracks) = db.borrow().list_album_tracks(album_id.as_str()) else {
+                return;
+            };
+            let mut st = ui_state.borrow_mut();
+            let _ = st.engine.append_tracks(tracks);
+            sync_playback_to_ui(&win, &mut st);
+            refresh_active_view(&win, &mut st);
+        });
+    }
+
+    // Song & Favorites actions
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_play_song(move |track_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let source_list: Vec<TrackRecord> = if st.view_mode == 4 {
+                prepare_tracks(
+                    &st.favorite_tracks,
+                    &st.search_query,
+                    st.list_options,
+                    &st.favorite_ids,
+                )
+            } else {
+                prepare_tracks(
+                    &st.all_tracks,
+                    &st.search_query,
+                    st.list_options,
+                    &st.favorite_ids,
+                )
+            };
+            if let Some(pos) = source_list.iter().position(|t| t.id == track_id.as_str()) {
+                let _ = st.engine.load_queue(source_list, pos, true);
+                sync_playback_to_ui(&win, &mut st);
+                refresh_active_view(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_add_song_to_queue(move |track_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if let Some(track) = st
+                .all_tracks
+                .iter()
+                .find(|t| t.id == track_id.as_str())
+                .cloned()
+            {
+                let _ = st.engine.append_tracks(vec![track]);
+                sync_playback_to_ui(&win, &mut st);
+                refresh_active_view(&win, &mut st);
             }
         });
     }
@@ -250,73 +552,114 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
         let ui_state = Rc::clone(&ui_state);
-        window.on_select_queue_mode(move |mode| {
-            if let Some(win) = weak.upgrade() {
-                win.set_queue_mode(mode);
-                let is_radio = mode == 2;
-                win.set_radio_on_air(is_radio);
-                let was_playing = win.get_playing();
-                reload_queue(
-                    &win,
-                    &db.borrow(),
-                    &mut ui_state.borrow_mut(),
-                    is_radio,
-                    was_playing,
-                );
+        window.on_toggle_favorite(move |track_id| {
+            let Some(win) = weak.upgrade() else { return };
+            if db.borrow().toggle_favorite(track_id.as_str()).is_ok() {
+                let mut st = ui_state.borrow_mut();
+                refresh_favorites_cache(&win, &db.borrow(), &mut st);
+                refresh_active_view(&win, &mut st);
             }
+        });
+    }
+
+    // Playlist actions
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_play_playlist(move |playlist_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let Ok(tracks) = db.borrow().list_playlist_tracks(playlist_id.as_str()) else {
+                return;
+            };
+            if tracks.is_empty() {
+                return;
+            }
+            let mut st = ui_state.borrow_mut();
+            let _ = st.engine.load_queue(tracks, 0, true);
+            sync_playback_to_ui(&win, &mut st);
+            refresh_active_view(&win, &mut st);
         });
     }
     {
         let weak = window.as_weak();
+        let db = Rc::clone(&db);
         let ui_state = Rc::clone(&ui_state);
-        window.on_end_radio(move || {
-            if let Some(win) = weak.upgrade() {
-                win.set_radio_on_air(false);
-                win.set_queue_mode(0);
-                let mut st = ui_state.borrow_mut();
-                st.engine.end_radio();
-                sync_playback_to_ui(&win, &mut st);
-            }
+        window.on_add_playlist_to_queue(move |playlist_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let Ok(tracks) = db.borrow().list_playlist_tracks(playlist_id.as_str()) else {
+                return;
+            };
+            let mut st = ui_state.borrow_mut();
+            let _ = st.engine.append_tracks(tracks);
+            sync_playback_to_ui(&win, &mut st);
+            refresh_active_view(&win, &mut st);
         });
     }
+
+    // Radio
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_end_radio(move || {
+            let Some(win) = weak.upgrade() else { return };
+            win.set_radio_on_air(false);
+            let mut st = ui_state.borrow_mut();
+            st.engine.end_radio();
+            st.view_mode = 0;
+            win.set_view_mode(0);
+            sync_playback_to_ui(&win, &mut st);
+            refresh_active_view(&win, &mut st);
+        });
+    }
+
+    // Hamburger menu items
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
         let ui_state = Rc::clone(&ui_state);
         window.on_select_menu_item(move |item| {
-            if let Some(win) = weak.upgrade() {
-                match item.as_str() {
-                    "albums" => {
-                        win.set_queue_open(true);
-                        win.window().set_size(LogicalSize::new(540.0, 334.0));
-                        win.set_queue_mode(1);
-                        win.set_radio_on_air(false);
-                        let was_playing = win.get_playing();
-                        reload_queue(&win, &db.borrow(), &mut ui_state.borrow_mut(), false, was_playing);
-                    }
-                    "playlists" | "favorites" => {
-                        win.set_queue_open(true);
-                        win.window().set_size(LogicalSize::new(540.0, 334.0));
-                        win.set_queue_mode(0);
-                        win.set_radio_on_air(false);
-                        let was_playing = win.get_playing();
-                        reload_queue(&win, &db.borrow(), &mut ui_state.borrow_mut(), false, was_playing);
-                    }
-                    "radio" => {
-                        win.set_queue_open(true);
-                        win.window().set_size(LogicalSize::new(540.0, 334.0));
-                        win.set_queue_mode(2);
-                        win.set_radio_on_air(true);
-                        reload_queue(&win, &db.borrow(), &mut ui_state.borrow_mut(), true, true);
-                    }
-                    "open-folder" => {
-                        pick_and_scan_folder(&win, &db.borrow(), &mut ui_state.borrow_mut());
-                    }
-                    _ => {}
+            let Some(win) = weak.upgrade() else { return };
+            let ensure_expanded = |w: &MainWindow| {
+                if !w.get_queue_open() {
+                    w.set_queue_open(true);
+                    w.window().set_size(LogicalSize::new(EXPANDED_W, WINDOW_H));
                 }
+            };
+            match item.as_str() {
+                "queue" => {
+                    ensure_expanded(&win);
+                    switch_view_mode(&win, &db.borrow(), &mut ui_state.borrow_mut(), 0);
+                }
+                "albums" => {
+                    ensure_expanded(&win);
+                    switch_view_mode(&win, &db.borrow(), &mut ui_state.borrow_mut(), 1);
+                }
+                "all-songs" => {
+                    ensure_expanded(&win);
+                    switch_view_mode(&win, &db.borrow(), &mut ui_state.borrow_mut(), 2);
+                }
+                "playlists" => {
+                    ensure_expanded(&win);
+                    switch_view_mode(&win, &db.borrow(), &mut ui_state.borrow_mut(), 3);
+                }
+                "favorites" => {
+                    ensure_expanded(&win);
+                    switch_view_mode(&win, &db.borrow(), &mut ui_state.borrow_mut(), 4);
+                }
+                "radio" => {
+                    ensure_expanded(&win);
+                    switch_view_mode(&win, &db.borrow(), &mut ui_state.borrow_mut(), 5);
+                }
+                "open-folder" => {
+                    pick_and_scan_folder(&win, &db.borrow(), &mut ui_state.borrow_mut());
+                }
+                _ => {}
             }
         });
     }
+
+    // Settings & library callbacks
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
@@ -324,6 +667,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         window.on_add_folder(move || {
             if let Some(win) = weak.upgrade() {
                 pick_and_scan_folder(&win, &db.borrow(), &mut ui_state.borrow_mut());
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_rescan_library(move || {
+            if let Some(win) = weak.upgrade() {
+                let _ = db.borrow().scan_all_folders();
+                let mut st = ui_state.borrow_mut();
+                st.thumb_cache.clear();
+                st.thumb_pending.clear();
+                refresh_library_cache(&win, &db.borrow(), &mut st);
+                refresh_active_view(&win, &mut st);
             }
         });
     }
@@ -346,11 +704,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(0);
             let next_dev = st.output_devices[(pos + 1) % st.output_devices.len()].clone();
             let _ = st.engine.set_device_name(next_dev.clone());
+            st.configured_device = next_dev.clone();
             win.set_output_device_label(SharedString::from(
                 next_dev.as_deref().unwrap_or("System default"),
             ));
             settings.borrow_mut().output_device = next_dev;
             let _ = settings.borrow().save(&path);
+            sync_playback_to_ui(&win, &mut st);
         });
     }
     {
@@ -362,6 +722,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(win) = weak.upgrade() else { return };
             let mut s = settings.borrow_mut();
             s.theme = if win.get_dark_theme() { "dark" } else { "light" }.to_string();
+            s.disc_art_mode = if win.get_full_disc_art() { "full" } else { "label" }.to_string();
+            s.spin_enabled = win.get_spin_enabled();
+            if !s.spin_enabled {
+                win.set_disc_angle(0.0);
+            }
             s.record_speed_rpm = match win.get_speed_index() {
                 1 => 33.333,
                 2 => 45.0,
@@ -379,25 +744,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = st.engine.set_exclusive(s.exclusive_mode);
             let palette = st.current_accent;
             apply_accent_to_ui(&win, palette);
-        });
-    }
-    {
-        let weak = window.as_weak();
-        let db = Rc::clone(&db);
-        let ui_state = Rc::clone(&ui_state);
-        window.on_rescan_library(move || {
-            if let Some(win) = weak.upgrade() {
-                let _ = db.borrow().scan_all_folders();
-                refresh_library_summary(&win, &db.borrow());
-                let was_playing = win.get_playing();
-                reload_queue(
-                    &win,
-                    &db.borrow(),
-                    &mut ui_state.borrow_mut(),
-                    win.get_radio_on_air(),
-                    was_playing,
-                );
-            }
+            sync_playback_to_ui(&win, &mut st);
         });
     }
 
@@ -406,115 +753,177 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn switch_view_mode(win: &MainWindow, db: &LibraryDb, state: &mut UiState, mode: i32) {
+    state.view_mode = mode;
+    win.set_view_mode(mode);
+
+    if mode == 5 && !state.engine.status().is_radio {
+        let pool = db.radio_pool(&RadioFilter::default()).unwrap_or_default();
+        if !pool.is_empty() {
+            let favs = db.list_favorite_ids().unwrap_or_default();
+            if state
+                .engine
+                .start_radio(pool, RadioFilter::default(), favs, true)
+                .is_ok()
+            {
+                state.last_track_id = None;
+                sync_playback_to_ui(win, state);
+            }
+        }
+    }
+
+    refresh_active_view(win, state);
+}
+
 fn pick_and_scan_folder(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
         if db.add_folder(&folder).is_ok() {
             let _ = db.scan_all_folders();
-            refresh_library_summary(win, db);
-            reload_queue(win, db, state, win.get_radio_on_air(), false);
+            state.thumb_cache.clear();
+            state.thumb_pending.clear();
+            refresh_library_cache(win, db, state);
+            if state.engine.status().current_track.is_none() && !state.all_tracks.is_empty() {
+                let initial = state.all_tracks.clone();
+                let _ = state.engine.load_queue(initial, 0, false);
+                sync_playback_to_ui(win, state);
+            }
+            refresh_active_view(win, state);
         }
     }
 }
 
 fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
     win.set_dark_theme(s.is_dark());
+    win.set_full_disc_art(s.is_full_disc_art());
+    win.set_spin_enabled(s.spin_enabled);
+    if !s.spin_enabled {
+        win.set_disc_angle(0.0);
+    }
     win.set_exclusive_mode(s.exclusive_mode);
     win.set_shuffle(s.shuffle);
-    win.set_speed_index(if (s.record_speed_rpm - 45.0).abs() < 0.5 {
-        2
-    } else if (s.record_speed_rpm - 33.333).abs() < 0.5 {
-        1
-    } else {
-        0
-    });
-    win.set_spin_scale(s.spin_scale.round().clamp(10.0, 100.0) as i32);
     win.set_volume_levelling(!s.normalization.eq_ignore_ascii_case("off"));
     win.set_volume_in_db(s.volume_in_decibels);
     win.set_watch_library(s.watch_library);
     win.set_eq_enabled(s.equalizer_enabled);
+    win.set_spin_scale((s.spin_scale.round() as i32).clamp(10, 100));
+    let speed_idx = if (s.record_speed_rpm - 45.0).abs() < 1.0 {
+        2
+    } else if (s.record_speed_rpm - 33.333).abs() < 1.0 {
+        1
+    } else {
+        0
+    };
+    win.set_speed_index(speed_idx);
     win.set_output_device_label(SharedString::from(
         s.output_device.as_deref().unwrap_or("System default"),
     ));
 }
 
-fn refresh_library_summary(win: &MainWindow, db: &LibraryDb) {
-    if let Ok(stats) = db.stats() {
-        let label = if stats.folders == 0 {
-            "No folders added".to_string()
-        } else {
-            format!("{} folders · {} tracks", stats.folders, stats.tracks)
-        };
-        win.set_folders_summary(SharedString::from(label));
-    }
+fn refresh_library_cache(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
+    let folders = db.list_folders().unwrap_or_default();
+    let stats = db.stats().ok();
+    let summary = if folders.is_empty() {
+        "No folders added".to_string()
+    } else if let Some(st) = stats {
+        format!(
+            "{} folder{} · {} tracks",
+            folders.len(),
+            if folders.len() == 1 { "" } else { "s" },
+            st.tracks
+        )
+    } else {
+        format!("{} folders", folders.len())
+    };
+    win.set_folders_summary(SharedString::from(summary));
+
+    state.all_tracks = db.list_tracks(50_000).unwrap_or_default();
+    state.all_albums = db.list_albums().unwrap_or_default();
+    state.all_playlists = db.list_playlists().unwrap_or_default();
+    state.lossless_albums = state
+        .all_tracks
+        .iter()
+        .filter(|t| t.is_lossless)
+        .map(|t| t.album_id.clone())
+        .collect();
+    refresh_favorites_cache(win, db, state);
 }
 
-fn reload_queue(
-    win: &MainWindow,
-    db: &LibraryDb,
-    state: &mut UiState,
-    radio: bool,
-    auto_play: bool,
-) {
-    if let Ok(tracks) = db.list_tracks(200) {
-        if !tracks.is_empty() {
-            state.last_track_id = None;
-            let res = if radio {
-                let favs = db.list_favorite_ids().unwrap_or_default();
-                state
-                    .engine
-                    .start_radio(tracks, RadioFilter::default(), favs, auto_play)
-            } else {
-                state.engine.load_queue(tracks, 0, auto_play)
-            };
-            if res.is_ok() {
-                sync_playback_to_ui(win, state);
-                return;
-            }
-        }
-    }
+fn refresh_favorites_cache(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
+    state.favorite_ids = db.list_favorite_ids().unwrap_or_default();
+    state.favorite_tracks = db.list_favorite_tracks().unwrap_or_default();
+    state.favorite_albums = state
+        .favorite_tracks
+        .iter()
+        .map(|t| t.album_id.clone())
+        .collect();
+    win.set_favorites_count_text(SharedString::from(state.favorite_tracks.len().to_string()));
+}
 
-    state.engine.stop();
-    state.last_track_id = None;
-    state.current_accent = AccentPalette::default();
-    win.set_playing(false);
-    win.set_has_cover(false);
-    apply_accent_to_ui(win, state.current_accent);
-
-    // Starter preview items when no music folder has been added yet
-    let items = if radio {
-        win.set_track_title("Blue in Green".into());
-        win.set_track_artist("Miles Davis".into());
-        win.set_elapsed_text("0:00".into());
-        win.set_total_text("5:27".into());
-        win.set_progress(0.0);
-        win.set_queue_header_title("Whole library".into());
-        win.set_radio_pool_text("0 tracks (add folder)".into());
-        vec![
-            sample("01", "Blue in Green", "Miles Davis", "5:27", true, false),
-            sample("02", "Peace Piece", "Bill Evans", "6:42", false, true),
-            sample("03", "Naima", "John Coltrane", "4:21", false, true),
-            sample("04", "In a Silent Way", "Miles Davis", "4:10", false, true),
-        ]
+fn load_initial_queue(win: &MainWindow, _db: &LibraryDb, state: &mut UiState) {
+    if !state.all_tracks.is_empty() {
+        let initial: Vec<TrackRecord> = state.all_tracks.iter().take(200).cloned().collect();
+        let _ = state.engine.load_queue(initial, 0, false);
+        sync_playback_to_ui(win, state);
     } else {
-        win.set_track_title("Nightcall".into());
-        win.set_track_artist("Kavinsky".into());
-        win.set_elapsed_text("0:00".into());
-        win.set_total_text("4:18".into());
-        win.set_progress(0.0);
-        win.set_queue_header_title("Queue".into());
-        vec![
-            sample("01", "Prelude", "Kavinsky", "1:54", false, false),
-            sample("02", "Nightcall", "Kavinsky", "4:18", true, false),
-            sample("03", "Odd Look", "Kavinsky", "4:12", false, false),
-            sample("04", "Roadgame", "Kavinsky", "3:44", false, false),
-        ]
-    };
-    win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
+        apply_empty_deck(win, state);
+    }
+    refresh_active_view(win, state);
+}
+
+fn apply_empty_deck(win: &MainWindow, state: &UiState) {
+    win.set_playing(false);
+    win.set_radio_on_air(false);
+    win.set_has_cover(false);
+    win.set_track_title("No track loaded".into());
+    win.set_track_artist(
+        if state.all_tracks.is_empty() {
+            "Open a folder to scan music"
+        } else {
+            "Select an album, song, or playlist"
+        }
+        .into(),
+    );
+    win.set_progress(0.0);
+    win.set_duration_seconds(0.0);
+    win.set_elapsed_text("0:00".into());
+    win.set_total_text("0:00".into());
+    win.set_is_hi_res(false);
+    win.set_format_name("—".into());
+    let dev = state
+        .configured_device
+        .as_deref()
+        .unwrap_or(state.default_device_name.as_str());
+    win.set_format_details_and_device(SharedString::from(dev));
+    win.set_queue_runtime_text("0 tracks · 0:00".into());
+    win.set_queue_runtime_compact("0:00".into());
 }
 
 fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
     let status = state.engine.status();
+    win.set_exclusive_refused(status.is_exclusive_refused());
+
+    let dev_label = status
+        .output_device_name
+        .as_deref()
+        .or(state.configured_device.as_deref())
+        .unwrap_or(state.default_device_name.as_str());
+
+    let runtime_compact = format_duration_long(status.queue_duration_seconds);
+    let runtime_full = format!(
+        "{} {} · {}",
+        status.queue_count,
+        if status.queue_count == 1 { "track" } else { "tracks" },
+        runtime_compact
+    );
+    win.set_queue_runtime_text(SharedString::from(runtime_full));
+    win.set_queue_runtime_compact(SharedString::from(runtime_compact));
+
     let Some(active) = status.current_track.clone() else {
+        win.set_playing(false);
+        win.set_radio_on_air(status.is_radio);
+        win.set_is_hi_res(false);
+        win.set_format_name("—".into());
+        win.set_format_details_and_device(SharedString::from(dev_label));
         return;
     };
 
@@ -530,21 +939,30 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
     };
     win.set_progress(prog);
 
+    // Bottom status bar: MusicSpin TrackFormat + output device name
+    let tf = TrackFormat::from_track(&active);
+    win.set_is_hi_res(tf.is_hi_res);
+    win.set_format_name(SharedString::from(tf.name.as_str()));
+    let details_and_dev = if tf.details.is_empty() {
+        dev_label.to_string()
+    } else {
+        format!("{}  ·  {}", tf.details, dev_label)
+    };
+    win.set_format_details_and_device(SharedString::from(details_and_dev));
+
+    let queue_sig = (status.queue_count, status.current_index, status.is_radio);
     let track_changed = state.last_track_id.as_deref() != Some(active.id.as_str());
+    let queue_changed = state.last_queue_sig != queue_sig;
+
     if track_changed {
         state.last_track_id = Some(active.id.clone());
         win.set_track_title(SharedString::from(active.title.as_str()));
         win.set_track_artist(SharedString::from(active.artist.as_str()));
         if status.is_radio {
-            win.set_queue_header_title(SharedString::from(
-                status.radio_description.as_deref().unwrap_or("Whole library"),
-            ));
             win.set_radio_pool_text(SharedString::from(format!(
                 "{} tracks",
                 status.radio_pool_count
             )));
-        } else {
-            win.set_queue_header_title(SharedString::from(active.album.as_str()));
         }
 
         match covers::load_or_cache_cover(
@@ -553,12 +971,8 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
             Path::new(&active.path),
         ) {
             Ok(Some(decoded)) => {
-                let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                    &decoded.rgba,
-                    decoded.width,
-                    decoded.height,
-                );
-                win.set_cover_image(Image::from_rgba8(buffer));
+                let img = rgba_to_slint_image(&decoded.rgba, decoded.width, decoded.height);
+                win.set_cover_image(img);
                 win.set_has_cover(true);
                 state.current_accent = decoded.accent;
             }
@@ -568,22 +982,608 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
             }
         }
         apply_accent_to_ui(win, state.current_accent);
+    }
 
-        let visible = state.engine.visible_queue();
-        let active_idx = status.current_index.unwrap_or(0);
-        let items: Vec<QueueTrackItem> = visible
-            .iter()
-            .enumerate()
-            .map(|(i, (t, is_pick))| QueueTrackItem {
-                index_label: SharedString::from(format!("{:02}", i + 1)),
+    if track_changed || queue_changed {
+        state.last_queue_sig = queue_sig;
+        refresh_active_view(win, state);
+    }
+}
+
+fn refresh_active_view(win: &MainWindow, state: &mut UiState) {
+    let q = state.search_query.trim().to_lowercase();
+    let opts = state.list_options;
+    let is_filtered = !q.is_empty() || opts.filter_mode != 0;
+    let status = state.engine.status();
+    let active_track_id = status.current_track.as_ref().map(|t| t.id.as_str());
+
+    match state.view_mode {
+        0 | 5 => {
+            let title = if state.view_mode == 5 && status.is_radio {
+                status
+                    .radio_description
+                    .unwrap_or_else(|| "Whole library".to_string())
+            } else if state.view_mode == 5 {
+                "Radio".to_string()
+            } else {
+                "Queue".to_string()
+            };
+            win.set_panel_header_title(SharedString::from(title));
+            win.set_view_count_text("".into());
+
+            let visible = state.engine.visible_queue();
+            let active_idx = status.current_index.unwrap_or(0);
+            let mut items = Vec::new();
+            for (i, (t, is_pick)) in visible.iter().enumerate() {
+                if !q.is_empty() && !track_matches_query(t, &q) {
+                    continue;
+                }
+                if !track_matches_filter(t, opts.filter_mode, &state.favorite_ids) {
+                    continue;
+                }
+                items.push(QueueTrackItem {
+                    track_id: SharedString::from(t.id.as_str()),
+                    index_label: SharedString::from(format!("{:02}", i + 1)),
+                    title: SharedString::from(t.title.as_str()),
+                    artist: SharedString::from(t.artist.as_str()),
+                    duration: SharedString::from(format_duration(t.duration_seconds)),
+                    active: if status.is_radio { i == 0 } else { i == active_idx },
+                    dimmed: *is_pick,
+                    favorite: state.favorite_ids.contains(&t.id),
+                    queue_index: i as i32,
+                });
+            }
+            win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
+        }
+        1 => {
+            win.set_panel_header_title("Albums".into());
+            let total = state.all_albums.len();
+            let albums = prepare_albums(
+                &state.all_albums,
+                &state.search_query,
+                opts,
+                &state.lossless_albums,
+                &state.favorite_albums,
+            );
+            win.set_view_count_text(SharedString::from(format_count(
+                albums.len(),
+                total,
+                is_filtered,
+            )));
+
+            let grouped = group_albums(albums, opts.group_by);
+            let mut items = Vec::with_capacity(grouped.len());
+            for row in grouped {
+                match row {
+                    GroupedRow::Header(label) => {
+                        items.push(AlbumListItem {
+                            album_id: SharedString::new(),
+                            title: SharedString::from(label),
+                            subtitle: SharedString::new(),
+                            has_cover: false,
+                            cover: Image::default(),
+                            is_header: true,
+                        });
+                    }
+                    GroupedRow::Item(al) => {
+                        let cover_opt =
+                            get_or_request_album_thumb(state, &al.album_id, &al.representative_path);
+                        let mut sub = al.album_artist.clone();
+                        if let Some(y) = al.year {
+                            sub.push_str(&format!(" · {y}"));
+                        }
+                        sub.push_str(&format!(
+                            " · {} {}",
+                            al.track_count,
+                            if al.track_count == 1 { "track" } else { "tracks" }
+                        ));
+                        items.push(AlbumListItem {
+                            album_id: SharedString::from(al.album_id.as_str()),
+                            title: SharedString::from(al.title.as_str()),
+                            subtitle: SharedString::from(sub),
+                            has_cover: cover_opt.is_some(),
+                            cover: cover_opt.unwrap_or_default(),
+                            is_header: false,
+                        });
+                    }
+                }
+            }
+            win.set_albums_list(ModelRc::new(VecModel::from(items)));
+        }
+        2 => {
+            win.set_panel_header_title("All songs".into());
+            let total = state.all_tracks.len();
+            let prepared = prepare_tracks(
+                &state.all_tracks,
+                &state.search_query,
+                opts,
+                &state.favorite_ids,
+            );
+            win.set_view_count_text(SharedString::from(format_count(
+                prepared.len(),
+                total,
+                is_filtered,
+            )));
+            let items = build_song_list_items(
+                group_tracks(prepared, opts.group_by),
+                &state.favorite_ids,
+                active_track_id,
+                false,
+            );
+            win.set_songs_list(ModelRc::new(VecModel::from(items)));
+        }
+        3 => {
+            win.set_panel_header_title("Playlists".into());
+            let total = state.all_playlists.len();
+            let filtered = prepare_playlists(&state.all_playlists, &state.search_query, opts);
+            win.set_view_count_text(SharedString::from(format_count(
+                filtered.len(),
+                total,
+                !q.is_empty(),
+            )));
+            let items: Vec<PlaylistListItem> = filtered
+                .into_iter()
+                .map(|p| PlaylistListItem {
+                    playlist_id: SharedString::from(p.id.as_str()),
+                    name: SharedString::from(p.name.as_str()),
+                    subtitle: SharedString::from(format!(
+                        "{} {} · {}",
+                        p.track_count,
+                        if p.track_count == 1 { "track" } else { "tracks" },
+                        format_duration_long(p.duration_seconds)
+                    )),
+                })
+                .collect();
+            win.set_playlists_list(ModelRc::new(VecModel::from(items)));
+        }
+        4 => {
+            win.set_panel_header_title("Favorites".into());
+            let total = state.favorite_tracks.len();
+            let prepared = prepare_tracks(
+                &state.favorite_tracks,
+                &state.search_query,
+                opts,
+                &state.favorite_ids,
+            );
+            win.set_view_count_text(SharedString::from(format_count(
+                prepared.len(),
+                total,
+                is_filtered,
+            )));
+            let items = build_song_list_items(
+                group_tracks(prepared, opts.group_by),
+                &state.favorite_ids,
+                active_track_id,
+                true,
+            );
+            win.set_favorites_list(ModelRc::new(VecModel::from(items)));
+        }
+        _ => {}
+    }
+}
+
+fn build_song_list_items(
+    rows: Vec<GroupedRow<TrackRecord>>,
+    favorite_ids: &HashSet<String>,
+    active_track_id: Option<&str>,
+    force_favorite: bool,
+) -> Vec<SongListItem> {
+    rows.into_iter()
+        .map(|row| match row {
+            GroupedRow::Header(label) => SongListItem {
+                track_id: SharedString::new(),
+                title: SharedString::from(label),
+                subtitle: SharedString::new(),
+                duration: SharedString::new(),
+                favorite: false,
+                active: false,
+                is_header: true,
+            },
+            GroupedRow::Item(t) => SongListItem {
+                track_id: SharedString::from(t.id.as_str()),
                 title: SharedString::from(t.title.as_str()),
-                artist: SharedString::from(t.artist.as_str()),
+                subtitle: SharedString::from(format!("{} · {}", t.artist, t.album)),
                 duration: SharedString::from(format_duration(t.duration_seconds)),
-                active: if status.is_radio { i == 0 } else { i == active_idx },
-                dimmed: *is_pick,
-            })
-            .collect();
-        win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
+                favorite: force_favorite || favorite_ids.contains(&t.id),
+                active: active_track_id == Some(t.id.as_str()),
+                is_header: false,
+            },
+        })
+        .collect()
+}
+
+fn drain_ready_thumbs(win: &MainWindow, state: &mut UiState) {
+    let mut updated = false;
+    for _ in 0..24 {
+        let Ok(res) = state.thumb_rx.try_recv() else {
+            break;
+        };
+        state.thumb_pending.remove(&res.album_id);
+        let img = res.rgba.map(|(rgba, w, h)| rgba_to_slint_image(&rgba, w, h));
+        state.thumb_cache.insert(res.album_id, img);
+        updated = true;
+    }
+    if updated && state.view_mode == 1 {
+        refresh_active_view(win, state);
+    }
+}
+
+fn get_or_request_album_thumb(state: &mut UiState, album_id: &str, sample_path: &str) -> Option<Image> {
+    if let Some(cached) = state.thumb_cache.get(album_id) {
+        return cached.clone();
+    }
+    if state.thumb_pending.insert(album_id.to_string()) {
+        let _ = state.thumb_tx.send(ThumbReq {
+            album_id: album_id.to_string(),
+            sample_path: PathBuf::from(sample_path),
+        });
+    }
+    None
+}
+
+fn rgba_to_slint_image(rgba: &[u8], width: u32, height: u32) -> Image {
+    let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba, width, height);
+    Image::from_rgba8(buffer)
+}
+
+/// MusicSpin-parity ping-pong marquee offset in pixels.
+/// Rests at `0`, pans forward to `overflow_px` at `speed_px_per_sec`,
+/// rests at `overflow_px`, then pans back to `0` and repeats.
+pub(crate) fn marquee_offset(
+    elapsed_secs: f64,
+    overflow_px: f32,
+    speed_px_per_sec: f32,
+    rest_secs: f64,
+) -> f32 {
+    if overflow_px <= 0.5 || speed_px_per_sec <= 0.0 || elapsed_secs <= 0.0 {
+        return 0.0;
+    }
+    let rest = rest_secs.max(0.0);
+    let travel = f64::from(overflow_px) / f64::from(speed_px_per_sec);
+    let half = rest + travel;
+    let cycle = half * 2.0;
+    if cycle <= 0.0 {
+        return 0.0;
+    }
+    let t = elapsed_secs % cycle;
+    if t < rest {
+        0.0
+    } else if t < half {
+        ((t - rest) * f64::from(speed_px_per_sec)) as f32
+    } else if t < half + rest {
+        overflow_px
+    } else {
+        ((cycle - t) * f64::from(speed_px_per_sec)) as f32
+    }
+}
+
+fn cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+fn cmp_opt_year(a: Option<i32>, b: Option<i32>, desc: bool) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(ya), Some(yb)) => {
+            if desc {
+                yb.cmp(&ya)
+            } else {
+                ya.cmp(&yb)
+            }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn non_empty_or(value: &str, fallback: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn first_letter_group(title: &str) -> String {
+    match title.trim().chars().next() {
+        Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
+        Some(c) if c.is_alphabetic() => c.to_uppercase().to_string(),
+        _ => "#".to_string(),
+    }
+}
+
+fn is_unknown_group_sentinel(label: &str) -> bool {
+    matches!(
+        label,
+        "Unknown artist" | "Unknown album" | "No year" | "Unknown genre" | "#"
+    )
+}
+
+fn compare_group_labels(a: &str, b: &str, group_by: i32) -> std::cmp::Ordering {
+    let a_unk = is_unknown_group_sentinel(a);
+    let b_unk = is_unknown_group_sentinel(b);
+    match (a_unk, b_unk) {
+        (true, false) => return std::cmp::Ordering::Greater,
+        (false, true) => return std::cmp::Ordering::Less,
+        (true, true) => return std::cmp::Ordering::Equal,
+        (false, false) => {}
+    }
+    if group_by == 3 {
+        if let (Ok(ya), Ok(yb)) = (a.parse::<i32>(), b.parse::<i32>()) {
+            return ya.cmp(&yb);
+        }
+    }
+    cmp_ci(a, b)
+}
+
+pub(crate) fn track_matches_filter(
+    t: &TrackRecord,
+    filter_mode: i32,
+    favorites: &HashSet<String>,
+) -> bool {
+    match filter_mode {
+        1 => t.is_hi_res,
+        2 => t.is_lossless,
+        3 => favorites.contains(&t.id),
+        _ => true,
+    }
+}
+
+pub(crate) fn track_group_label(t: &TrackRecord, group_by: i32) -> Option<String> {
+    match group_by {
+        1 => Some(non_empty_or(&t.artist, "Unknown artist")),
+        2 => Some(non_empty_or(&t.album, "Unknown album")),
+        3 => Some(
+            t.year
+                .map(|y| y.to_string())
+                .unwrap_or_else(|| "No year".to_string()),
+        ),
+        4 => Some(
+            t.genre
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unknown genre")
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+fn compare_tracks(a: &TrackRecord, b: &TrackRecord, sort_by: i32, sort_desc: bool) -> std::cmp::Ordering {
+    if sort_by == 3 {
+        return cmp_opt_year(a.year, b.year, sort_desc).then_with(|| cmp_ci(&a.title, &b.title));
+    }
+    let ord = match sort_by {
+        1 => cmp_ci(&a.artist, &b.artist)
+            .then_with(|| cmp_ci(&a.album, &b.album))
+            .then_with(|| a.track_number.cmp(&b.track_number))
+            .then_with(|| cmp_ci(&a.title, &b.title)),
+        2 => cmp_ci(&a.album, &b.album)
+            .then_with(|| a.disc_number.cmp(&b.disc_number))
+            .then_with(|| a.track_number.cmp(&b.track_number))
+            .then_with(|| cmp_ci(&a.title, &b.title)),
+        4 => a
+            .duration_seconds
+            .total_cmp(&b.duration_seconds)
+            .then_with(|| cmp_ci(&a.title, &b.title)),
+        _ => cmp_ci(&a.title, &b.title).then_with(|| cmp_ci(&a.artist, &b.artist)),
+    };
+    if sort_desc {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+pub(crate) fn prepare_tracks(
+    tracks: &[TrackRecord],
+    query: &str,
+    opts: ListOptions,
+    favorites: &HashSet<String>,
+) -> Vec<TrackRecord> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<TrackRecord> = tracks
+        .iter()
+        .filter(|t| {
+            (q.is_empty() || track_matches_query(t, &q))
+                && track_matches_filter(t, opts.filter_mode, favorites)
+        })
+        .cloned()
+        .collect();
+
+    out.sort_by(|a, b| {
+        if opts.group_by != 0 {
+            let ga = track_group_label(a, opts.group_by).unwrap_or_default();
+            let gb = track_group_label(b, opts.group_by).unwrap_or_default();
+            let g_ord = compare_group_labels(&ga, &gb, opts.group_by);
+            if g_ord != std::cmp::Ordering::Equal {
+                return g_ord;
+            }
+        }
+        compare_tracks(a, b, opts.sort_by, opts.sort_desc)
+    });
+    out
+}
+
+pub(crate) fn group_tracks(
+    tracks: Vec<TrackRecord>,
+    group_by: i32,
+) -> Vec<GroupedRow<TrackRecord>> {
+    if group_by == 0 {
+        return tracks.into_iter().map(GroupedRow::Item).collect();
+    }
+    let mut rows = Vec::with_capacity(tracks.len() + 8);
+    let mut current_key: Option<String> = None;
+    for t in tracks {
+        let label = track_group_label(&t, group_by).unwrap_or_default();
+        let key = label.to_lowercase();
+        if current_key.as_deref() != Some(key.as_str()) {
+            rows.push(GroupedRow::Header(label.to_uppercase()));
+            current_key = Some(key);
+        }
+        rows.push(GroupedRow::Item(t));
+    }
+    rows
+}
+
+pub(crate) fn album_matches_filter(
+    a: &AlbumSummary,
+    filter_mode: i32,
+    lossless_albums: &HashSet<String>,
+    fav_albums: &HashSet<String>,
+) -> bool {
+    match filter_mode {
+        1 => a.is_hi_res,
+        2 => lossless_albums.contains(&a.album_id),
+        3 => fav_albums.contains(&a.album_id),
+        _ => true,
+    }
+}
+
+pub(crate) fn album_group_label(a: &AlbumSummary, group_by: i32) -> Option<String> {
+    match group_by {
+        1 => Some(non_empty_or(&a.album_artist, "Unknown artist")),
+        2 => Some(first_letter_group(&a.title)),
+        3 => Some(
+            a.year
+                .map(|y| y.to_string())
+                .unwrap_or_else(|| "No year".to_string()),
+        ),
+        4 => Some(
+            a.genre
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unknown genre")
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+fn compare_albums(a: &AlbumSummary, b: &AlbumSummary, sort_by: i32, sort_desc: bool) -> std::cmp::Ordering {
+    if sort_by == 3 {
+        return cmp_opt_year(a.year, b.year, sort_desc).then_with(|| cmp_ci(&a.title, &b.title));
+    }
+    let ord = match sort_by {
+        1 => cmp_ci(&a.album_artist, &b.album_artist).then_with(|| cmp_ci(&a.title, &b.title)),
+        4 => a
+            .duration_seconds
+            .total_cmp(&b.duration_seconds)
+            .then_with(|| cmp_ci(&a.title, &b.title)),
+        _ => cmp_ci(&a.title, &b.title).then_with(|| cmp_ci(&a.album_artist, &b.album_artist)),
+    };
+    if sort_desc {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+pub(crate) fn prepare_albums(
+    albums: &[AlbumSummary],
+    query: &str,
+    opts: ListOptions,
+    lossless_albums: &HashSet<String>,
+    fav_albums: &HashSet<String>,
+) -> Vec<AlbumSummary> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<AlbumSummary> = albums
+        .iter()
+        .filter(|a| {
+            let query_ok = q.is_empty()
+                || a.title.to_lowercase().contains(&q)
+                || a.album_artist.to_lowercase().contains(&q)
+                || a.year.map(|y| y.to_string().contains(&q)).unwrap_or(false)
+                || a.genre
+                    .as_deref()
+                    .map(|g| g.to_lowercase().contains(&q))
+                    .unwrap_or(false);
+            query_ok && album_matches_filter(a, opts.filter_mode, lossless_albums, fav_albums)
+        })
+        .cloned()
+        .collect();
+
+    out.sort_by(|a, b| {
+        if opts.group_by != 0 {
+            let ga = album_group_label(a, opts.group_by).unwrap_or_default();
+            let gb = album_group_label(b, opts.group_by).unwrap_or_default();
+            let g_ord = compare_group_labels(&ga, &gb, opts.group_by);
+            if g_ord != std::cmp::Ordering::Equal {
+                return g_ord;
+            }
+        }
+        compare_albums(a, b, opts.sort_by, opts.sort_desc)
+    });
+    out
+}
+
+pub(crate) fn group_albums(
+    albums: Vec<AlbumSummary>,
+    group_by: i32,
+) -> Vec<GroupedRow<AlbumSummary>> {
+    if group_by == 0 {
+        return albums.into_iter().map(GroupedRow::Item).collect();
+    }
+    let mut rows = Vec::with_capacity(albums.len() + 8);
+    let mut current_key: Option<String> = None;
+    for al in albums {
+        let label = album_group_label(&al, group_by).unwrap_or_default();
+        let key = label.to_lowercase();
+        if current_key.as_deref() != Some(key.as_str()) {
+            rows.push(GroupedRow::Header(label.to_uppercase()));
+            current_key = Some(key);
+        }
+        rows.push(GroupedRow::Item(al));
+    }
+    rows
+}
+
+pub(crate) fn prepare_playlists(
+    playlists: &[PlaylistSummary],
+    query: &str,
+    opts: ListOptions,
+) -> Vec<PlaylistSummary> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<PlaylistSummary> = playlists
+        .iter()
+        .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q))
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        let ord = if opts.sort_by == 4 {
+            a.duration_seconds
+                .total_cmp(&b.duration_seconds)
+                .then_with(|| cmp_ci(&a.name, &b.name))
+        } else {
+            cmp_ci(&a.name, &b.name)
+        };
+        if opts.sort_desc {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+    out
+}
+
+fn track_matches_query(t: &TrackRecord, q_lower: &str) -> bool {
+    t.title.to_lowercase().contains(q_lower)
+        || t.artist.to_lowercase().contains(q_lower)
+        || t.album.to_lowercase().contains(q_lower)
+        || t.genre
+            .as_deref()
+            .map(|g| g.to_lowercase().contains(q_lower))
+            .unwrap_or(false)
+}
+
+fn format_count(shown: usize, total: usize, filtered: bool) -> String {
+    if filtered {
+        format!("{shown} / {total}")
+    } else {
+        total.to_string()
     }
 }
 
@@ -596,28 +1596,236 @@ fn apply_accent_to_ui(win: &MainWindow, palette: AccentPalette) {
     win.set_accent(Color::from_rgb_u8(rgb.r, rgb.g, rgb.b));
 }
 
-fn sample(
-    idx: &str,
-    title: &str,
-    artist: &str,
-    dur: &str,
-    active: bool,
-    dimmed: bool,
-) -> QueueTrackItem {
-    QueueTrackItem {
-        index_label: idx.into(),
-        title: title.into(),
-        artist: artist.into(),
-        duration: dur.into(),
-        active,
-        dimmed,
-    }
-}
-
 fn format_duration(seconds: f64) -> String {
     if seconds <= 0.0 {
         return "0:00".to_string();
     }
     let total = seconds.round() as u64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn format_duration_long(seconds: f64) -> String {
+    if seconds <= 0.0 {
+        return "0:00".to_string();
+    }
+    let total = seconds.round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(
+        id: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+        year: Option<i32>,
+        genre: Option<&str>,
+        duration_seconds: f64,
+        is_lossless: bool,
+        is_hi_res: bool,
+    ) -> TrackRecord {
+        TrackRecord {
+            id: id.to_string(),
+            path: format!("/music/{id}.flac"),
+            path_key: format!("/music/{id}.flac"),
+            folder_id: "f1".to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album_artist: artist.to_string(),
+            album: album.to_string(),
+            album_id: format!("alb-{album}"),
+            track_number: Some(1),
+            disc_number: Some(1),
+            year,
+            genre: genre.map(str::to_string),
+            duration_seconds,
+            format: if is_lossless { "FLAC" } else { "MP3" }.to_string(),
+            sample_rate: if is_hi_res { 96_000 } else { 44_100 },
+            bits_per_sample: if is_hi_res { Some(24) } else { Some(16) },
+            bitrate_kbps: None,
+            channels: 2,
+            is_lossless,
+            is_hi_res,
+            has_embedded_cover: false,
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
+            size_bytes: 1000,
+            modified_utc: 0,
+        }
+    }
+
+    fn sample_album(
+        id: &str,
+        title: &str,
+        artist: &str,
+        year: Option<i32>,
+        genre: Option<&str>,
+        duration_seconds: f64,
+        is_hi_res: bool,
+    ) -> AlbumSummary {
+        AlbumSummary {
+            album_id: id.to_string(),
+            title: title.to_string(),
+            album_artist: artist.to_string(),
+            year,
+            genre: genre.map(str::to_string),
+            track_count: 8,
+            duration_seconds,
+            is_hi_res,
+            representative_path: format!("/music/{id}/01.flac"),
+        }
+    }
+
+    #[test]
+    fn marquee_offset_rests_pans_forward_rests_and_returns() {
+        // Edge cases: no overflow, non-positive speed, or non-positive elapsed
+        assert_eq!(marquee_offset(5.0, 0.0, 36.0, 1.2), 0.0);
+        assert_eq!(marquee_offset(5.0, 0.4, 36.0, 1.2), 0.0);
+        assert_eq!(marquee_offset(5.0, 100.0, 0.0, 1.2), 0.0);
+        assert_eq!(marquee_offset(-1.0, 100.0, 36.0, 1.2), 0.0);
+
+        // overflow = 100px, speed = 50px/s => travel = 2.0s, rest = 1.0s => half = 3.0s, cycle = 6.0s
+        let overflow = 100.0_f32;
+        let speed = 50.0_f32;
+        let rest = 1.0_f64;
+
+        // Start rest [0.0, 1.0)
+        assert_eq!(marquee_offset(0.0, overflow, speed, rest), 0.0);
+        assert_eq!(marquee_offset(0.99, overflow, speed, rest), 0.0);
+
+        // Forward pan midpoint (t = 2.0 -> 50px)
+        assert!((marquee_offset(2.0, overflow, speed, rest) - 50.0).abs() < 0.01);
+
+        // End rest [3.0, 4.0)
+        assert!((marquee_offset(3.0, overflow, speed, rest) - 100.0).abs() < 0.01);
+        assert!((marquee_offset(3.99, overflow, speed, rest) - 100.0).abs() < 0.01);
+
+        // Reverse pan midpoint (t = 5.0 -> 50px)
+        assert!((marquee_offset(5.0, overflow, speed, rest) - 50.0).abs() < 0.01);
+
+        // Wraps cleanly on next cycle (t = 6.5 -> start rest 0px; t = 8.0 -> forward midpoint 50px)
+        assert_eq!(marquee_offset(6.5, overflow, speed, rest), 0.0);
+        assert!((marquee_offset(8.0, overflow, speed, rest) - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn track_filter_sort_and_group_cover_all_modes() {
+        let tracks = vec![
+            sample_track("t1", "Zebra", "Miles Davis", "Kind of Blue", Some(1959), Some("Jazz"), 320.0, true, true),
+            sample_track("t2", "Alpha", "Daft Punk", "Discovery", Some(2001), Some("electronic"), 210.0, true, false),
+            sample_track("t3", "Beta", "Daft Punk", "Homework", Some(1997), Some("Electronic"), 410.0, false, false),
+            sample_track("t4", "Gamma", "Air", "Moon Safari", None, None, 180.0, false, false),
+        ];
+        let favs: HashSet<String> = ["t2".to_string(), "t4".to_string()].into_iter().collect();
+
+        // Filter modes: Hi-Res (1), Lossless (2), Favorites (3)
+        let hires = prepare_tracks(&tracks, "", ListOptions { filter_mode: 1, ..Default::default() }, &favs);
+        assert_eq!(hires.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t1"]);
+
+        let lossless = prepare_tracks(&tracks, "", ListOptions { filter_mode: 2, ..Default::default() }, &favs);
+        assert_eq!(lossless.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t2", "t1"]);
+
+        let only_favs = prepare_tracks(&tracks, "", ListOptions { filter_mode: 3, ..Default::default() }, &favs);
+        assert_eq!(only_favs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t2", "t4"]);
+
+        // Combined search + filter
+        let fav_daft = prepare_tracks(&tracks, "daft", ListOptions { filter_mode: 3, ..Default::default() }, &favs);
+        assert_eq!(fav_daft.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t2"]);
+
+        // Sort by Year Asc & Desc: missing year always stays last
+        let year_asc = prepare_tracks(&tracks, "", ListOptions { sort_by: 3, sort_desc: false, ..Default::default() }, &favs);
+        assert_eq!(year_asc.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t1", "t3", "t2", "t4"]);
+
+        let year_desc = prepare_tracks(&tracks, "", ListOptions { sort_by: 3, sort_desc: true, ..Default::default() }, &favs);
+        assert_eq!(year_desc.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t2", "t3", "t1", "t4"]);
+
+        // Sort by Duration Desc
+        let dur_desc = prepare_tracks(&tracks, "", ListOptions { sort_by: 4, sort_desc: true, ..Default::default() }, &favs);
+        assert_eq!(dur_desc.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t3", "t1", "t2", "t4"]);
+
+        // Group by Genre: case-insensitive merge ("electronic" + "Electronic") and "UNKNOWN GENRE" last
+        let by_genre = prepare_tracks(&tracks, "", ListOptions { group_by: 4, ..Default::default() }, &favs);
+        let grouped = group_tracks(by_genre, 4);
+        let headers: Vec<&str> = grouped
+            .iter()
+            .filter_map(|r| match r {
+                GroupedRow::Header(h) => Some(h.as_str()),
+                GroupedRow::Item(_) => None,
+            })
+            .collect();
+        assert_eq!(headers, vec!["ELECTRONIC", "JAZZ", "UNKNOWN GENRE"]);
+
+        // Group by Year: numeric order with "NO YEAR" last
+        let by_year = prepare_tracks(&tracks, "", ListOptions { group_by: 3, ..Default::default() }, &favs);
+        let year_headers: Vec<String> = group_tracks(by_year, 3)
+            .into_iter()
+            .filter_map(|r| match r {
+                GroupedRow::Header(h) => Some(h),
+                GroupedRow::Item(_) => None,
+            })
+            .collect();
+        assert_eq!(year_headers, vec!["1959", "1997", "2001", "NO YEAR"]);
+    }
+
+    #[test]
+    fn album_and_playlist_filter_sort_and_group_cover_all_modes() {
+        let albums = vec![
+            sample_album("a1", "Kind of Blue", "Miles Davis", Some(1959), Some("Jazz"), 2700.0, true),
+            sample_album("a2", "Discovery", "Daft Punk", Some(2001), Some("Electronic"), 3600.0, false),
+            sample_album("a3", "1984", "Van Halen", Some(1984), Some("Rock"), 2000.0, false),
+            sample_album("a4", "Untitled", "Air", None, None, 1500.0, false),
+        ];
+        let lossless: HashSet<String> = ["a1".to_string(), "a2".to_string()].into_iter().collect();
+        let favs: HashSet<String> = ["a3".to_string()].into_iter().collect();
+
+        // Filter: Lossless & Favorites
+        let al_lossless = prepare_albums(&albums, "", ListOptions { filter_mode: 2, ..Default::default() }, &lossless, &favs);
+        assert_eq!(al_lossless.iter().map(|a| a.album_id.as_str()).collect::<Vec<_>>(), vec!["a2", "a1"]);
+
+        let al_fav = prepare_albums(&albums, "", ListOptions { filter_mode: 3, ..Default::default() }, &lossless, &favs);
+        assert_eq!(al_fav.iter().map(|a| a.album_id.as_str()).collect::<Vec<_>>(), vec!["a3"]);
+
+        // Group albums by Album (A-Z with '#' sentinel last)
+        let by_letter = prepare_albums(&albums, "", ListOptions { group_by: 2, ..Default::default() }, &lossless, &favs);
+        let letter_headers: Vec<String> = group_albums(by_letter, 2)
+            .into_iter()
+            .filter_map(|r| match r {
+                GroupedRow::Header(h) => Some(h),
+                GroupedRow::Item(_) => None,
+            })
+            .collect();
+        assert_eq!(letter_headers, vec!["D", "K", "U", "#"]);
+
+        // Group albums by Artist
+        let by_artist = prepare_albums(&albums, "", ListOptions { group_by: 1, ..Default::default() }, &lossless, &favs);
+        let artist_headers: Vec<String> = group_albums(by_artist, 1)
+            .into_iter()
+            .filter_map(|r| match r {
+                GroupedRow::Header(h) => Some(h),
+                GroupedRow::Item(_) => None,
+            })
+            .collect();
+        assert_eq!(artist_headers, vec!["AIR", "DAFT PUNK", "MILES DAVIS", "VAN HALEN"]);
+
+        // Playlists sort by Duration desc + search
+        let playlists = vec![
+            PlaylistSummary { id: "p1".into(), name: "Chill Mix".into(), track_count: 5, duration_seconds: 900.0 },
+            PlaylistSummary { id: "p2".into(), name: "Workout Mix".into(), track_count: 12, duration_seconds: 2400.0 },
+            PlaylistSummary { id: "p3".into(), name: "Jazz Late Night".into(), track_count: 8, duration_seconds: 1800.0 },
+        ];
+        let pl_sorted = prepare_playlists(&playlists, "mix", ListOptions { sort_by: 4, sort_desc: true, ..Default::default() });
+        assert_eq!(pl_sorted.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["p2", "p1"]);
+    }
 }
