@@ -68,7 +68,8 @@ export component MainWindow inherits Window {
     in-out property <bool> dark-theme: true;
     in-out property <bool> queue-open: true;
     in-out property <bool> exclusive-mode: false;
-    in-out property <bool> playing: true;
+    in-out property <bool> playing: false;
+    in-out property <bool> muted: false;
     in-out property <bool> shuffle: false;
     in-out property <bool> menu-open: false;
     in-out property <bool> settings-open: false;
@@ -83,6 +84,7 @@ export component MainWindow inherits Window {
     in-out property <string> track-title: "Nightcall";
     in-out property <string> track-artist: "Kavinsky";
     in-out property <float> progress: 0.43;
+    in-out property <float> duration-seconds: 258.0;
     in-out property <string> elapsed-text: "1:48";
     in-out property <string> total-text: "4:18";
     in-out property <string> queue-header-title: "Midnight Drive";
@@ -106,6 +108,9 @@ export component MainWindow inherits Window {
     callback prev-track();
     callback next-track();
     callback toggle-shuffle();
+    callback toggle-mute();
+    callback seek-fraction(float);
+    callback cycle-output-device();
     callback toggle-exclusive();
     callback toggle-queue();
     callback select-queue-mode(int);
@@ -350,25 +355,56 @@ export component MainWindow inherits Window {
                 overflow: elide;
             }
 
-            // Razor-thin progress scrubber
+            // Razor-thin progress scrubber (smooth drag-preview, commits seek on release/click)
             Rectangle {
                 x: 22px; y: 228px; width: 220px; height: 22px;
+                property <bool> scrubbing: false;
+                property <float> scrub-pos: 0.0;
+                property <float> display-progress: self.scrubbing ? self.scrub-pos : root.progress;
+                property <int> preview-secs: Math.round(self.scrub-pos * root.duration-seconds);
+                property <int> preview-mins: Math.floor(self.preview-secs / 60);
+                property <int> preview-rem: Math.mod(self.preview-secs, 60);
 
                 Rectangle {
                     x: 0; y: 3px; width: 220px; height: 3px; border-radius: 1.5px;
                     background: #ffffff18;
                 }
                 Rectangle {
-                    x: 0; y: 3px; width: 220px * root.progress; height: 3px; border-radius: 1.5px;
+                    x: 0; y: 3px; width: 220px * parent.display-progress; height: 3px; border-radius: 1.5px;
                     background: root.accent;
                 }
                 Rectangle {
-                    x: 220px * root.progress - 4px; y: 0.5px; width: 8px; height: 8px; border-radius: 4px;
+                    x: 220px * parent.display-progress - 4px; y: 0.5px; width: 8px; height: 8px; border-radius: 4px;
                     background: Palette.fg-primary;
+                }
+                scrub-ta := TouchArea {
+                    x: 0; y: -4px; width: 220px; height: 16px;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            parent.scrubbing = true;
+                            parent.scrub-pos = clamp(self.mouse-x / 220px, 0.0, 1.0);
+                        } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                            if (parent.scrubbing) {
+                                parent.scrub-pos = clamp(self.mouse-x / 220px, 0.0, 1.0);
+                                parent.scrubbing = false;
+                                root.progress = parent.scrub-pos;
+                                root.seek-fraction(parent.scrub-pos);
+                            }
+                        } else if (ev.kind == PointerEventKind.cancel) {
+                            parent.scrubbing = false;
+                        }
+                    }
+                    moved => {
+                        if (parent.scrubbing) {
+                            parent.scrub-pos = clamp(self.mouse-x / 220px, 0.0, 1.0);
+                        }
+                    }
                 }
                 Text {
                     x: 0; y: 9px;
-                    text: root.elapsed-text;
+                    text: parent.scrubbing
+                        ? (parent.preview-mins + ":" + (parent.preview-rem < 10 ? "0" : "") + parent.preview-rem)
+                        : root.elapsed-text;
                     color: Palette.fg-muted;
                     font-size: 9.5px;
                 }
@@ -424,6 +460,8 @@ export component MainWindow inherits Window {
 
                 IconButton {
                     x: 183px; y: 3px;
+                    opacity: root.muted ? 0.35 : 1.0;
+                    clicked => { root.toggle-mute(); }
                     IconVolume { x: 5.5px; y: 5.5px; tint: Palette.icon-default; }
                 }
             }
@@ -824,6 +862,7 @@ export component MainWindow inherits Window {
                             border-radius: 6px; background: Palette.control-well;
                             border-width: 1px; border-color: Palette.hairline;
                             Text { x: 10px; y: 6px; width: 112px; text: root.output-device-label; color: Palette.fg-secondary; font-size: 11px; overflow: elide; }
+                            TouchArea { clicked => { root.cycle-output-device(); } }
                         }
 
                         Rectangle { x: 0; y: 38px; width: parent.width; height: 1px; background: Palette.hairline; }

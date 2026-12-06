@@ -5,15 +5,22 @@ edition.workspace = true
 
 [dependencies]
 chrono.workspace = true
+cpal.workspace = true
 directories.workspace = true
 image.workspace = true
 lofty.workspace = true
+rand.workspace = true
+rubato.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wasapi.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

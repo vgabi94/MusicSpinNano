@@ -1,12 +1,17 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use musicspin_core::accent::{AccentPalette, Rgb};
+use musicspin_core::audio::output::{AudioOutputProvider, SystemAudioProvider};
 use musicspin_core::covers;
-use musicspin_core::db::{LibraryDb, TrackRecord};
+use musicspin_core::db::LibraryDb;
 use musicspin_core::paths::DataDirectory;
+use musicspin_core::playback::engine::PlaybackEngine;
+use musicspin_core::playback::{PlaybackState, RepeatMode};
+use musicspin_core::radio::RadioFilter;
 use musicspin_core::settings::AppSettings;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
@@ -16,11 +21,13 @@ use slint::{
 
 slint::include_modules!();
 
-struct AppState {
-    tracks: Vec<TrackRecord>,
-    current_index: usize,
+struct UiState {
+    engine: PlaybackEngine,
     current_accent: AccentPalette,
+    last_track_id: Option<String>,
+    saved_volume: f32,
     covers_dir: PathBuf,
+    output_devices: Vec<Option<String>>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,17 +36,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings_path = data_dir.settings_file();
     let settings = Rc::new(RefCell::new(AppSettings::load(&settings_path)?));
     let db = Rc::new(RefCell::new(LibraryDb::open(&data_dir.library_db())?));
-    let state = Rc::new(RefCell::new(AppState {
-        tracks: Vec::new(),
-        current_index: 0,
+
+    let provider: Arc<dyn AudioOutputProvider> = Arc::new(SystemAudioProvider);
+    let mut output_devices: Vec<Option<String>> = vec![None];
+    if let Ok(devs) = provider.list_devices() {
+        for d in devs {
+            output_devices.push(Some(d.name));
+        }
+    }
+
+    let mut engine = PlaybackEngine::new(provider);
+    {
+        let s = settings.borrow();
+        engine.set_gapless(s.gapless);
+        engine.set_volume(s.volume as f32);
+        engine.set_repeat(RepeatMode::parse(&s.repeat));
+        engine.set_shuffle(s.shuffle);
+        let _ = engine.set_exclusive(s.exclusive_mode);
+        let _ = engine.set_device_name(s.output_device.clone());
+    }
+
+    let ui_state = Rc::new(RefCell::new(UiState {
+        engine,
         current_accent: AccentPalette::default(),
+        last_track_id: None,
+        saved_volume: settings.borrow().volume.clamp(0.05, 1.0) as f32,
         covers_dir: data_dir.covers_dir(),
+        output_devices,
     }));
 
     let window = MainWindow::new()?;
     apply_settings_to_ui(&window, &settings.borrow());
     refresh_library_summary(&window, &db.borrow());
-    reload_queue(&window, &db.borrow(), &mut state.borrow_mut(), false);
+    reload_queue(&window, &db.borrow(), &mut ui_state.borrow_mut(), false, false);
 
     // Disc rotation timer (the only animation Nano runs)
     let spin_timer = Timer::default();
@@ -58,10 +87,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Playback progress & gapless track-advance sync timer (50 ms)
+    let sync_timer = Timer::default();
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        sync_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
+            let Some(win) = weak.upgrade() else { return };
+            sync_playback_to_ui(&win, &mut ui_state.borrow_mut());
+        });
+    }
+
     // Window controls
     {
         let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
         window.on_window_close(move || {
+            ui_state.borrow_mut().engine.stop();
             if let Some(win) = weak.upgrade() {
                 let _ = win.hide();
             }
@@ -90,63 +132,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Playback & transport controls
     {
         let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
         window.on_toggle_play(move || {
-            if let Some(win) = weak.upgrade() {
-                win.set_playing(!win.get_playing());
-            }
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let _ = st.engine.toggle_play();
+            sync_playback_to_ui(&win, &mut st);
         });
     }
     {
         let weak = window.as_weak();
-        let state = Rc::clone(&state);
+        let ui_state = Rc::clone(&ui_state);
         window.on_select_track(move |idx| {
             let Some(win) = weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
-            let idx = idx.max(0) as usize;
-            if idx < st.tracks.len() {
-                st.current_index = idx;
-                sync_active_track(&win, &mut st, win.get_radio_on_air());
+            let mut st = ui_state.borrow_mut();
+            if st.engine.select_index(idx.max(0) as usize, true).is_ok() {
+                sync_playback_to_ui(&win, &mut st);
             }
         });
     }
     {
         let weak = window.as_weak();
-        let state = Rc::clone(&state);
+        let ui_state = Rc::clone(&ui_state);
         window.on_prev_track(move || {
             let Some(win) = weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
-            if st.tracks.is_empty() {
-                return;
-            }
-            st.current_index = if st.current_index == 0 {
-                st.tracks.len() - 1
-            } else {
-                st.current_index - 1
-            };
-            sync_active_track(&win, &mut st, win.get_radio_on_air());
+            let mut st = ui_state.borrow_mut();
+            let _ = st.engine.prev();
+            sync_playback_to_ui(&win, &mut st);
         });
     }
     {
         let weak = window.as_weak();
-        let state = Rc::clone(&state);
+        let ui_state = Rc::clone(&ui_state);
         window.on_next_track(move || {
             let Some(win) = weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
-            if st.tracks.is_empty() {
-                return;
-            }
-            st.current_index = (st.current_index + 1) % st.tracks.len();
-            sync_active_track(&win, &mut st, win.get_radio_on_air());
+            let mut st = ui_state.borrow_mut();
+            let _ = st.engine.next();
+            sync_playback_to_ui(&win, &mut st);
         });
     }
     {
         let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_seek_fraction(move |frac| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let dur = st.engine.status().duration_seconds;
+            if dur > 0.0 {
+                let target = f64::from(frac.clamp(0.0, 1.0)) * dur;
+                let _ = st.engine.seek(target);
+                sync_playback_to_ui(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_toggle_mute(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if win.get_muted() {
+                let v = st.saved_volume.max(0.1);
+                st.engine.set_volume(v);
+                win.set_muted(false);
+            } else {
+                let cur = st.engine.volume();
+                if cur > 0.0 {
+                    st.saved_volume = cur;
+                }
+                st.engine.set_volume(0.0);
+                win.set_muted(true);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
         let settings = Rc::clone(&settings);
         let path = settings_path.clone();
         window.on_toggle_shuffle(move || {
             if let Some(win) = weak.upgrade() {
                 let next = !win.get_shuffle();
                 win.set_shuffle(next);
+                ui_state.borrow_mut().engine.set_shuffle(next);
                 settings.borrow_mut().shuffle = next;
                 let _ = settings.borrow().save(&path);
             }
@@ -154,12 +222,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
         let settings = Rc::clone(&settings);
         let path = settings_path.clone();
         window.on_toggle_exclusive(move || {
             if let Some(win) = weak.upgrade() {
                 let next = !win.get_exclusive_mode();
                 win.set_exclusive_mode(next);
+                let _ = ui_state.borrow_mut().engine.set_exclusive(next);
                 settings.borrow_mut().exclusive_mode = next;
                 let _ = settings.borrow().save(&path);
             }
@@ -179,32 +249,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
-        let state = Rc::clone(&state);
+        let ui_state = Rc::clone(&ui_state);
         window.on_select_queue_mode(move |mode| {
             if let Some(win) = weak.upgrade() {
                 win.set_queue_mode(mode);
                 let is_radio = mode == 2;
                 win.set_radio_on_air(is_radio);
-                reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), is_radio);
+                let was_playing = win.get_playing();
+                reload_queue(
+                    &win,
+                    &db.borrow(),
+                    &mut ui_state.borrow_mut(),
+                    is_radio,
+                    was_playing,
+                );
             }
         });
     }
     {
         let weak = window.as_weak();
-        let db = Rc::clone(&db);
-        let state = Rc::clone(&state);
+        let ui_state = Rc::clone(&ui_state);
         window.on_end_radio(move || {
             if let Some(win) = weak.upgrade() {
                 win.set_radio_on_air(false);
                 win.set_queue_mode(0);
-                reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), false);
+                let mut st = ui_state.borrow_mut();
+                st.engine.end_radio();
+                sync_playback_to_ui(&win, &mut st);
             }
         });
     }
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
-        let state = Rc::clone(&state);
+        let ui_state = Rc::clone(&ui_state);
         window.on_select_menu_item(move |item| {
             if let Some(win) = weak.upgrade() {
                 match item.as_str() {
@@ -213,24 +291,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         win.window().set_size(LogicalSize::new(540.0, 334.0));
                         win.set_queue_mode(1);
                         win.set_radio_on_air(false);
-                        reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), false);
+                        let was_playing = win.get_playing();
+                        reload_queue(&win, &db.borrow(), &mut ui_state.borrow_mut(), false, was_playing);
                     }
                     "playlists" | "favorites" => {
                         win.set_queue_open(true);
                         win.window().set_size(LogicalSize::new(540.0, 334.0));
                         win.set_queue_mode(0);
                         win.set_radio_on_air(false);
-                        reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), false);
+                        let was_playing = win.get_playing();
+                        reload_queue(&win, &db.borrow(), &mut ui_state.borrow_mut(), false, was_playing);
                     }
                     "radio" => {
                         win.set_queue_open(true);
                         win.window().set_size(LogicalSize::new(540.0, 334.0));
                         win.set_queue_mode(2);
                         win.set_radio_on_air(true);
-                        reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), true);
+                        reload_queue(&win, &db.borrow(), &mut ui_state.borrow_mut(), true, true);
                     }
                     "open-folder" => {
-                        pick_and_scan_folder(&win, &db.borrow(), &mut state.borrow_mut());
+                        pick_and_scan_folder(&win, &db.borrow(), &mut ui_state.borrow_mut());
                     }
                     _ => {}
                 }
@@ -240,17 +320,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
-        let state = Rc::clone(&state);
+        let ui_state = Rc::clone(&ui_state);
         window.on_add_folder(move || {
             if let Some(win) = weak.upgrade() {
-                pick_and_scan_folder(&win, &db.borrow(), &mut state.borrow_mut());
+                pick_and_scan_folder(&win, &db.borrow(), &mut ui_state.borrow_mut());
             }
         });
     }
     {
         let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
         let settings = Rc::clone(&settings);
-        let state = Rc::clone(&state);
+        let path = settings_path.clone();
+        window.on_cycle_output_device(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if st.output_devices.len() <= 1 {
+                return;
+            }
+            let current = settings.borrow().output_device.clone();
+            let pos = st
+                .output_devices
+                .iter()
+                .position(|d| *d == current)
+                .unwrap_or(0);
+            let next_dev = st.output_devices[(pos + 1) % st.output_devices.len()].clone();
+            let _ = st.engine.set_device_name(next_dev.clone());
+            win.set_output_device_label(SharedString::from(
+                next_dev.as_deref().unwrap_or("System default"),
+            ));
+            settings.borrow_mut().output_device = next_dev;
+            let _ = settings.borrow().save(&path);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(&settings);
+        let ui_state = Rc::clone(&ui_state);
         let path = settings_path.clone();
         window.on_settings_changed(move || {
             let Some(win) = weak.upgrade() else { return };
@@ -269,33 +375,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.equalizer_enabled = win.get_eq_enabled();
             let _ = s.save(&path);
 
-            let palette = state.borrow().current_accent;
+            let mut st = ui_state.borrow_mut();
+            let _ = st.engine.set_exclusive(s.exclusive_mode);
+            let palette = st.current_accent;
             apply_accent_to_ui(&win, palette);
         });
     }
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
-        let state = Rc::clone(&state);
+        let ui_state = Rc::clone(&ui_state);
         window.on_rescan_library(move || {
             if let Some(win) = weak.upgrade() {
                 let _ = db.borrow().scan_all_folders();
                 refresh_library_summary(&win, &db.borrow());
-                reload_queue(&win, &db.borrow(), &mut state.borrow_mut(), win.get_radio_on_air());
+                let was_playing = win.get_playing();
+                reload_queue(
+                    &win,
+                    &db.borrow(),
+                    &mut ui_state.borrow_mut(),
+                    win.get_radio_on_air(),
+                    was_playing,
+                );
             }
         });
     }
 
     window.run()?;
+    ui_state.borrow_mut().engine.stop();
     Ok(())
 }
 
-fn pick_and_scan_folder(win: &MainWindow, db: &LibraryDb, state: &mut AppState) {
+fn pick_and_scan_folder(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
         if db.add_folder(&folder).is_ok() {
             let _ = db.scan_all_folders();
             refresh_library_summary(win, db);
-            reload_queue(win, db, state, win.get_radio_on_air());
+            reload_queue(win, db, state, win.get_radio_on_air(), false);
         }
     }
 }
@@ -332,27 +448,35 @@ fn refresh_library_summary(win: &MainWindow, db: &LibraryDb) {
     }
 }
 
-fn reload_queue(win: &MainWindow, db: &LibraryDb, state: &mut AppState, radio: bool) {
+fn reload_queue(
+    win: &MainWindow,
+    db: &LibraryDb,
+    state: &mut UiState,
+    radio: bool,
+    auto_play: bool,
+) {
     if let Ok(tracks) = db.list_tracks(200) {
         if !tracks.is_empty() {
-            state.tracks = tracks;
-            if state.current_index >= state.tracks.len() {
-                state.current_index = 0;
-            }
-            win.set_queue_header_title(SharedString::from(if radio {
-                "Whole library"
+            state.last_track_id = None;
+            let res = if radio {
+                let favs = db.list_favorite_ids().unwrap_or_default();
+                state
+                    .engine
+                    .start_radio(tracks, RadioFilter::default(), favs, auto_play)
             } else {
-                &state.tracks[state.current_index].album
-            }));
-            win.set_radio_pool_text(SharedString::from(format!("{} tracks", state.tracks.len())));
-            sync_active_track(win, state, radio);
-            return;
+                state.engine.load_queue(tracks, 0, auto_play)
+            };
+            if res.is_ok() {
+                sync_playback_to_ui(win, state);
+                return;
+            }
         }
     }
 
-    state.tracks.clear();
-    state.current_index = 0;
+    state.engine.stop();
+    state.last_track_id = None;
     state.current_accent = AccentPalette::default();
+    win.set_playing(false);
     win.set_has_cover(false);
     apply_accent_to_ui(win, state.current_accent);
 
@@ -360,7 +484,9 @@ fn reload_queue(win: &MainWindow, db: &LibraryDb, state: &mut AppState, radio: b
     let items = if radio {
         win.set_track_title("Blue in Green".into());
         win.set_track_artist("Miles Davis".into());
+        win.set_elapsed_text("0:00".into());
         win.set_total_text("5:27".into());
+        win.set_progress(0.0);
         win.set_queue_header_title("Whole library".into());
         win.set_radio_pool_text("0 tracks (add folder)".into());
         vec![
@@ -372,7 +498,9 @@ fn reload_queue(win: &MainWindow, db: &LibraryDb, state: &mut AppState, radio: b
     } else {
         win.set_track_title("Nightcall".into());
         win.set_track_artist("Kavinsky".into());
+        win.set_elapsed_text("0:00".into());
         win.set_total_text("4:18".into());
+        win.set_progress(0.0);
         win.set_queue_header_title("Queue".into());
         vec![
             sample("01", "Prelude", "Kavinsky", "1:54", false, false),
@@ -384,53 +512,79 @@ fn reload_queue(win: &MainWindow, db: &LibraryDb, state: &mut AppState, radio: b
     win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
 }
 
-fn sync_active_track(win: &MainWindow, state: &mut AppState, radio: bool) {
-    let Some(active) = state.tracks.get(state.current_index).cloned() else {
+fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
+    let status = state.engine.status();
+    let Some(active) = status.current_track.clone() else {
         return;
     };
 
-    win.set_track_title(SharedString::from(active.title.as_str()));
-    win.set_track_artist(SharedString::from(active.artist.as_str()));
-    win.set_elapsed_text("0:00".into());
-    win.set_total_text(SharedString::from(format_duration(active.duration_seconds)));
-    win.set_progress(0.0);
-    if !radio {
-        win.set_queue_header_title(SharedString::from(active.album.as_str()));
-    }
+    win.set_playing(status.state == PlaybackState::Playing);
+    win.set_radio_on_air(status.is_radio);
+    win.set_elapsed_text(SharedString::from(format_duration(status.position_seconds)));
+    win.set_total_text(SharedString::from(format_duration(status.duration_seconds)));
+    win.set_duration_seconds(status.duration_seconds as f32);
+    let prog = if status.duration_seconds > 0.0 {
+        (status.position_seconds / status.duration_seconds).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    win.set_progress(prog);
 
-    match covers::load_or_cache_cover(&state.covers_dir, &active.album_id, Path::new(&active.path))
-    {
-        Ok(Some(decoded)) => {
-            let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                &decoded.rgba,
-                decoded.width,
-                decoded.height,
-            );
-            win.set_cover_image(Image::from_rgba8(buffer));
-            win.set_has_cover(true);
-            state.current_accent = decoded.accent;
+    let track_changed = state.last_track_id.as_deref() != Some(active.id.as_str());
+    if track_changed {
+        state.last_track_id = Some(active.id.clone());
+        win.set_track_title(SharedString::from(active.title.as_str()));
+        win.set_track_artist(SharedString::from(active.artist.as_str()));
+        if status.is_radio {
+            win.set_queue_header_title(SharedString::from(
+                status.radio_description.as_deref().unwrap_or("Whole library"),
+            ));
+            win.set_radio_pool_text(SharedString::from(format!(
+                "{} tracks",
+                status.radio_pool_count
+            )));
+        } else {
+            win.set_queue_header_title(SharedString::from(active.album.as_str()));
         }
-        _ => {
-            win.set_has_cover(false);
-            state.current_accent = AccentPalette::default();
-        }
-    }
-    apply_accent_to_ui(win, state.current_accent);
 
-    let items: Vec<QueueTrackItem> = state
-        .tracks
-        .iter()
-        .enumerate()
-        .map(|(i, t)| QueueTrackItem {
-            index_label: SharedString::from(format!("{:02}", i + 1)),
-            title: SharedString::from(t.title.as_str()),
-            artist: SharedString::from(t.artist.as_str()),
-            duration: SharedString::from(format_duration(t.duration_seconds)),
-            active: i == state.current_index,
-            dimmed: radio && i > state.current_index,
-        })
-        .collect();
-    win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
+        match covers::load_or_cache_cover(
+            &state.covers_dir,
+            &active.album_id,
+            Path::new(&active.path),
+        ) {
+            Ok(Some(decoded)) => {
+                let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                    &decoded.rgba,
+                    decoded.width,
+                    decoded.height,
+                );
+                win.set_cover_image(Image::from_rgba8(buffer));
+                win.set_has_cover(true);
+                state.current_accent = decoded.accent;
+            }
+            _ => {
+                win.set_has_cover(false);
+                state.current_accent = AccentPalette::default();
+            }
+        }
+        apply_accent_to_ui(win, state.current_accent);
+
+        let visible = state.engine.visible_queue();
+        let active_idx = status.current_index.unwrap_or(0);
+        let items: Vec<QueueTrackItem> = visible
+            .iter()
+            .enumerate()
+            .map(|(i, (t, is_pick))| QueueTrackItem {
+                index_label: SharedString::from(format!("{:02}", i + 1)),
+                title: SharedString::from(t.title.as_str()),
+                artist: SharedString::from(t.artist.as_str()),
+                duration: SharedString::from(format_duration(t.duration_seconds)),
+                active: if status.is_radio { i == 0 } else { i == active_idx },
+                dimmed: *is_pick,
+            })
+            .collect();
+        win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
+    }
 }
 
 fn apply_accent_to_ui(win: &MainWindow, palette: AccentPalette) {
@@ -462,7 +616,7 @@ fn sample(
 
 fn format_duration(seconds: f64) -> String {
     if seconds <= 0.0 {
-        return "--:--".to_string();
+        return "0:00".to_string();
     }
     let total = seconds.round() as u64;
     format!("{}:{:02}", total / 60, total % 60)

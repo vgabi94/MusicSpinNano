@@ -1,7 +1,9 @@
 pub mod accent;
+pub mod audio;
 pub mod covers;
 pub mod db;
 pub mod paths;
+pub mod playback;
 pub mod queue;
 pub mod radio;
 pub mod settings;
@@ -17,6 +19,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("audio error: {0}")]
+    Audio(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     #[error("not found: {0}")]

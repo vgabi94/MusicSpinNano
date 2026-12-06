@@ -1,9 +1,15 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
+use musicspin_core::audio::output::{AudioOutputProvider, NullAudioProvider, SystemAudioProvider};
+use musicspin_core::audio::supported_formats;
 use musicspin_core::covers;
-use musicspin_core::db::LibraryDb;
+use musicspin_core::db::{album_key, path_key, LibraryDb, TrackRecord};
 use musicspin_core::paths::DataDirectory;
+use musicspin_core::playback::engine::PlaybackEngine;
+use musicspin_core::playback::PlaybackState;
 use musicspin_core::radio::{RadioFilter, StationsFile, YearRange};
 use musicspin_core::settings::AppSettings;
 use serde::Serialize;
@@ -30,6 +36,27 @@ struct Cli {
 enum Command {
     /// Show data paths, library summary, and active settings
     Status,
+    /// List supported audio decoding formats
+    Formats,
+    /// List available audio output devices
+    Devices,
+    /// Play an audio file or library track ID in the foreground
+    Play {
+        /// Audio file path or library track ID
+        target: String,
+        /// Optional maximum playback duration in seconds
+        #[arg(long)]
+        duration: Option<f64>,
+        /// Request bit-perfect exclusive audio output
+        #[arg(long)]
+        exclusive: bool,
+        /// Preferred output device name
+        #[arg(long)]
+        device: Option<String>,
+        /// Use silent real-time Null output (no sound card required)
+        #[arg(long)]
+        null: bool,
+    },
     /// Manage music folders, scans, tracks, and albums
     Library {
         #[command(subcommand)]
@@ -259,6 +286,118 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                     out.settings.spin_scale,
                     out.settings.exclusive_mode
                 );
+            }
+        }
+        Command::Formats => {
+            let fmts = supported_formats();
+            if cli.json {
+                print_json(&fmts)?;
+            } else {
+                println!("{}", fmts.join(", "));
+            }
+        }
+        Command::Devices => {
+            let devices = SystemAudioProvider.list_devices()?;
+            if cli.json {
+                print_json(&devices)?;
+            } else if devices.is_empty() {
+                println!("No output devices found.");
+            } else {
+                for d in devices {
+                    let marker = if d.is_default { " (default)" } else { "" };
+                    println!("{}{marker}", d.name);
+                }
+            }
+        }
+        Command::Play {
+            target,
+            duration,
+            exclusive,
+            device,
+            null,
+        } => {
+            let track = if let Some(found) = db.find_track(target)? {
+                found
+            } else {
+                let p = PathBuf::from(target);
+                let path_str = p.to_string_lossy().to_string();
+                let title = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Unknown")
+                    .to_string();
+                TrackRecord {
+                    id: "direct".into(),
+                    path: path_str.clone(),
+                    path_key: path_key(&path_str),
+                    folder_id: String::new(),
+                    title,
+                    artist: String::new(),
+                    album_artist: String::new(),
+                    album: String::new(),
+                    album_id: album_key("", ""),
+                    track_number: None,
+                    disc_number: None,
+                    year: None,
+                    genre: None,
+                    duration_seconds: 0.0,
+                    format: p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                    sample_rate: 44_100,
+                    bits_per_sample: None,
+                    bitrate_kbps: None,
+                    channels: 2,
+                    is_lossless: false,
+                    is_hi_res: false,
+                    has_embedded_cover: false,
+                    replaygain_track_gain: None,
+                    replaygain_track_peak: None,
+                    replaygain_album_gain: None,
+                    replaygain_album_peak: None,
+                    size_bytes: 0,
+                    modified_utc: 0,
+                }
+            };
+
+            let provider: Arc<dyn AudioOutputProvider> = if *null {
+                Arc::new(NullAudioProvider)
+            } else {
+                Arc::new(SystemAudioProvider)
+            };
+            let mut engine = PlaybackEngine::new(provider);
+            engine.set_exclusive(*exclusive)?;
+            if let Some(dev) = device {
+                engine.set_device_name(Some(dev.clone()))?;
+            }
+            engine.load_queue(vec![track], 0, true)?;
+
+            let started = Instant::now();
+            loop {
+                let st = engine.status();
+                if st.state == PlaybackState::Stopped {
+                    if cli.json {
+                        print_json(&st)?;
+                    } else {
+                        println!("Finished.");
+                    }
+                    break;
+                }
+                if let Some(limit) = duration {
+                    if started.elapsed().as_secs_f64() >= *limit {
+                        engine.stop();
+                        let final_st = engine.status();
+                        if cli.json {
+                            print_json(&final_st)?;
+                        } else {
+                            println!("Stopped after {:.2}s.", limit);
+                        }
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
         }
         Command::Library { action } => match action {

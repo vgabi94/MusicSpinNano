@@ -135,3 +135,40 @@ fn cli_unhappy_paths_return_nonzero_and_json_errors() {
     let err: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert!(err["error"].as_str().unwrap().contains("already exists"));
 }
+
+#[test]
+fn cli_formats_devices_and_null_playback_happy_and_unhappy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+
+    // Formats list includes lossless & lossy symphonia codecs
+    let out = run_cli(&data_dir, &["formats"]);
+    assert!(out.status.success());
+    let fmts: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let arr = fmts.as_array().unwrap();
+    assert!(arr.iter().any(|v| v == "flac"));
+    assert!(arr.iter().any(|v| v == "wav"));
+
+    // Devices enumeration returns a JSON array
+    let out = run_cli(&data_dir, &["devices"]);
+    assert!(out.status.success());
+    let devs: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(devs.is_array());
+
+    // Happy foreground playback with --null (no speakers required)
+    let wav = tmp.path().join("tone.wav");
+    write_wav(&wav, 44_100, 16);
+    let out = run_cli(
+        &data_dir,
+        &["play", wav.to_str().unwrap(), "--null", "--duration", "0.15"],
+    );
+    assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+    let played: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(played["state"], "stopped");
+
+    // Unhappy playback of missing file returns non-zero + JSON error
+    let out = run_cli(&data_dir, &["play", "C:\\definitely\\missing.flac", "--null"]);
+    assert!(!out.status.success());
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(err["error"].is_string());
+}
