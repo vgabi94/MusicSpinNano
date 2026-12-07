@@ -26,6 +26,8 @@ use musicspin_core::{Error, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+mod mcp;
+
 #[derive(Parser)]
 #[command(
     name = "music-spin-nano",
@@ -162,6 +164,21 @@ enum Command {
         #[arg(long)]
         ipc: bool,
         /// Do not launch a system tray icon alongside IPC serve mode
+        #[arg(long)]
+        no_tray: bool,
+    },
+    /// Run a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
+    Mcp {
+        /// Use silent real-time Null output when starting a background player
+        #[arg(long)]
+        null: bool,
+        /// Request bit-perfect exclusive audio output when starting a background player
+        #[arg(long)]
+        exclusive: bool,
+        /// Preferred output device name when starting a background player
+        #[arg(long)]
+        device: Option<String>,
+        /// Do not launch a system tray icon when starting a background player
         #[arg(long)]
         no_tray: bool,
     },
@@ -1092,6 +1109,23 @@ fn run(cli: &Cli) -> Result<()> {
             no_tray,
         } => {
             run_serve(&dir, *null, *exclusive, device.clone(), *ipc, *no_tray)?;
+        }
+        Command::Mcp {
+            null,
+            exclusive,
+            device,
+            no_tray,
+        } => {
+            let opts = mcp::McpOptions {
+                data_dir: dir,
+                null_audio: *null,
+                exclusive: *exclusive,
+                device: device.clone(),
+                no_tray: *no_tray,
+            };
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            mcp::run_mcp_stdio(&opts, stdin.lock(), stdout.lock())?;
         }
         Command::Library { action } => {
             let db = LibraryDb::open(&dir.library_db())?;

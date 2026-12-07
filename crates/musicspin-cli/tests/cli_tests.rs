@@ -1,9 +1,9 @@
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn cli_bin() -> &'static str {
     env!("CARGO_BIN_EXE_music-spin-nano")
@@ -503,6 +503,391 @@ fn cli_play_auto_starts_detached_background_player_with_volume_and_quits_cleanly
     // Clean shutdown removes ipc.json
     let q = run_cli(&data_dir, &["quit"]);
     assert!(q.status.success(), "{}", String::from_utf8_lossy(&q.stderr));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while data_dir.join("ipc.json").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!data_dir.join("ipc.json").exists());
+}
+
+struct McpSession {
+    child: Child,
+    reader: BufReader<std::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl McpSession {
+    fn spawn(data_dir: &Path) -> Self {
+        let mut child = Command::new(cli_bin())
+            .arg("--data-dir")
+            .arg(data_dir)
+            .args(["mcp", "--null", "--no-tray"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn music-spin-nano mcp");
+        let stdout = child.stdout.take().unwrap();
+        Self {
+            child,
+            reader: BufReader::new(stdout),
+            next_id: 1,
+        }
+    }
+
+    fn send_raw(&mut self, line: &str) -> Value {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut resp_line = String::new();
+        self.reader.read_line(&mut resp_line).unwrap();
+        serde_json::from_str(&resp_line).unwrap_or_else(|e| {
+            panic!("invalid JSON from MCP server: {e}; line={resp_line:?}")
+        })
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        writeln!(stdin, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let resp = self.send_raw(&serde_json::to_string(&msg).unwrap());
+        assert_eq!(resp["id"], id, "mismatched JSON-RPC response id: {resp:?}");
+        resp
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> (bool, Value) {
+        let resp = self.request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        assert!(
+            resp.get("error").is_none(),
+            "unexpected JSON-RPC protocol error for tool {name}: {resp:?}"
+        );
+        let result = &resp["result"];
+        let is_error = result["isError"].as_bool().unwrap_or(false);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        if is_error {
+            (true, Value::String(text.to_string()))
+        } else {
+            let parsed: Value = serde_json::from_str(text).unwrap_or_else(|e| {
+                panic!("tool {name} returned non-JSON text: {e}; text={text:?}")
+            });
+            (false, parsed)
+        }
+    }
+
+    fn close(mut self) -> std::process::ExitStatus {
+        drop(self.child.stdin.take());
+        self.child.wait().unwrap()
+    }
+}
+
+#[test]
+fn cli_mcp_end_to_end_stdio_session_controls_library_playback_eq_norm_radio_and_quits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let music_dir = tmp.path().join("music").join("Nils Frahm").join("Spaces");
+    std::fs::create_dir_all(&music_dir).unwrap();
+
+    let wav_hires = music_dir.join("01 Says.wav");
+    let wav_std = music_dir.join("02 Hammers.wav");
+    write_wav(&wav_hires, 96_000, 24);
+    write_wav(&wav_std, 44_100, 16);
+
+    assert!(run_cli(&data_dir, &["library", "add", music_dir.to_str().unwrap()])
+        .status
+        .success());
+    assert!(run_cli(&data_dir, &["library", "scan"]).status.success());
+
+    let mut mcp = McpSession::spawn(&data_dir);
+
+    // 1. Handshake + notifications + ping + tools/list
+    let init = mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "cli-test", "version": "1.0" }
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["serverInfo"]["name"], "music-spin-nano");
+    mcp.notify("notifications/initialized", json!({}));
+
+    let ping = mcp.request("ping", json!({}));
+    assert_eq!(ping["result"], json!({}));
+
+    let listed = mcp.request("tools/list", json!({}));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 34);
+
+    // 2. Read-only library tools work before any player starts
+    let (err, stats) = mcp.call_tool("library_stats", json!({}));
+    assert!(!err);
+    assert_eq!(stats["stats"]["tracks"], 2);
+
+    let (err, artists) = mcp.call_tool("artists", json!({ "name": "nils" }));
+    assert!(!err);
+    assert_eq!(artists["total"], 1);
+
+    let (err, albums) = mcp.call_tool("albums", json!({ "hiresOnly": true }));
+    assert!(!err);
+    assert_eq!(albums["total"], 1);
+    assert_eq!(albums["items"][0]["title"], "Spaces");
+
+    let (err, searched) = mcp.call_tool("search", json!({ "text": "says" }));
+    assert!(!err);
+    assert_eq!(searched["tracks"]["total"], 1);
+
+    let (err, tracks) = mcp.call_tool("tracks", json!({ "hiresOnly": true }));
+    assert!(!err);
+    assert_eq!(tracks["total"], 1);
+
+    let (err, devs) = mcp.call_tool("devices", json!({}));
+    assert!(!err);
+    assert!(devs.is_array());
+
+    // Playlists create + list + show
+    let (err, created_pl) = mcp.call_tool("playlist_create", json!({ "name": "Focus" }));
+    assert!(!err);
+    assert_eq!(created_pl["name"], "Focus");
+    let (err, pls) = mcp.call_tool("playlists", json!({}));
+    assert!(!err);
+    assert_eq!(pls["total"], 1);
+    let (err, pl_show) = mcp.call_tool("playlist_show", json!({ "name": "focus" }));
+    assert!(!err);
+    assert_eq!(pl_show["playlist"]["name"], "Focus");
+
+    // Idle status is not an error; pause without player returns player_not_running
+    let (err, st0) = mcp.call_tool("status", json!({}));
+    assert!(!err);
+    assert_eq!(st0["running"], false);
+    let (err, pause0) = mcp.call_tool("pause", json!({}));
+    assert!(err);
+    assert!(pause0.as_str().unwrap().starts_with("player_not_running:"));
+
+    // 3. Play by album auto-starts detached player at 25% volume
+    let (err, played) = mcp.call_tool(
+        "play",
+        json!({ "album": "Spaces", "volume": "25%" }),
+    );
+    assert!(!err, "play error: {played:?}");
+    assert_eq!(played["player_started"], true);
+    assert_eq!(played["playback"]["state"], "playing");
+    assert_eq!(played["playback"]["queue_count"], 2);
+    assert!((played["volume_pct"].as_f64().unwrap() - 25.0).abs() < 1e-6);
+
+    // 4. Live transport, seek, queue, volume, repeat, shuffle
+    let (err, st1) = mcp.call_tool("status", json!({}));
+    assert!(!err);
+    assert_eq!(st1["running"], true);
+
+    let (err, q) = mcp.call_tool("queue", json!({ "offset": 0, "limit": 1 }));
+    assert!(!err);
+    assert_eq!(q["total"], 2);
+    assert_eq!(q["count"], 1);
+
+    let (err, paused) = mcp.call_tool("pause", json!({}));
+    assert!(!err);
+    assert_eq!(paused["playback"]["state"], "paused");
+
+    let (err, resumed) = mcp.call_tool("resume", json!({}));
+    assert!(!err);
+    assert_eq!(resumed["playback"]["state"], "playing");
+
+    let (err, toggled) = mcp.call_tool("toggle", json!({}));
+    assert!(!err);
+    assert_eq!(toggled["playback"]["state"], "paused");
+
+    let (err, seeked) = mcp.call_tool("seek", json!({ "position": "0.3" }));
+    assert!(!err, "seek failed: {seeked:?}");
+    let (err, seeked_rel) = mcp.call_tool("seek", json!({ "position": "-0.1" }));
+    assert!(!err, "rel seek failed: {seeked_rel:?}");
+
+    let (err, next_st) = mcp.call_tool("next", json!({}));
+    assert!(!err);
+    assert_eq!(next_st["playback"]["current_index"], 1);
+
+    let (err, prev_st) = mcp.call_tool("previous", json!({}));
+    assert!(!err);
+    assert_eq!(prev_st["playback"]["current_index"], 0);
+
+    let (err, added) = mcp.call_tool("queue_add", json!({ "files": [wav_std.to_str().unwrap()] }));
+    assert!(!err);
+    assert_eq!(added["playback"]["queue_count"], 3);
+
+    let (err, sel) = mcp.call_tool("queue_select", json!({ "position": 2 }));
+    assert!(!err);
+    assert_eq!(sel["playback"]["current_index"], 1);
+
+    let (err, vol) = mcp.call_tool("volume", json!({ "level": "+15%" }));
+    assert!(!err);
+    assert!((vol["volume_pct"].as_f64().unwrap() - 40.0).abs() < 1e-6);
+    let (err, muted) = mcp.call_tool("volume", json!({ "muted": true }));
+    assert!(!err);
+    assert_eq!(muted["muted"], true);
+    let (err, unmuted) = mcp.call_tool("volume", json!({ "muted": false }));
+    assert!(!err);
+    assert_eq!(unmuted["muted"], false);
+
+    let (err, rep) = mcp.call_tool("repeat", json!({ "mode": "all" }));
+    assert!(!err);
+    assert_eq!(rep["playback"]["repeat"], "all");
+
+    let (err, shuf) = mcp.call_tool("shuffle", json!({ "mode": "on" }));
+    assert!(!err);
+    assert_eq!(shuf["playback"]["shuffle"], true);
+    let (err, shuf_off) = mcp.call_tool("shuffle", json!({ "mode": "off" }));
+    assert!(!err);
+    assert_eq!(shuf_off["playback"]["shuffle"], false);
+
+    // 5. Normalization & 10-band Equalizer
+    let (err, norm) = mcp.call_tool(
+        "normalize",
+        json!({ "mode": "auto", "target": -16.0, "preamp": 1.5 }),
+    );
+    assert!(!err);
+    assert_eq!(norm["normalization"]["mode"], "auto");
+    assert_eq!(norm["normalization"]["target_lufs"], -16.0);
+    assert_eq!(norm["normalization"]["preamp_db"], 1.5);
+
+    let (err, eq) = mcp.call_tool("equalizer", json!({ "preset": "rock" }));
+    assert!(!err);
+    assert_eq!(eq["enabled"], true);
+    assert_eq!(eq["preset"], "rock");
+
+    let (err, eq_band) = mcp.call_tool(
+        "equalizer",
+        json!({ "band": "1k", "gain": -4.5, "preamp": -2.0 }),
+    );
+    assert!(!err);
+    assert_eq!(eq_band["gains"][5], -4.5);
+    assert_eq!(eq_band["preamp_db"], -2.0);
+
+    let (err, eq_off) = mcp.call_tool("equalizer", json!({ "enabled": false }));
+    assert!(!err);
+    assert_eq!(eq_off["enabled"], false);
+
+    // 6. Favorites toggle on current track
+    let (err, fav_on) = mcp.call_tool("favorite_toggle", json!({ "current": true }));
+    assert!(!err, "favorite_toggle failed: {fav_on:?}");
+    assert_eq!(fav_on["favorite"], true);
+    let (err, fav_list) = mcp.call_tool("favorites", json!({}));
+    assert!(!err);
+    assert_eq!(fav_list["total"], 1);
+    let (err, fav_off) = mcp.call_tool("favorite_toggle", json!({ "current": true }));
+    assert!(!err);
+    assert_eq!(fav_off["favorite"], false);
+
+    // 7. Radio save, list, start from saved station, end
+    let (err, saved_st) = mcp.call_tool("radio_save", json!({ "name": "HiRes Mix", "hires": true }));
+    assert!(!err);
+    assert_eq!(saved_st["name"], "HiRes Mix");
+    let (err, stations) = mcp.call_tool("radio_stations", json!({}));
+    assert!(!err);
+    assert_eq!(stations["Saved"][0]["Name"], "HiRes Mix");
+    let (err, r_start) = mcp.call_tool("radio", json!({ "station": "HiRes Mix" }));
+    assert!(!err, "radio failed: {r_start:?}");
+    assert_eq!(r_start["playback"]["is_radio"], true);
+    let (err, r_end) = mcp.call_tool("radio_end", json!({}));
+    assert!(!err);
+    assert_eq!(r_end["playback"]["is_radio"], false);
+
+    // 8. Unhappy tool & JSON-RPC errors recover cleanly without crashing session
+    let parse_err = mcp.send_raw("{bad json");
+    assert_eq!(parse_err["error"]["code"], -32700);
+    let unknown_method = mcp.request("no/such/method", json!({}));
+    assert_eq!(unknown_method["error"]["code"], -32601);
+    let unknown_tool = mcp.request("tools/call", json!({ "name": "bogus", "arguments": {} }));
+    assert_eq!(unknown_tool["error"]["code"], -32602);
+
+    let (err, msg) = mcp.call_tool("play", json!({ "album": "Spaces", "favorites": true }));
+    assert!(err);
+    assert!(msg.as_str().unwrap().starts_with("usage:"));
+
+    let (err, msg) = mcp.call_tool("equalizer", json!({ "band": "1k" }));
+    assert!(err);
+    assert!(msg.as_str().unwrap().starts_with("usage:"));
+
+    let (err, msg) = mcp.call_tool("queue_select", json!({ "position": 0 }));
+    assert!(err);
+    assert!(msg.as_str().unwrap().starts_with("usage:"));
+
+    let (err, msg) = mcp.call_tool("play", json!({ "files": ["C:\\no\\such\\file.flac"] }));
+    assert!(err);
+    assert!(msg.as_str().unwrap().starts_with("not_found:"));
+
+    // 9. Clear queue, stop, quit_player -> clean shutdown & ipc.json removed
+    let (err, cleared) = mcp.call_tool("queue_clear", json!({}));
+    assert!(!err);
+    assert_eq!(cleared["playback"]["queue_count"], 0);
+
+    let (err, quit) = mcp.call_tool("quit_player", json!({}));
+    assert!(!err);
+    assert_eq!(quit["stopped"], true);
+
+    assert!(mcp.close().success());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while data_dir.join("ipc.json").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!data_dir.join("ipc.json").exists());
+}
+
+#[test]
+fn cli_mcp_player_survives_mcp_disconnect_and_next_mcp_session_takes_over() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let wav = tmp.path().join("persist.wav");
+    write_wav(&wav, 44_100, 16);
+
+    // Session 1 starts playback at 35% volume and disconnects WITHOUT calling quit_player
+    {
+        let mut mcp1 = McpSession::spawn(&data_dir);
+        let (err, played) = mcp1.call_tool(
+            "play",
+            json!({ "files": [wav.to_str().unwrap()], "volume": "35%" }),
+        );
+        assert!(!err, "{played:?}");
+        assert_eq!(played["player_started"], true);
+        assert_eq!(played["playback"]["state"], "playing");
+        assert!(mcp1.close().success());
+    }
+
+    // Player MUST still be alive after MCP client 1 exited
+    let ps: Value =
+        serde_json::from_slice(&run_cli(&data_dir, &["player", "status"]).stdout).unwrap();
+    assert_eq!(ps["running"], true);
+
+    // Session 2 attaches seamlessly to the already-running player, adjusts volume, pauses, and quits
+    {
+        let mut mcp2 = McpSession::spawn(&data_dir);
+        let (err, st) = mcp2.call_tool("status", json!({}));
+        assert!(!err);
+        assert_eq!(st["running"], true);
+        assert!((st["status"]["volume_pct"].as_f64().unwrap() - 35.0).abs() < 1e-6);
+
+        let (err, vol) = mcp2.call_tool("volume", json!({ "level": "70%" }));
+        assert!(!err);
+        assert!((vol["volume_pct"].as_f64().unwrap() - 70.0).abs() < 1e-6);
+
+        let (err, paused) = mcp2.call_tool("pause", json!({}));
+        assert!(!err);
+        assert_eq!(paused["playback"]["state"], "paused");
+
+        let (err, quit) = mcp2.call_tool("quit_player", json!({}));
+        assert!(!err);
+        assert_eq!(quit["stopped"], true);
+        assert!(mcp2.close().success());
+    }
+
     let deadline = Instant::now() + Duration::from_secs(3);
     while data_dir.join("ipc.json").exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
