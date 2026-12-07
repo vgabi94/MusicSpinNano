@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use musicspin_core::accent::{AccentPalette, Rgb};
 use musicspin_core::audio::output::{AudioOutputProvider, SystemAudioProvider};
@@ -30,6 +30,12 @@ const WINDOW_H: f32 = 382.0;
 
 const MARQUEE_SPEED_PX_PER_SEC: f32 = 36.0;
 const MARQUEE_REST_SECS: f64 = 1.2;
+
+const LIST_VIEWPORT_H: f32 = 246.0;
+const QUEUE_ROW_STRIDE: f32 = 34.0;
+const ALBUM_ROW_STRIDE: f32 = 49.0;
+const SONG_ROW_STRIDE: f32 = 40.0;
+const WINDOW_OVERSCAN: usize = 3;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ListOptions {
@@ -79,6 +85,18 @@ struct UiState {
     favorite_ids: HashSet<String>,
     favorite_albums: HashSet<String>,
     favorite_tracks: Vec<TrackRecord>,
+    cached_queue_rows: Vec<QueueTrackItem>,
+    queue_window: (usize, usize),
+    queue_scroll_y: f32,
+    cached_album_rows: Vec<GroupedRow<AlbumSummary>>,
+    albums_window: (usize, usize),
+    albums_scroll_y: f32,
+    cached_song_rows: Vec<SongListItem>,
+    songs_window: (usize, usize),
+    songs_scroll_y: f32,
+    cached_fav_rows: Vec<SongListItem>,
+    favs_window: (usize, usize),
+    favs_scroll_y: f32,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -163,6 +181,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         favorite_ids: HashSet::new(),
         favorite_albums: HashSet::new(),
         favorite_tracks: Vec::new(),
+        cached_queue_rows: Vec::new(),
+        queue_window: (0, 0),
+        queue_scroll_y: 0.0,
+        cached_album_rows: Vec::new(),
+        albums_window: (0, 0),
+        albums_scroll_y: 0.0,
+        cached_song_rows: Vec::new(),
+        songs_window: (0, 0),
+        songs_scroll_y: 0.0,
+        cached_fav_rows: Vec::new(),
+        favs_window: (0, 0),
+        favs_scroll_y: 0.0,
     }));
 
     let window = MainWindow::new()?;
@@ -170,50 +200,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     refresh_library_cache(&window, &db.borrow(), &mut ui_state.borrow_mut());
     load_initial_queue(&window, &db.borrow(), &mut ui_state.borrow_mut());
 
-    // 60fps animation timer: disc rotation + hover bar ping-pong marquee
+    // 60fps animation timer: real wall-clock delta time for disc rotation + hover marquee
     let spin_timer = Timer::default();
     {
         let weak = window.as_weak();
         let settings = Rc::clone(&settings);
-        let marquee_state = RefCell::new((String::new(), 0.0_f64));
+        let anim_state = RefCell::new((Instant::now(), String::new(), 0.0_f64));
         spin_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             let Some(win) = weak.upgrade() else { return };
 
-            // 1. Disc rotation (honors spin_enabled; locks at 0deg upright when disabled)
+            let now = Instant::now();
+            let mut st = anim_state.borrow_mut();
+            let dt = now.duration_since(st.0).as_secs_f64().clamp(0.0, 0.1);
+            st.0 = now;
+
+            // 1. Disc rotation (exact physical RPM via real dt; locks at 0deg upright when disabled)
             if !win.get_spin_enabled() {
                 if win.get_disc_angle() != 0.0 {
                     win.set_disc_angle(0.0);
                 }
             } else if win.get_playing() {
                 let s = settings.borrow();
-                let deg_per_sec = (s.record_speed_rpm / 60.0) * 360.0 * (s.spin_scale / 100.0);
-                let next = (win.get_disc_angle() + (deg_per_sec * 0.016) as f32) % 360.0;
+                let next = advance_disc_angle(
+                    win.get_disc_angle(),
+                    s.record_speed_rpm,
+                    s.spin_scale,
+                    dt,
+                );
                 win.set_disc_angle(next);
             }
 
             // 2. Second bottom bar ping-pong marquee (runs regardless of playback/spin state)
             let cur_hover = win.get_hover_info_text();
-            let mut ms = marquee_state.borrow_mut();
-            if cur_hover.as_str() != ms.0.as_str() {
-                ms.0.clear();
-                ms.0.push_str(cur_hover.as_str());
-                ms.1 = 0.0;
+            if cur_hover.as_str() != st.1.as_str() {
+                st.1.clear();
+                st.1.push_str(cur_hover.as_str());
+                st.2 = 0.0;
                 if win.get_hover_marquee_offset() != 0.0 {
                     win.set_hover_marquee_offset(0.0);
                 }
-            } else if !ms.0.is_empty() {
+            } else if !st.1.is_empty() {
                 let overflow = win.get_hover_marquee_overflow();
                 if overflow > 0.5 {
-                    ms.1 += 0.016;
+                    st.2 += dt;
                     let off = marquee_offset(
-                        ms.1,
+                        st.2,
                         overflow,
                         MARQUEE_SPEED_PX_PER_SEC,
                         MARQUEE_REST_SECS,
                     );
                     win.set_hover_marquee_offset(off);
                 } else {
-                    ms.1 = 0.0;
+                    st.2 = 0.0;
                     if win.get_hover_marquee_offset() != 0.0 {
                         win.set_hover_marquee_offset(0.0);
                     }
@@ -383,6 +421,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
             st.search_query = query.to_string();
+            reset_list_scrolls(&win, &mut st);
             refresh_active_view(&win, &mut st);
         });
     }
@@ -398,7 +437,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 group_by: win.get_group_by(),
                 filter_mode: win.get_filter_mode(),
             };
+            reset_list_scrolls(&win, &mut st);
             refresh_active_view(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_viewport_scrolled(move |mode, scroll_y_px| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let y = scroll_y_px.max(0.0);
+            match mode {
+                0 | 5 => {
+                    st.queue_scroll_y = y;
+                    push_queue_window(&win, &mut st, false);
+                }
+                1 => {
+                    st.albums_scroll_y = y;
+                    push_album_window(&win, &mut st, false);
+                }
+                2 => {
+                    st.songs_scroll_y = y;
+                    push_songs_window(&win, &mut st, false);
+                }
+                4 => {
+                    st.favs_scroll_y = y;
+                    push_favorites_window(&win, &mut st, false);
+                }
+                _ => {}
+            }
         });
     }
 
@@ -990,6 +1058,185 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
     }
 }
 
+fn reset_list_scrolls(win: &MainWindow, state: &mut UiState) {
+    state.queue_scroll_y = 0.0;
+    state.albums_scroll_y = 0.0;
+    state.songs_scroll_y = 0.0;
+    state.favs_scroll_y = 0.0;
+    win.set_queue_scroll_y(0.0);
+    win.set_albums_scroll_y(0.0);
+    win.set_songs_scroll_y(0.0);
+    win.set_favorites_scroll_y(0.0);
+}
+
+/// Computes the half-open `[start, end)` row range to materialize inside a virtualized `Flickable`.
+pub(crate) fn visible_window_range(
+    total_len: usize,
+    scroll_y_px: f32,
+    viewport_h_px: f32,
+    stride_px: f32,
+    overscan: usize,
+) -> (usize, usize) {
+    if total_len == 0 || stride_px <= 0.0 {
+        return (0, 0);
+    }
+    let max_scroll = ((total_len as f32) * stride_px - viewport_h_px).max(0.0);
+    let clamped_y = scroll_y_px.clamp(0.0, max_scroll);
+    let first_visible = (clamped_y / stride_px).floor() as usize;
+    let visible_rows = (viewport_h_px / stride_px).ceil() as usize + 1;
+    let start = first_visible.saturating_sub(overscan);
+    let end = (first_visible + visible_rows + overscan).min(total_len);
+    (start.min(end), end)
+}
+
+/// Advances vinyl disc angle in degrees using actual wall-clock delta time (`dt_secs`).
+pub(crate) fn advance_disc_angle(
+    current_deg: f32,
+    rpm: f64,
+    spin_scale_pct: f64,
+    dt_secs: f64,
+) -> f32 {
+    if dt_secs <= 0.0 || rpm <= 0.0 || spin_scale_pct <= 0.0 {
+        return current_deg;
+    }
+    let deg_per_sec = (rpm / 60.0) * 360.0 * (spin_scale_pct / 100.0);
+    (current_deg + (deg_per_sec * dt_secs) as f32).rem_euclid(360.0)
+}
+
+fn push_queue_window(win: &MainWindow, state: &mut UiState, force: bool) {
+    let total = state.cached_queue_rows.len();
+    let max_scroll = ((total as f32) * QUEUE_ROW_STRIDE - LIST_VIEWPORT_H).max(0.0);
+    if state.queue_scroll_y > max_scroll {
+        state.queue_scroll_y = max_scroll;
+        win.set_queue_scroll_y(-max_scroll);
+    }
+    let range = visible_window_range(
+        total,
+        state.queue_scroll_y,
+        LIST_VIEWPORT_H,
+        QUEUE_ROW_STRIDE,
+        WINDOW_OVERSCAN,
+    );
+    if !force && range == state.queue_window {
+        return;
+    }
+    state.queue_window = range;
+    let slice = state.cached_queue_rows[range.0..range.1].to_vec();
+    win.set_queue_total_rows(total as i32);
+    win.set_queue_tracks(ModelRc::new(VecModel::from(slice)));
+}
+
+fn push_album_window(win: &MainWindow, state: &mut UiState, force: bool) {
+    let total = state.cached_album_rows.len();
+    let max_scroll = ((total as f32) * ALBUM_ROW_STRIDE - LIST_VIEWPORT_H).max(0.0);
+    if state.albums_scroll_y > max_scroll {
+        state.albums_scroll_y = max_scroll;
+        win.set_albums_scroll_y(-max_scroll);
+    }
+    let range = visible_window_range(
+        total,
+        state.albums_scroll_y,
+        LIST_VIEWPORT_H,
+        ALBUM_ROW_STRIDE,
+        WINDOW_OVERSCAN,
+    );
+    if !force && range == state.albums_window {
+        return;
+    }
+    state.albums_window = range;
+
+    // Resolve thumbnails lazily ONLY for visible rows in [range.0..range.1]
+    let rows_snapshot: Vec<GroupedRow<AlbumSummary>> =
+        state.cached_album_rows[range.0..range.1].to_vec();
+    let mut items = Vec::with_capacity(rows_snapshot.len());
+    for (offset, row) in rows_snapshot.into_iter().enumerate() {
+        let row_index = (range.0 + offset) as i32;
+        match row {
+            GroupedRow::Header(label) => {
+                items.push(AlbumListItem {
+                    row_index,
+                    album_id: SharedString::new(),
+                    title: SharedString::from(label),
+                    subtitle: SharedString::new(),
+                    has_cover: false,
+                    cover: Image::default(),
+                    is_header: true,
+                });
+            }
+            GroupedRow::Item(al) => {
+                let cover_opt =
+                    get_or_request_album_thumb(state, &al.album_id, &al.representative_path);
+                let mut sub = al.album_artist.clone();
+                if let Some(y) = al.year {
+                    sub.push_str(&format!(" · {y}"));
+                }
+                sub.push_str(&format!(
+                    " · {} {}",
+                    al.track_count,
+                    if al.track_count == 1 { "track" } else { "tracks" }
+                ));
+                items.push(AlbumListItem {
+                    row_index,
+                    album_id: SharedString::from(al.album_id.as_str()),
+                    title: SharedString::from(al.title.as_str()),
+                    subtitle: SharedString::from(sub),
+                    has_cover: cover_opt.is_some(),
+                    cover: cover_opt.unwrap_or_default(),
+                    is_header: false,
+                });
+            }
+        }
+    }
+    win.set_albums_total_rows(total as i32);
+    win.set_albums_list(ModelRc::new(VecModel::from(items)));
+}
+
+fn push_songs_window(win: &MainWindow, state: &mut UiState, force: bool) {
+    let total = state.cached_song_rows.len();
+    let max_scroll = ((total as f32) * SONG_ROW_STRIDE - LIST_VIEWPORT_H).max(0.0);
+    if state.songs_scroll_y > max_scroll {
+        state.songs_scroll_y = max_scroll;
+        win.set_songs_scroll_y(-max_scroll);
+    }
+    let range = visible_window_range(
+        total,
+        state.songs_scroll_y,
+        LIST_VIEWPORT_H,
+        SONG_ROW_STRIDE,
+        WINDOW_OVERSCAN,
+    );
+    if !force && range == state.songs_window {
+        return;
+    }
+    state.songs_window = range;
+    let slice = state.cached_song_rows[range.0..range.1].to_vec();
+    win.set_songs_total_rows(total as i32);
+    win.set_songs_list(ModelRc::new(VecModel::from(slice)));
+}
+
+fn push_favorites_window(win: &MainWindow, state: &mut UiState, force: bool) {
+    let total = state.cached_fav_rows.len();
+    let max_scroll = ((total as f32) * SONG_ROW_STRIDE - LIST_VIEWPORT_H).max(0.0);
+    if state.favs_scroll_y > max_scroll {
+        state.favs_scroll_y = max_scroll;
+        win.set_favorites_scroll_y(-max_scroll);
+    }
+    let range = visible_window_range(
+        total,
+        state.favs_scroll_y,
+        LIST_VIEWPORT_H,
+        SONG_ROW_STRIDE,
+        WINDOW_OVERSCAN,
+    );
+    if !force && range == state.favs_window {
+        return;
+    }
+    state.favs_window = range;
+    let slice = state.cached_fav_rows[range.0..range.1].to_vec();
+    win.set_favorites_total_rows(total as i32);
+    win.set_favorites_list(ModelRc::new(VecModel::from(slice)));
+}
+
 fn refresh_active_view(win: &MainWindow, state: &mut UiState) {
     let q = state.search_query.trim().to_lowercase();
     let opts = state.list_options;
@@ -1021,7 +1268,9 @@ fn refresh_active_view(win: &MainWindow, state: &mut UiState) {
                 if !track_matches_filter(t, opts.filter_mode, &state.favorite_ids) {
                     continue;
                 }
+                let row_index = items.len() as i32;
                 items.push(QueueTrackItem {
+                    row_index,
                     track_id: SharedString::from(t.id.as_str()),
                     index_label: SharedString::from(format!("{:02}", i + 1)),
                     title: SharedString::from(t.title.as_str()),
@@ -1033,7 +1282,8 @@ fn refresh_active_view(win: &MainWindow, state: &mut UiState) {
                     queue_index: i as i32,
                 });
             }
-            win.set_queue_tracks(ModelRc::new(VecModel::from(items)));
+            state.cached_queue_rows = items;
+            push_queue_window(win, state, true);
         }
         1 => {
             win.set_panel_header_title("Albums".into());
@@ -1050,45 +1300,8 @@ fn refresh_active_view(win: &MainWindow, state: &mut UiState) {
                 total,
                 is_filtered,
             )));
-
-            let grouped = group_albums(albums, opts.group_by);
-            let mut items = Vec::with_capacity(grouped.len());
-            for row in grouped {
-                match row {
-                    GroupedRow::Header(label) => {
-                        items.push(AlbumListItem {
-                            album_id: SharedString::new(),
-                            title: SharedString::from(label),
-                            subtitle: SharedString::new(),
-                            has_cover: false,
-                            cover: Image::default(),
-                            is_header: true,
-                        });
-                    }
-                    GroupedRow::Item(al) => {
-                        let cover_opt =
-                            get_or_request_album_thumb(state, &al.album_id, &al.representative_path);
-                        let mut sub = al.album_artist.clone();
-                        if let Some(y) = al.year {
-                            sub.push_str(&format!(" · {y}"));
-                        }
-                        sub.push_str(&format!(
-                            " · {} {}",
-                            al.track_count,
-                            if al.track_count == 1 { "track" } else { "tracks" }
-                        ));
-                        items.push(AlbumListItem {
-                            album_id: SharedString::from(al.album_id.as_str()),
-                            title: SharedString::from(al.title.as_str()),
-                            subtitle: SharedString::from(sub),
-                            has_cover: cover_opt.is_some(),
-                            cover: cover_opt.unwrap_or_default(),
-                            is_header: false,
-                        });
-                    }
-                }
-            }
-            win.set_albums_list(ModelRc::new(VecModel::from(items)));
+            state.cached_album_rows = group_albums(albums, opts.group_by);
+            push_album_window(win, state, true);
         }
         2 => {
             win.set_panel_header_title("All songs".into());
@@ -1104,13 +1317,13 @@ fn refresh_active_view(win: &MainWindow, state: &mut UiState) {
                 total,
                 is_filtered,
             )));
-            let items = build_song_list_items(
+            state.cached_song_rows = build_song_list_items(
                 group_tracks(prepared, opts.group_by),
                 &state.favorite_ids,
                 active_track_id,
                 false,
             );
-            win.set_songs_list(ModelRc::new(VecModel::from(items)));
+            push_songs_window(win, state, true);
         }
         3 => {
             win.set_panel_header_title("Playlists".into());
@@ -1150,13 +1363,13 @@ fn refresh_active_view(win: &MainWindow, state: &mut UiState) {
                 total,
                 is_filtered,
             )));
-            let items = build_song_list_items(
+            state.cached_fav_rows = build_song_list_items(
                 group_tracks(prepared, opts.group_by),
                 &state.favorite_ids,
                 active_track_id,
                 true,
             );
-            win.set_favorites_list(ModelRc::new(VecModel::from(items)));
+            push_favorites_window(win, state, true);
         }
         _ => {}
     }
@@ -1169,8 +1382,10 @@ fn build_song_list_items(
     force_favorite: bool,
 ) -> Vec<SongListItem> {
     rows.into_iter()
-        .map(|row| match row {
+        .enumerate()
+        .map(|(idx, row)| match row {
             GroupedRow::Header(label) => SongListItem {
+                row_index: idx as i32,
                 track_id: SharedString::new(),
                 title: SharedString::from(label),
                 subtitle: SharedString::new(),
@@ -1180,6 +1395,7 @@ fn build_song_list_items(
                 is_header: true,
             },
             GroupedRow::Item(t) => SongListItem {
+                row_index: idx as i32,
                 track_id: SharedString::from(t.id.as_str()),
                 title: SharedString::from(t.title.as_str()),
                 subtitle: SharedString::from(format!("{} · {}", t.artist, t.album)),
@@ -1204,7 +1420,7 @@ fn drain_ready_thumbs(win: &MainWindow, state: &mut UiState) {
         updated = true;
     }
     if updated && state.view_mode == 1 {
-        refresh_active_view(win, state);
+        push_album_window(win, state, true);
     }
 }
 
@@ -1827,5 +2043,51 @@ mod tests {
         ];
         let pl_sorted = prepare_playlists(&playlists, "mix", ListOptions { sort_by: 4, sort_desc: true, ..Default::default() });
         assert_eq!(pl_sorted.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["p2", "p1"]);
+    }
+
+    #[test]
+    fn visible_window_range_handles_empty_small_and_large_lists() {
+        // Empty list
+        assert_eq!(visible_window_range(0, 0.0, 246.0, 40.0, 3), (0, 0));
+        // Small list fits entirely in viewport
+        assert_eq!(visible_window_range(4, 0.0, 246.0, 40.0, 3), (0, 4));
+        // Large list (2000 songs) at top renders only ~11 rows instead of all 2000
+        let (s0, e0) = visible_window_range(2000, 0.0, 246.0, 40.0, 3);
+        assert_eq!(s0, 0);
+        assert!(e0 <= 12 && e0 >= 8);
+        // Scrolled to row 500 (y = 20_000px): includes overscan before & after
+        let (sm, em) = visible_window_range(2000, 20_000.0, 246.0, 40.0, 3);
+        assert_eq!(sm, 497);
+        assert_eq!(em, 511);
+        // Overscrolled past bottom clamps cleanly to the last window
+        let (sb, eb) = visible_window_range(2000, 999_999.0, 246.0, 40.0, 3);
+        assert_eq!(eb, 2000);
+        assert!(sb >= 1985 && sb < 2000);
+        // Negative scroll clamps cleanly to top
+        assert_eq!(visible_window_range(2000, -50.0, 246.0, 40.0, 3), (s0, e0));
+    }
+
+    #[test]
+    fn advance_disc_angle_is_frame_rate_independent_and_wraps() {
+        // 33.333 RPM at 100% scale = 200 deg/sec
+        // 1 second at 60 FPS vs 1 second at 20 FPS must yield the exact same angle!
+        let mut deg_60 = 0.0_f32;
+        for _ in 0..60 {
+            deg_60 = advance_disc_angle(deg_60, 33.333, 100.0, 1.0 / 60.0);
+        }
+        let mut deg_20 = 0.0_f32;
+        for _ in 0..20 {
+            deg_20 = advance_disc_angle(deg_20, 33.333, 100.0, 1.0 / 20.0);
+        }
+        assert!((deg_60 - deg_20).abs() < 0.05, "60fps={deg_60} vs 20fps={deg_20}");
+        assert!((deg_60 - 199.998).abs() < 0.05);
+
+        // Wraparound past 360 deg
+        let wrapped = advance_disc_angle(350.0, 30.0, 100.0, 0.1); // 180 deg/s * 0.1s = 18 deg -> 8 deg
+        assert!((wrapped - 8.0).abs() < 0.01);
+
+        // Non-positive dt/rpm/scale leaves angle unchanged
+        assert_eq!(advance_disc_angle(42.0, 33.333, 100.0, 0.0), 42.0);
+        assert_eq!(advance_disc_angle(42.0, 33.333, 0.0, 0.016), 42.0);
     }
 }

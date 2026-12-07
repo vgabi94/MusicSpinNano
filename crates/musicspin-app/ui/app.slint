@@ -8,6 +8,7 @@ import {
 } from "icons.slint";
 
 export struct QueueTrackItem {
+    row-index: int,
     track-id: string,
     index-label: string,
     title: string,
@@ -20,6 +21,7 @@ export struct QueueTrackItem {
 }
 
 export struct AlbumListItem {
+    row-index: int,
     album-id: string,
     title: string,
     subtitle: string,
@@ -29,6 +31,7 @@ export struct AlbumListItem {
 }
 
 export struct SongListItem {
+    row-index: int,
     track-id: string,
     title: string,
     subtitle: string,
@@ -235,12 +238,24 @@ export component MainWindow inherits Window {
     in-out property <string> queue-runtime-text: "0:00";
     in-out property <string> queue-runtime-compact: "0:00";
 
-    // List models
+    // List models (virtualized viewport windows + total row counts for smooth 60fps scrolling)
     in-out property <[QueueTrackItem]> queue-tracks: [];
+    in-out property <int> queue-total-rows: 0;
+    in-out property <length> queue-scroll-y: 0px;
+
     in-out property <[AlbumListItem]> albums-list: [];
+    in-out property <int> albums-total-rows: 0;
+    in-out property <length> albums-scroll-y: 0px;
+
     in-out property <[SongListItem]> songs-list: [];
+    in-out property <int> songs-total-rows: 0;
+    in-out property <length> songs-scroll-y: 0px;
+
     in-out property <[PlaylistListItem]> playlists-list: [];
+
     in-out property <[SongListItem]> favorites-list: [];
+    in-out property <int> favorites-total-rows: 0;
+    in-out property <length> favorites-scroll-y: 0px;
 
     // Settings state (matched with MusicSpin AppSettings)
     in-out property <int> speed-index: 0; // 0=16⅔, 1=33⅓, 2=45
@@ -277,6 +292,7 @@ export component MainWindow inherits Window {
     callback add-playlist-to-queue(string);
     callback search-changed(string);
     callback filter-changed();
+    callback viewport-scrolled(int, float);
     callback end-radio();
     callback select-menu-item(string);
     callback settings-changed();
@@ -805,7 +821,7 @@ export component MainWindow inherits Window {
                     }
 
                     // Icon-only Save playlist & Clear queue buttons (snug next to "Queue")
-                    if root.view-mode == 0 && root.queue-tracks.length > 0 : VerticalLayout {
+                    if root.view-mode == 0 && root.queue-total-rows > 0 : VerticalLayout {
                         alignment: center;
                         Rectangle {
                             width: 21px; height: 21px;
@@ -827,7 +843,7 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if root.view-mode == 0 && root.queue-tracks.length > 0 : VerticalLayout {
+                    if root.view-mode == 0 && root.queue-total-rows > 0 : VerticalLayout {
                         alignment: center;
                         Rectangle {
                             width: 21px; height: 21px;
@@ -981,7 +997,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.queue-tracks.length == 0 : Text {
+                if root.queue-total-rows == 0 : Text {
                     x: 16px; y: 96px; width: 263px;
                     text: root.search-query != "" ? "No matching tracks in queue" : "Queue is empty";
                     color: Palette.fg-dim;
@@ -996,13 +1012,16 @@ export component MainWindow inherits Window {
                     height: (root.view-mode == 5 && root.radio-on-air)
                         ? 212px
                         : ((root.view-mode == 0 && root.save-playlist-open) ? 212px : 246px);
-                    content-height: root.queue-tracks.length * 34px;
+                    content-height: root.queue-total-rows * 34px;
+                    content-y <=> root.queue-scroll-y;
+                    changed content-y => { root.viewport-scrolled(0, -self.content-y / 1px); }
 
-                    for track[idx] in root.queue-tracks : Rectangle {
+                    for track in root.queue-tracks : Rectangle {
                         property <bool> row-hovered: qrow-ta.has-hover || qf-ta.has-hover;
+                        property <bool> show-heart: self.row-hovered || track.favorite;
 
                         x: 0;
-                        y: idx * 34px;
+                        y: track.row-index * 34px;
                         width: 272px;
                         height: 32px;
                         border-radius: 7px;
@@ -1028,7 +1047,7 @@ export component MainWindow inherits Window {
 
                         Text {
                             x: 30px; y: 8px;
-                            width: parent.row-hovered ? 174px : 196px;
+                            width: parent.show-heart ? 174px : 196px;
                             text: track.title;
                             color: track.active ? Palette.fg-primary : (track.dimmed ? Palette.fg-muted : Palette.fg-secondary);
                             font-size: 11.5px;
@@ -1036,11 +1055,11 @@ export component MainWindow inherits Window {
                             overflow: elide;
                         }
 
-                        // Favorite heart button — visible only on hover
+                        // Favorite heart button — before duration; always visible when favorited
                         Rectangle {
-                            x: 206px; y: 6px; width: 20px; height: 20px;
+                            x: 208px; y: 6px; width: 20px; height: 20px;
                             border-radius: 5px;
-                            visible: parent.row-hovered;
+                            visible: parent.show-heart;
                             background: qf-ta.has-hover ? Palette.control-active : transparent;
 
                             if track.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
@@ -1056,7 +1075,8 @@ export component MainWindow inherits Window {
                         }
 
                         Text {
-                            x: 230px; y: 9px; width: 34px;
+                            x: 230px;
+                            y: 9px; width: 34px;
                             text: track.duration;
                             color: track.active ? Palette.fg-muted : Palette.fg-dim;
                             font-size: 10px;
@@ -1113,7 +1133,7 @@ export component MainWindow inherits Window {
             if root.view-mode == 1 : Rectangle {
                 x: 1px; y: 36px; width: 295px; height: 260px;
 
-                if root.albums-list.length == 0 : Text {
+                if root.albums-total-rows == 0 : Text {
                     x: 16px; y: 96px; width: 263px;
                     text: (root.search-query != "" || root.filter-mode != 0) ? "No matching albums" : "No albums in library";
                     color: Palette.fg-dim;
@@ -1126,13 +1146,15 @@ export component MainWindow inherits Window {
                     y: 6px;
                     width: 274px;
                     height: 246px;
-                    content-height: root.albums-list.length * 49px;
+                    content-height: root.albums-total-rows * 49px;
+                    content-y <=> root.albums-scroll-y;
+                    changed content-y => { root.viewport-scrolled(1, -self.content-y / 1px); }
 
-                    for al[idx] in root.albums-list : Rectangle {
+                    for al in root.albums-list : Rectangle {
                         property <bool> row-hovered: !al.is-header && (al-ta.has-hover || al-add-ta.has-hover);
 
                         x: 0;
-                        y: idx * 49px;
+                        y: al.row-index * 49px;
                         width: 272px;
                         height: 46px;
                         border-radius: 8px;
@@ -1237,7 +1259,7 @@ export component MainWindow inherits Window {
             if root.view-mode == 2 : Rectangle {
                 x: 1px; y: 36px; width: 295px; height: 260px;
 
-                if root.songs-list.length == 0 : Text {
+                if root.songs-total-rows == 0 : Text {
                     x: 16px; y: 96px; width: 263px;
                     text: (root.search-query != "" || root.filter-mode != 0) ? "No matching songs" : "No songs in library";
                     color: Palette.fg-dim;
@@ -1250,13 +1272,16 @@ export component MainWindow inherits Window {
                     y: 6px;
                     width: 274px;
                     height: 246px;
-                    content-height: root.songs-list.length * 40px;
+                    content-height: root.songs-total-rows * 40px;
+                    content-y <=> root.songs-scroll-y;
+                    changed content-y => { root.viewport-scrolled(2, -self.content-y / 1px); }
 
-                    for s[idx] in root.songs-list : Rectangle {
+                    for s in root.songs-list : Rectangle {
                         property <bool> row-hovered: !s.is-header && (s-ta.has-hover || sf-ta.has-hover || sa-ta.has-hover);
+                        property <bool> show-heart: !s.is-header && (self.row-hovered || s.favorite);
 
                         x: 0;
-                        y: idx * 40px;
+                        y: s.row-index * 40px;
                         width: 272px;
                         height: 38px;
                         border-radius: 7px;
@@ -1289,7 +1314,7 @@ export component MainWindow inherits Window {
 
                         if !s.is-header : Text {
                             x: 10px; y: 5px;
-                            width: parent.row-hovered ? 174px : 218px;
+                            width: parent.row-hovered ? 173px : (parent.show-heart ? 196px : 218px);
                             text: s.title;
                             color: s.active ? Palette.fg-primary : Palette.fg-secondary;
                             font-size: 11.5px;
@@ -1298,18 +1323,37 @@ export component MainWindow inherits Window {
                         }
                         if !s.is-header : Text {
                             x: 10px; y: 20px;
-                            width: parent.row-hovered ? 174px : 218px;
+                            width: parent.row-hovered ? 173px : (parent.show-heart ? 196px : 218px);
                             text: s.subtitle;
                             color: Palette.fg-muted;
                             font-size: 9.5px;
                             overflow: elide;
                         }
 
-                        // Favorite heart toggle — visible only on hover
+                        // Add song to queue (+) — before heart & duration, visible only on hover
                         Rectangle {
-                            x: 186px; y: 9px; width: 20px; height: 20px;
+                            x: 187px; y: 9px; width: 20px; height: 20px;
                             border-radius: 5px;
                             visible: parent.row-hovered;
+                            background: sa-ta.has-hover ? Palette.control-active : Palette.control-hover;
+
+                            IconPlus { x: 4px; y: 4px; tint: sa-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                            sa-ta := TouchArea {
+                                enabled: !s.is-header;
+                                clicked => { root.add-song-to-queue(s.track-id); }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover
+                                        ? ("Add \"" + s.title + "\" to queue")
+                                        : (s-ta.has-hover ? (s.title + " — " + s.subtitle) : "");
+                                }
+                            }
+                        }
+
+                        // Favorite heart toggle — right before duration; always visible when favorited
+                        Rectangle {
+                            x: 210px; y: 9px; width: 20px; height: 20px;
+                            border-radius: 5px;
+                            visible: parent.show-heart;
                             background: sf-ta.has-hover ? Palette.control-active : transparent;
 
                             if s.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
@@ -1326,31 +1370,12 @@ export component MainWindow inherits Window {
                         }
 
                         if !s.is-header : Text {
-                            x: parent.row-hovered ? 208px : 230px;
+                            x: 232px;
                             y: 12px; width: 32px;
                             text: s.duration;
                             color: Palette.fg-dim;
                             font-size: 9.5px;
                             horizontal-alignment: right;
-                        }
-
-                        // Add song to queue (+) — visible only on hover
-                        Rectangle {
-                            x: 245px; y: 9px; width: 20px; height: 20px;
-                            border-radius: 5px;
-                            visible: parent.row-hovered;
-                            background: sa-ta.has-hover ? Palette.control-active : Palette.control-hover;
-
-                            IconPlus { x: 4px; y: 4px; tint: sa-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
-                            sa-ta := TouchArea {
-                                enabled: !s.is-header;
-                                clicked => { root.add-song-to-queue(s.track-id); }
-                                changed has-hover => {
-                                    root.hover-info-text = self.has-hover
-                                        ? ("Add \"" + s.title + "\" to queue")
-                                        : (s-ta.has-hover ? (s.title + " — " + s.subtitle) : "");
-                                }
-                            }
                         }
                     }
                 }
@@ -1465,7 +1490,7 @@ export component MainWindow inherits Window {
             if root.view-mode == 4 : Rectangle {
                 x: 1px; y: 36px; width: 295px; height: 260px;
 
-                if root.favorites-list.length == 0 : Text {
+                if root.favorites-total-rows == 0 : Text {
                     x: 16px; y: 96px; width: 263px;
                     text: (root.search-query != "" || root.filter-mode != 0) ? "No matching favorites" : "No favorite songs yet";
                     color: Palette.fg-dim;
@@ -1478,13 +1503,15 @@ export component MainWindow inherits Window {
                     y: 6px;
                     width: 274px;
                     height: 246px;
-                    content-height: root.favorites-list.length * 40px;
+                    content-height: root.favorites-total-rows * 40px;
+                    content-y <=> root.favorites-scroll-y;
+                    changed content-y => { root.viewport-scrolled(4, -self.content-y / 1px); }
 
-                    for f[idx] in root.favorites-list : Rectangle {
+                    for f in root.favorites-list : Rectangle {
                         property <bool> row-hovered: !f.is-header && (f-ta.has-hover || fh-ta.has-hover || fa-ta.has-hover);
 
                         x: 0;
-                        y: idx * 40px;
+                        y: f.row-index * 40px;
                         width: 272px;
                         height: 38px;
                         border-radius: 7px;
@@ -1517,7 +1544,7 @@ export component MainWindow inherits Window {
 
                         if !f.is-header : Text {
                             x: 10px; y: 5px;
-                            width: parent.row-hovered ? 174px : 218px;
+                            width: parent.row-hovered ? 173px : 196px;
                             text: f.title;
                             color: f.active ? Palette.fg-primary : Palette.fg-secondary;
                             font-size: 11.5px;
@@ -1526,18 +1553,37 @@ export component MainWindow inherits Window {
                         }
                         if !f.is-header : Text {
                             x: 10px; y: 20px;
-                            width: parent.row-hovered ? 174px : 218px;
+                            width: parent.row-hovered ? 173px : 196px;
                             text: f.subtitle;
                             color: Palette.fg-muted;
                             font-size: 9.5px;
                             overflow: elide;
                         }
 
-                        // Filled heart button — visible only on hover (click to unfavorite)
+                        // Add favorite song to queue (+) — before heart & duration, visible only on hover
                         Rectangle {
-                            x: 186px; y: 9px; width: 20px; height: 20px;
+                            x: 187px; y: 9px; width: 20px; height: 20px;
                             border-radius: 5px;
                             visible: parent.row-hovered;
+                            background: fa-ta.has-hover ? Palette.control-active : Palette.control-hover;
+
+                            IconPlus { x: 4px; y: 4px; tint: fa-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                            fa-ta := TouchArea {
+                                enabled: !f.is-header;
+                                clicked => { root.add-song-to-queue(f.track-id); }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover
+                                        ? ("Add \"" + f.title + "\" to queue")
+                                        : (f-ta.has-hover ? (f.title + " — " + f.subtitle) : "");
+                                }
+                            }
+                        }
+
+                        // Filled heart button — right before duration; always visible for favorited songs
+                        Rectangle {
+                            x: 210px; y: 9px; width: 20px; height: 20px;
+                            border-radius: 5px;
+                            visible: !f.is-header;
                             background: fh-ta.has-hover ? Palette.control-active : transparent;
 
                             IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
@@ -1553,31 +1599,12 @@ export component MainWindow inherits Window {
                         }
 
                         if !f.is-header : Text {
-                            x: parent.row-hovered ? 208px : 230px;
+                            x: 232px;
                             y: 12px; width: 32px;
                             text: f.duration;
                             color: Palette.fg-dim;
                             font-size: 9.5px;
                             horizontal-alignment: right;
-                        }
-
-                        // Add favorite song to queue (+) — visible only on hover
-                        Rectangle {
-                            x: 245px; y: 9px; width: 20px; height: 20px;
-                            border-radius: 5px;
-                            visible: parent.row-hovered;
-                            background: fa-ta.has-hover ? Palette.control-active : Palette.control-hover;
-
-                            IconPlus { x: 4px; y: 4px; tint: fa-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
-                            fa-ta := TouchArea {
-                                enabled: !f.is-header;
-                                clicked => { root.add-song-to-queue(f.track-id); }
-                                changed has-hover => {
-                                    root.hover-info-text = self.has-hover
-                                        ? ("Add \"" + f.title + "\" to queue")
-                                        : (f-ta.has-hover ? (f.title + " — " + f.subtitle) : "");
-                                }
-                            }
                         }
                     }
                 }
