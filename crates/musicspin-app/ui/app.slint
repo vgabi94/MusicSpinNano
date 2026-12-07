@@ -1,10 +1,15 @@
+import "../../../assets/fonts/Inter-Regular.ttf";
+import "../../../assets/fonts/Inter-Medium.ttf";
+import "../../../assets/fonts/Inter-SemiBold.ttf";
+import "../../../assets/fonts/Inter-Bold.ttf";
 import { Palette } from "theme.slint";
 import {
     IconHamburger, IconSettings, IconQueue, IconPlaylist, IconAlbum, IconRadio,
-    IconPlay, IconPause, IconPrev, IconNext, IconShuffle, IconVolume,
+    IconPlay, IconPause, IconPrev, IconNext, IconShuffle, IconRepeat, IconRepeatOne,
+    IconVolume, IconVolumeLow, IconVolumeMuted,
     IconFolder, IconHeart, IconHeartFilled, IconEqualizer, IconAppearance,
     IconClose, IconMin, IconSearch, IconAllSongs, IconTrash, IconPlus, IconQueueList,
-    IconSavePlaylist, IconFilter
+    IconSavePlaylist, IconFilter, IconChevronDown
 } from "icons.slint";
 
 export struct QueueTrackItem {
@@ -45,6 +50,11 @@ export struct PlaylistListItem {
     playlist-id: string,
     name: string,
     subtitle: string,
+}
+
+export struct OutputDeviceItem {
+    label: string,
+    selected: bool,
 }
 
 component ToggleSwitch inherits Rectangle {
@@ -174,6 +184,7 @@ component ListScrollBar inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "MusicSpinNano";
+    default-font-family: "Inter";
     no-frame: true;
     width: root.queue-open ? 560px : 264px;
     height: 382px;
@@ -188,6 +199,16 @@ export component MainWindow inherits Window {
     in-out property <bool> playing: false;
     in-out property <bool> muted: false;
     in-out property <bool> shuffle: false;
+    in-out property <int> repeat-mode: 0; // 0=Off, 1=All, 2=One
+    in-out property <bool> prev-restarts: true;
+    in-out property <float> volume-bar-fraction: 1.0;
+    in-out property <int> volume-icon-state: 2; // 0=muted/0%, 1=low, 2=full
+    in-out property <string> volume-text: "100%";
+    in-out property <bool> volume-is-bit-perfect: true;
+    in-out property <bool> editing-elapsed: false;
+    in-out property <string> elapsed-draft: "";
+    in-out property <bool> editing-volume: false;
+    in-out property <string> volume-draft: "";
     in-out property <bool> menu-open: false;
     in-out property <bool> settings-open: false;
     in-out property <bool> filter-open: false;
@@ -265,6 +286,8 @@ export component MainWindow inherits Window {
     in-out property <bool> watch-library: false;
     in-out property <bool> eq-enabled: false;
     in-out property <string> output-device-label: "System default";
+    in-out property <[OutputDeviceItem]> output-devices: [];
+    in-out property <bool> output-dropdown-open: false;
     in-out property <string> folders-summary: "No folders added";
 
     callback window-close();
@@ -274,9 +297,16 @@ export component MainWindow inherits Window {
     callback prev-track();
     callback next-track();
     callback toggle-shuffle();
+    callback cycle-repeat();
     callback toggle-mute();
+    callback set-volume-fraction(float);
+    callback step-volume(float);
+    callback set-volume-typed(string);
     callback seek-fraction(float);
-    callback cycle-output-device();
+    callback seek-by(float);
+    callback seek-typed(string);
+    callback select-output-device(int);
+    callback refresh-output-devices();
     callback toggle-exclusive();
     callback toggle-queue();
     callback select-view-mode(int);
@@ -303,16 +333,64 @@ export component MainWindow inherits Window {
         Palette.dark = root.dark-theme;
     }
 
-    // Keyboard focus scope (Space = Play/Pause, Escape = close overlays or clear search)
+    changed settings-tab => {
+        root.output-dropdown-open = false;
+    }
+
+    changed settings-open => {
+        if (!root.settings-open) {
+            root.output-dropdown-open = false;
+        }
+    }
+
+    // Global keyboard shortcuts (MusicSpin parity: Space, Ctrl+Arrows, Ctrl+,, Escape)
     key-scope := FocusScope {
         width: 100%;
         height: 100%;
         key-pressed(event) => {
-            if (event.text == " " && !root.settings-open && !root.save-playlist-open) {
-                root.toggle-play();
-                return accept;
+            if (!root.editing-elapsed && !root.editing-volume && !root.save-playlist-open) {
+                if (event.text == " " && !root.settings-open) {
+                    root.toggle-play();
+                    return accept;
+                }
+                if (event.modifiers.control) {
+                    if (event.text == Key.RightArrow) {
+                        root.seek-by(5.0);
+                        return accept;
+                    }
+                    if (event.text == Key.LeftArrow) {
+                        root.seek-by(-5.0);
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) {
+                        root.step-volume(1.0);
+                        return accept;
+                    }
+                    if (event.text == Key.DownArrow) {
+                        root.step-volume(-1.0);
+                        return accept;
+                    }
+                    if (event.text == ",") {
+                        root.menu-open = false;
+                        root.filter-open = false;
+                        root.settings-open = !root.settings-open;
+                        return accept;
+                    }
+                }
             }
             if (event.text == Key.Escape) {
+                if (root.editing-elapsed) {
+                    root.editing-elapsed = false;
+                    return accept;
+                }
+                if (root.editing-volume) {
+                    root.editing-volume = false;
+                    return accept;
+                }
+                if (root.output-dropdown-open) {
+                    root.output-dropdown-open = false;
+                    return accept;
+                }
                 if (root.settings-open) {
                     root.settings-open = false;
                     return accept;
@@ -575,11 +653,11 @@ export component MainWindow inherits Window {
 
             // Recessed disc well
             Rectangle {
-                x: 43px;
-                y: 10px;
-                width: 178px;
-                height: 178px;
-                border-radius: 89px;
+                x: 50px;
+                y: 6px;
+                width: 164px;
+                height: 164px;
+                border-radius: 82px;
                 background: #090a0d;
                 border-width: 1px;
                 border-color: #ffffff0c;
@@ -587,11 +665,11 @@ export component MainWindow inherits Window {
 
             // Smooth grooveless vinyl disc (Label mode or Full-disc cover art mode)
             Rectangle {
-                x: 48px;
-                y: 15px;
-                width: 168px;
-                height: 168px;
-                border-radius: 84px;
+                x: 55px;
+                y: 11px;
+                width: 154px;
+                height: 154px;
+                border-radius: 77px;
                 clip: true;
                 background: @radial-gradient(circle, #232630 0%, #13151b 65%, #0a0b0e 100%);
                 border-width: 1px;
@@ -600,26 +678,26 @@ export component MainWindow inherits Window {
                 if root.full-disc-art : Image {
                     x: 0;
                     y: 0;
-                    width: 168px;
-                    height: 168px;
+                    width: 154px;
+                    height: 154px;
                     source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
                     transform-rotation: root.disc-angle;
                     image-fit: cover;
                 }
 
                 if !root.full-disc-art : Rectangle {
-                    x: 34px;
-                    y: 34px;
-                    width: 100px;
-                    height: 100px;
-                    border-radius: 50px;
+                    x: 32px;
+                    y: 32px;
+                    width: 90px;
+                    height: 90px;
+                    border-radius: 45px;
                     clip: true;
                     border-width: 2px;
                     border-color: #00000080;
 
                     Image {
-                        width: 100px;
-                        height: 100px;
+                        width: 90px;
+                        height: 90px;
                         source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
                         transform-rotation: root.disc-angle;
                         image-fit: cover;
@@ -627,34 +705,34 @@ export component MainWindow inherits Window {
                 }
 
                 Rectangle {
-                    x: 75px; y: 75px; width: 18px; height: 18px; border-radius: 9px;
+                    x: 69px; y: 69px; width: 16px; height: 16px; border-radius: 8px;
                     background: @linear-gradient(135deg, #3d414c 0%, #1c1e24 100%);
                     border-width: 1px; border-color: #ffffff38;
                 }
                 Rectangle {
-                    x: 81px; y: 81px; width: 6px; height: 6px; border-radius: 3px;
+                    x: 74px; y: 74px; width: 6px; height: 6px; border-radius: 3px;
                     background: #07080a;
                 }
             }
 
             // Minimal track title + artist (elided; hovering displays full name in marquee bar below)
             Rectangle {
-                x: 22px; y: 191px; width: 220px; height: 34px;
+                x: 20px; y: 171px; width: 224px; height: 30px;
 
                 Text {
-                    x: 0; y: 2px; width: 220px;
+                    x: 0; y: 0px; width: 224px;
                     text: root.track-title;
                     color: Palette.fg-primary;
-                    font-size: 13px;
+                    font-size: 12.5px;
                     font-weight: 600;
                     horizontal-alignment: center;
                     overflow: elide;
                 }
                 Text {
-                    x: 0; y: 19px; width: 220px;
+                    x: 0; y: 16px; width: 224px;
                     text: root.track-artist;
                     color: Palette.fg-muted;
-                    font-size: 11px;
+                    font-size: 10.5px;
                     horizontal-alignment: center;
                     overflow: elide;
                 }
@@ -667,9 +745,9 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Razor-thin progress scrubber (smooth drag-preview, commits seek on release/click)
-            Rectangle {
-                x: 22px; y: 228px; width: 220px; height: 22px;
+            // Razor-thin progress scrubber + MusicSpin editable elapsed time & duration
+            progress-row := Rectangle {
+                x: 22px; y: 205px; width: 220px; height: 22px;
                 property <bool> scrubbing: false;
                 property <float> scrub-pos: 0.0;
                 property <float> display-progress: self.scrubbing ? self.scrub-pos : root.progress;
@@ -690,9 +768,11 @@ export component MainWindow inherits Window {
                     background: Palette.fg-primary;
                 }
                 scrub-ta := TouchArea {
-                    x: 0; y: -4px; width: 220px; height: 16px;
+                    x: 0; y: -4px; width: 220px; height: 14px;
                     pointer-event(ev) => {
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            root.editing-elapsed = false;
+                            root.editing-volume = false;
                             parent.scrubbing = true;
                             parent.scrub-pos = clamp(self.mouse-x / 220px, 0.0, 1.0);
                         } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
@@ -712,16 +792,67 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                Text {
-                    x: 0; y: 9px;
-                    text: parent.scrubbing
-                        ? (parent.preview-mins + ":" + (parent.preview-rem < 10 ? "0" : "") + parent.preview-rem)
-                        : root.elapsed-text;
-                    color: Palette.fg-muted;
-                    font-size: 9.5px;
+
+                // Editable elapsed time (click to type seek syntax: 90, 1:30, +10, -0:30)
+                if !root.editing-elapsed : Rectangle {
+                    x: -3px; y: 8px; width: 56px; height: 14px;
+                    border-radius: 3px;
+                    background: elapsed-ta.has-hover ? Palette.control-hover : transparent;
+
+                    Text {
+                        x: 3px; y: 1px; width: 50px;
+                        text: progress-row.scrubbing
+                            ? (progress-row.preview-mins + ":" + (progress-row.preview-rem < 10 ? "0" : "") + progress-row.preview-rem)
+                            : root.elapsed-text;
+                        color: elapsed-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
+                        font-size: 9.5px;
+                    }
+                    elapsed-ta := TouchArea {
+                        clicked => {
+                            if (root.duration-seconds > 0.0) {
+                                root.editing-volume = false;
+                                root.elapsed-draft = root.elapsed-text;
+                                root.editing-elapsed = true;
+                            }
+                        }
+                        changed has-hover => {
+                            root.hover-info-text = self.has-hover ? "Type a time: 90, 1:30, +10, -0:30" : "";
+                        }
+                    }
                 }
+                if root.editing-elapsed : Rectangle {
+                    x: -3px; y: 7px; width: 64px; height: 16px;
+                    border-radius: 4px;
+                    background: Palette.search-bg;
+                    border-width: 1px;
+                    border-color: root.accent.transparentize(0.35);
+
+                    TextInput {
+                        x: 4px; y: 1px; width: 56px; height: 14px;
+                        text <=> root.elapsed-draft;
+                        color: Palette.fg-primary;
+                        font-size: 9.5px;
+                        single-line: true;
+                        vertical-alignment: center;
+                        selection-background-color: root.accent.transparentize(0.6);
+                        accepted => {
+                            root.seek-typed(root.elapsed-draft);
+                            root.editing-elapsed = false;
+                            key-scope.focus();
+                        }
+                        key-pressed(ev) => {
+                            if (ev.text == Key.Escape) {
+                                root.editing-elapsed = false;
+                                key-scope.focus();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+
                 Text {
-                    x: 170px; y: 9px; width: 50px;
+                    x: 164px; y: 9px; width: 56px;
                     text: root.total-text;
                     color: Palette.fg-muted;
                     font-size: 9.5px;
@@ -729,18 +860,23 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Transport row
+            // MusicSpin-parity 5-button centered transport row: Shuffle · Prev · Play/Pause · Next · Repeat
             Rectangle {
-                x: 22px; y: 252px; width: 220px; height: 32px;
+                x: 22px; y: 231px; width: 220px; height: 32px;
 
                 IconButton {
-                    x: 11px; y: 3px;
+                    x: 12px; y: 3px;
                     opacity: root.radio-on-air ? 0.25 : 1.0;
                     active: root.shuffle && !root.radio-on-air;
                     clicked => {
                         if (!root.radio-on-air) {
                             root.toggle-shuffle();
                         }
+                    }
+                    hovered(h) => {
+                        root.hover-info-text = h
+                            ? (root.radio-on-air ? "Radio is already random" : (root.shuffle ? "Shuffle: on" : "Shuffle: off"))
+                            : "";
                     }
                     IconShuffle {
                         x: 5.5px; y: 5.5px;
@@ -749,32 +885,222 @@ export component MainWindow inherits Window {
                 }
 
                 IconButton {
-                    x: 51px; y: 3px;
+                    x: 52px; y: 3px;
                     clicked => { root.prev-track(); }
+                    hovered(h) => {
+                        root.hover-info-text = h
+                            ? (root.prev-restarts ? "Back to the start" : "Previous track")
+                            : "";
+                    }
                     IconPrev { x: 5.5px; y: 5.5px; tint: Palette.fg-secondary; }
                 }
 
                 Rectangle {
                     x: 94px; y: 0; width: 32px; height: 32px; border-radius: 16px;
-                    background: Palette.fg-primary;
+                    background: play-ta.has-hover ? Palette.fg-primary.darker(0.08) : Palette.fg-primary;
 
                     if root.playing : IconPause { x: 9px; y: 9px; tint: Palette.chassis-bottom; }
                     if !root.playing : IconPlay { x: 10px; y: 9px; tint: Palette.chassis-bottom; }
 
-                    TouchArea { clicked => { root.toggle-play(); } }
+                    play-ta := TouchArea {
+                        clicked => { root.toggle-play(); }
+                        changed has-hover => {
+                            root.hover-info-text = self.has-hover ? "Play/pause (Space)" : "";
+                        }
+                    }
                 }
 
                 IconButton {
-                    x: 143px; y: 3px;
+                    x: 142px; y: 3px;
                     clicked => { root.next-track(); }
+                    hovered(h) => { root.hover-info-text = h ? "Next track" : ""; }
                     IconNext { x: 5.5px; y: 5.5px; tint: Palette.fg-secondary; }
                 }
 
                 IconButton {
-                    x: 183px; y: 3px;
-                    opacity: root.muted ? 0.35 : 1.0;
-                    clicked => { root.toggle-mute(); }
-                    IconVolume { x: 5.5px; y: 5.5px; tint: Palette.icon-default; }
+                    x: 182px; y: 3px;
+                    active: root.repeat-mode != 0;
+                    clicked => { root.cycle-repeat(); }
+                    hovered(h) => {
+                        root.hover-info-text = h
+                            ? (root.repeat-mode == 1 ? "Repeat: all" : (root.repeat-mode == 2 ? "Repeat: one" : "Repeat: off"))
+                            : "";
+                    }
+                    if root.repeat-mode == 2 : IconRepeatOne {
+                        x: 5.5px; y: 5.5px;
+                        tint: root.accent;
+                    }
+                    if root.repeat-mode != 2 : IconRepeat {
+                        x: 5.5px; y: 5.5px;
+                        tint: root.repeat-mode == 1 ? root.accent : Palette.fg-muted;
+                    }
+                }
+            }
+
+            // MusicSpin-parity Volume strip: 3-state Speaker mute · Volume slider · Editable %/dB box
+            Rectangle {
+                x: 22px; y: 269px; width: 220px; height: 22px;
+
+                // Dynamic 3-state speaker mute toggle
+                Rectangle {
+                    x: 0; y: 0; width: 22px; height: 22px;
+                    border-radius: 6px;
+                    background: mute-ta.has-hover ? Palette.control-hover : transparent;
+
+                    if root.volume-icon-state == 0 : IconVolumeMuted { x: 3.5px; y: 3.5px; tint: Palette.fg-dim; }
+                    if root.volume-icon-state == 1 : IconVolumeLow { x: 3.5px; y: 3.5px; tint: Palette.icon-default; }
+                    if root.volume-icon-state == 2 : IconVolume { x: 3.5px; y: 3.5px; tint: Palette.icon-default; }
+
+                    mute-ta := TouchArea {
+                        clicked => { root.toggle-mute(); }
+                        scroll-event(ev) => {
+                            if (ev.delta-y > 0px) {
+                                root.step-volume(1.0);
+                                return accept;
+                            } else if (ev.delta-y < 0px) {
+                                root.step-volume(-1.0);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        changed has-hover => {
+                            root.hover-info-text = self.has-hover
+                                ? (root.volume-icon-state == 0 ? "Unmute" : "Mute")
+                                : "";
+                        }
+                    }
+                }
+
+                // Volume scrub bar (linear % or even -60..0 dB loudness scale)
+                Rectangle {
+                    x: 28px; y: 0; width: 136px; height: 22px;
+                    opacity: root.volume-icon-state == 0 ? 0.35 : 1.0;
+
+                    Rectangle {
+                        x: 0; y: 9.5px; width: 136px; height: 3px; border-radius: 1.5px;
+                        background: #ffffff18;
+                    }
+                    Rectangle {
+                        x: 0; y: 9.5px;
+                        width: 136px * root.volume-bar-fraction;
+                        height: 3px; border-radius: 1.5px;
+                        background: root.volume-icon-state == 0 ? Palette.fg-dim : root.accent;
+                    }
+                    Rectangle {
+                        x: 136px * root.volume-bar-fraction - 4px;
+                        y: 7px; width: 8px; height: 8px; border-radius: 4px;
+                        background: Palette.fg-primary;
+                    }
+
+                    vol-ta := TouchArea {
+                        width: 100%; height: 100%;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                root.editing-volume = false;
+                                root.editing-elapsed = false;
+                                root.set-volume-fraction(clamp(self.mouse-x / 136px, 0.0, 1.0));
+                            }
+                        }
+                        moved => {
+                            if (self.pressed) {
+                                root.set-volume-fraction(clamp(self.mouse-x / 136px, 0.0, 1.0));
+                            }
+                        }
+                        scroll-event(ev) => {
+                            if (ev.delta-y > 0px) {
+                                root.step-volume(1.0);
+                                return accept;
+                            } else if (ev.delta-y < 0px) {
+                                root.step-volume(-1.0);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        changed has-hover => {
+                            root.hover-info-text = self.has-hover
+                                ? (root.volume-icon-state == 0
+                                    ? "Volume: Muted"
+                                    : (root.volume-is-bit-perfect
+                                        ? ("Volume: " + root.volume-text + " · Bit-perfect")
+                                        : ("Volume: " + root.volume-text)))
+                                : "";
+                        }
+                    }
+                }
+
+                // Editable volume readout (% or dB)
+                if !root.editing-volume : Rectangle {
+                    x: 168px; y: 2px; width: 52px; height: 18px;
+                    border-radius: 4px;
+                    background: vol-box-ta.has-hover ? Palette.control-hover : transparent;
+
+                    Text {
+                        x: 2px; y: 3px; width: 48px;
+                        text: root.volume-text;
+                        color: root.volume-icon-state == 0
+                            ? Palette.fg-dim
+                            : (vol-box-ta.has-hover ? Palette.fg-primary : Palette.fg-muted);
+                        font-size: 9.5px;
+                        font-weight: root.volume-is-bit-perfect && root.volume-icon-state != 0 ? 500 : 400;
+                        horizontal-alignment: right;
+                    }
+                    vol-box-ta := TouchArea {
+                        clicked => {
+                            root.editing-elapsed = false;
+                            root.volume-draft = root.volume-text;
+                            root.editing-volume = true;
+                        }
+                        scroll-event(ev) => {
+                            if (ev.delta-y > 0px) {
+                                root.step-volume(1.0);
+                                return accept;
+                            } else if (ev.delta-y < 0px) {
+                                root.step-volume(-1.0);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        changed has-hover => {
+                            root.hover-info-text = self.has-hover
+                                ? (root.volume-is-bit-perfect && root.volume-icon-state != 0
+                                    ? "Bit-perfect: the samples are left untouched"
+                                    : (root.volume-in-db
+                                        ? "Type a volume: -12, -12.5 dB, +3 dB, 40%"
+                                        : "Type a volume: 37, 37.5, +5, -10%"))
+                                : "";
+                        }
+                    }
+                }
+                if root.editing-volume : Rectangle {
+                    x: 164px; y: 2px; width: 56px; height: 18px;
+                    border-radius: 4px;
+                    background: Palette.search-bg;
+                    border-width: 1px;
+                    border-color: root.accent.transparentize(0.35);
+
+                    TextInput {
+                        x: 4px; y: 2px; width: 48px; height: 14px;
+                        text <=> root.volume-draft;
+                        color: Palette.fg-primary;
+                        font-size: 9.5px;
+                        single-line: true;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        selection-background-color: root.accent.transparentize(0.6);
+                        accepted => {
+                            root.set-volume-typed(root.volume-draft);
+                            root.editing-volume = false;
+                            key-scope.focus();
+                        }
+                        key-pressed(ev) => {
+                            if (ev.text == Key.Escape) {
+                                root.editing-volume = false;
+                                key-scope.focus();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
                 }
             }
         }
@@ -2136,15 +2462,41 @@ export component MainWindow inherits Window {
 
                     // TAB 2: Audio
                     if root.settings-tab == 2 : Rectangle {
-                        x: 16px; y: 50px; width: parent.width - 32px; height: 190px;
+                        x: 16px; y: 50px; width: parent.width - 32px; height: 210px;
 
                         Text { x: 0; y: 6px; text: "Output"; color: Palette.fg-secondary; font-size: 12px; }
+
+                        // Output dropdown trigger
                         Rectangle {
-                            x: parent.width - 148px; y: 0; width: 148px; height: 26px;
-                            border-radius: 6px; background: Palette.control-well;
-                            border-width: 1px; border-color: Palette.hairline;
-                            Text { x: 10px; y: 6px; width: 128px; text: root.output-device-label; color: Palette.fg-secondary; font-size: 11px; overflow: elide; }
-                            TouchArea { clicked => { root.cycle-output-device(); } }
+                            x: parent.width - 176px; y: 0; width: 176px; height: 26px;
+                            border-radius: 6px;
+                            background: root.output-dropdown-open ? Palette.row-active : (out-dd-ta.has-hover ? Palette.control-hover : Palette.control-well);
+                            border-width: 1px;
+                            border-color: root.output-dropdown-open ? root.accent.transparentize(0.35) : Palette.hairline;
+
+                            Text {
+                                x: 10px; y: 6px; width: 142px;
+                                text: root.output-device-label;
+                                color: Palette.fg-primary;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                            IconChevronDown {
+                                x: 156px; y: 7px;
+                                tint: root.output-dropdown-open ? root.accent : Palette.fg-muted;
+                                transform-rotation: root.output-dropdown-open ? 180deg : 0deg;
+                            }
+                            out-dd-ta := TouchArea {
+                                clicked => {
+                                    root.output-dropdown-open = !root.output-dropdown-open;
+                                    if (root.output-dropdown-open) {
+                                        root.refresh-output-devices();
+                                    }
+                                }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? ("Output: " + root.output-device-label) : "";
+                                }
+                            }
                         }
 
                         Rectangle { x: 0; y: 38px; width: parent.width; height: 1px; background: Palette.hairline; }
@@ -2175,6 +2527,77 @@ export component MainWindow inherits Window {
                             checked <=> root.volume-in-db;
                             accent: root.accent;
                             toggled => { root.settings-changed(); }
+                        }
+
+                        // Click-outside catcher while Output dropdown is open
+                        if root.output-dropdown-open : TouchArea {
+                            x: -16px; y: -50px;
+                            width: parent.width + 32px;
+                            height: parent.height + 60px;
+                            clicked => { root.output-dropdown-open = false; }
+                        }
+
+                        // Output dropdown list popover
+                        if root.output-dropdown-open : Rectangle {
+                            property <length> list-h: min(146px, max(28px, root.output-devices.length * 26px + 8px));
+                            x: parent.width - 208px;
+                            y: 30px;
+                            width: 208px;
+                            height: self.list-h;
+                            border-radius: 8px;
+                            background: Palette.surface-elevated;
+                            border-width: 1px;
+                            border-color: Palette.chassis-border;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-color: #00000080;
+
+                            out-flick := Flickable {
+                                x: 4px;
+                                y: 4px;
+                                width: 194px;
+                                height: parent.list-h - 8px;
+                                content-height: root.output-devices.length * 26px;
+
+                                for dev[idx] in root.output-devices : Rectangle {
+                                    x: 0;
+                                    y: idx * 26px;
+                                    width: 192px;
+                                    height: 24px;
+                                    border-radius: 5px;
+                                    background: dev.selected ? Palette.row-active : (dev-ta.has-hover ? Palette.control-hover : transparent);
+
+                                    if dev.selected : Rectangle {
+                                        x: 6px; y: 9px; width: 6px; height: 6px;
+                                        border-radius: 3px;
+                                        background: root.accent;
+                                    }
+                                    Text {
+                                        x: 18px; y: 5px; width: 168px;
+                                        text: dev.label;
+                                        color: dev.selected ? Palette.fg-primary : Palette.fg-secondary;
+                                        font-size: 10.5px;
+                                        font-weight: dev.selected ? 600 : 400;
+                                        overflow: elide;
+                                    }
+                                    dev-ta := TouchArea {
+                                        clicked => {
+                                            root.output-dropdown-open = false;
+                                            root.select-output-device(idx);
+                                        }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover ? dev.label : "";
+                                        }
+                                    }
+                                }
+                            }
+
+                            ListScrollBar {
+                                x: 200px;
+                                y: 4px;
+                                scroll-y <=> out-flick.content-y;
+                                content-height: out-flick.content-height;
+                                view-height: out-flick.height;
+                            }
                         }
                     }
 

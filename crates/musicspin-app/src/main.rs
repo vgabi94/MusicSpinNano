@@ -22,6 +22,14 @@ use slint::{
     TimerMode, VecModel,
 };
 
+mod playback_controls;
+
+use playback_controls::{
+    bar_fraction_to_volume_pct, format_volume, next_repeat_mode, parse_typed_volume,
+    previous_restarts, repeat_mode_to_int, round_for_unit, step_volume_pct, volume_icon_state,
+    volume_to_bar_fraction, UNMUTE_LEVEL_PCT,
+};
+
 slint::include_modules!();
 
 const EXPANDED_W: f32 = 560.0;
@@ -66,11 +74,15 @@ struct UiState {
     current_accent: AccentPalette,
     last_track_id: Option<String>,
     last_queue_sig: (usize, Option<usize>, bool),
-    saved_volume: f32,
+    volume_pct: f64,
+    muted: bool,
+    volume_in_db: bool,
+    repeat_mode: RepeatMode,
     covers_dir: PathBuf,
     output_devices: Vec<Option<String>>,
     default_device_name: String,
     configured_device: Option<String>,
+    device_refresh_rx: Option<mpsc::Receiver<(Vec<Option<String>>, String)>>,
     thumb_cache: HashMap<String, Option<Image>>,
     thumb_pending: HashSet<String>,
     thumb_tx: mpsc::Sender<ThumbReq>,
@@ -107,27 +119,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Rc::new(RefCell::new(LibraryDb::open(&data_dir.library_db())?));
 
     let provider: Arc<dyn AudioOutputProvider> = Arc::new(SystemAudioProvider);
-    let mut output_devices: Vec<Option<String>> = vec![None];
-    let mut default_device_name = "System default".to_string();
-    if let Ok(devs) = provider.list_devices() {
-        for d in devs {
-            if d.is_default {
-                default_device_name = d.name.clone();
-            }
-            output_devices.push(Some(d.name));
-        }
-    }
+    let output_devices: Vec<Option<String>> = vec![None];
+    let default_device_name = "System default".to_string();
 
     let mut engine = PlaybackEngine::new(provider);
-    let configured_device = {
+    let (configured_device, initial_volume_pct, initial_muted, initial_in_db, initial_repeat) = {
         let s = settings.borrow();
+        let in_db = s.volume_in_decibels;
+        let vol_pct = round_for_unit((s.volume * 100.0).clamp(0.0, 100.0), in_db);
+        let repeat = RepeatMode::parse(&s.repeat);
         engine.set_gapless(s.gapless);
-        engine.set_volume(s.volume as f32);
-        engine.set_repeat(RepeatMode::parse(&s.repeat));
+        engine.set_volume(if s.muted { 0.0 } else { (vol_pct / 100.0) as f32 });
+        engine.set_repeat(repeat);
         engine.set_shuffle(s.shuffle);
         let _ = engine.set_exclusive(s.exclusive_mode);
         let _ = engine.set_device_name(s.output_device.clone());
-        s.output_device.clone()
+        (s.output_device.clone(), vol_pct, s.muted, in_db, repeat)
     };
 
     let (thumb_tx, worker_rx) = mpsc::channel::<ThumbReq>();
@@ -162,11 +169,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         current_accent: AccentPalette::default(),
         last_track_id: None,
         last_queue_sig: (usize::MAX, None, false),
-        saved_volume: settings.borrow().volume.clamp(0.05, 1.0) as f32,
+        volume_pct: initial_volume_pct,
+        muted: initial_muted,
+        volume_in_db: initial_in_db,
+        repeat_mode: initial_repeat,
         covers_dir: data_dir.covers_dir(),
         output_devices,
         default_device_name,
         configured_device,
+        device_refresh_rx: None,
         thumb_cache: HashMap::new(),
         thumb_pending: HashSet::new(),
         thumb_tx,
@@ -197,6 +208,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let window = MainWindow::new()?;
     apply_settings_to_ui(&window, &settings.borrow());
+    apply_volume_to_ui(&window, &ui_state.borrow());
+    {
+        let mut st = ui_state.borrow_mut();
+        sync_output_devices_to_ui(&window, &st);
+        start_output_devices_refresh(&mut st);
+    }
     refresh_library_cache(&window, &db.borrow(), &mut ui_state.borrow_mut());
     load_initial_queue(&window, &db.borrow(), &mut ui_state.borrow_mut());
 
@@ -268,6 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sync_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
+            drain_ready_output_devices(&win, &mut st);
             drain_ready_thumbs(&win, &mut st);
             sync_playback_to_ui(&win, &mut st);
         });
@@ -352,21 +370,102 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
+        window.on_seek_by(move |delta_secs| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let status = st.engine.status();
+            if status.duration_seconds > 0.0 {
+                let target = (status.position_seconds + f64::from(delta_secs))
+                    .clamp(0.0, status.duration_seconds);
+                let _ = st.engine.seek(target);
+                sync_playback_to_ui(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_seek_typed(move |expr| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if st.engine.seek_syntax(expr.as_str()).is_ok() {
+                sync_playback_to_ui(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        let settings = Rc::clone(&settings);
+        let path = settings_path.clone();
         window.on_toggle_mute(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
-            if win.get_muted() {
-                let v = st.saved_volume.max(0.1);
-                st.engine.set_volume(v);
-                win.set_muted(false);
+            if st.volume_pct <= 0.0 {
+                st.volume_pct = UNMUTE_LEVEL_PCT;
+                st.muted = false;
             } else {
-                let cur = st.engine.volume();
-                if cur > 0.0 {
-                    st.saved_volume = cur;
-                }
-                st.engine.set_volume(0.0);
-                win.set_muted(true);
+                st.muted = !st.muted;
             }
+            apply_volume_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        let settings = Rc::clone(&settings);
+        let path = settings_path.clone();
+        window.on_set_volume_fraction(move |frac| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.volume_pct = bar_fraction_to_volume_pct(frac, st.volume_in_db);
+            st.muted = false;
+            apply_volume_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        let settings = Rc::clone(&settings);
+        let path = settings_path.clone();
+        window.on_step_volume(move |delta| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.volume_pct = step_volume_pct(st.volume_pct, f64::from(delta), st.volume_in_db);
+            st.muted = false;
+            apply_volume_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        let settings = Rc::clone(&settings);
+        let path = settings_path.clone();
+        window.on_set_volume_typed(move |text| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if let Some(pct) = parse_typed_volume(text.as_str(), st.volume_pct, st.volume_in_db) {
+                st.volume_pct = pct;
+                st.muted = false;
+                apply_volume_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        let settings = Rc::clone(&settings);
+        let path = settings_path.clone();
+        window.on_cycle_repeat(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let next = next_repeat_mode(st.repeat_mode);
+            st.repeat_mode = next;
+            st.engine.set_repeat(next);
+            win.set_repeat_mode(repeat_mode_to_int(next));
+            settings.borrow_mut().repeat = next.as_str().to_string();
+            let _ = settings.borrow().save(&path);
+            sync_playback_to_ui(&win, &mut st);
         });
     }
     {
@@ -754,23 +853,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
+        let ui_state = Rc::clone(&ui_state);
+        window.on_refresh_output_devices(move || {
+            start_output_devices_refresh(&mut ui_state.borrow_mut());
+        });
+    }
+    {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
         let settings = Rc::clone(&settings);
         let path = settings_path.clone();
-        window.on_cycle_output_device(move || {
+        window.on_select_output_device(move |idx| {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
-            if st.output_devices.len() <= 1 {
+            let Some(next_dev) = st.output_devices.get(idx as usize).cloned() else {
                 return;
-            }
-            let current = settings.borrow().output_device.clone();
-            let pos = st
-                .output_devices
-                .iter()
-                .position(|d| *d == current)
-                .unwrap_or(0);
-            let next_dev = st.output_devices[(pos + 1) % st.output_devices.len()].clone();
+            };
             let _ = st.engine.set_device_name(next_dev.clone());
             st.configured_device = next_dev.clone();
             win.set_output_device_label(SharedString::from(
@@ -778,6 +876,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ));
             settings.borrow_mut().output_device = next_dev;
             let _ = settings.borrow().save(&path);
+            sync_output_devices_to_ui(&win, &st);
             sync_playback_to_ui(&win, &mut st);
         });
     }
@@ -809,6 +908,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = s.save(&path);
 
             let mut st = ui_state.borrow_mut();
+            if st.volume_in_db != s.volume_in_decibels {
+                st.volume_in_db = s.volume_in_decibels;
+                st.volume_pct = round_for_unit(st.volume_pct, st.volume_in_db);
+                apply_volume_to_ui(&win, &st);
+            }
             let _ = st.engine.set_exclusive(s.exclusive_mode);
             let palette = st.current_accent;
             apply_accent_to_ui(&win, palette);
@@ -869,6 +973,7 @@ fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
     }
     win.set_exclusive_mode(s.exclusive_mode);
     win.set_shuffle(s.shuffle);
+    win.set_repeat_mode(repeat_mode_to_int(RepeatMode::parse(&s.repeat)));
     win.set_volume_levelling(!s.normalization.eq_ignore_ascii_case("off"));
     win.set_volume_in_db(s.volume_in_decibels);
     win.set_watch_library(s.watch_library);
@@ -885,6 +990,95 @@ fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
     win.set_output_device_label(SharedString::from(
         s.output_device.as_deref().unwrap_or("System default"),
     ));
+}
+
+fn apply_volume_to_ui(win: &MainWindow, state: &UiState) {
+    win.set_muted(state.muted);
+    win.set_volume_bar_fraction(volume_to_bar_fraction(state.volume_pct, state.volume_in_db));
+    win.set_volume_icon_state(volume_icon_state(state.volume_pct, state.muted, state.volume_in_db));
+    win.set_volume_text(SharedString::from(format_volume(
+        state.volume_pct,
+        state.volume_in_db,
+    )));
+    win.set_volume_is_bit_perfect((state.volume_pct - 100.0).abs() < 1e-6);
+}
+
+fn apply_volume_and_save(
+    win: &MainWindow,
+    state: &mut UiState,
+    settings: &mut AppSettings,
+    path: &Path,
+) {
+    let linear = if state.muted {
+        0.0
+    } else {
+        (state.volume_pct / 100.0).clamp(0.0, 1.0) as f32
+    };
+    state.engine.set_volume(linear);
+    apply_volume_to_ui(win, state);
+    settings.volume = (state.volume_pct / 100.0).clamp(0.0, 1.0);
+    settings.muted = state.muted;
+    let _ = settings.save(path);
+}
+
+fn start_output_devices_refresh(state: &mut UiState) {
+    if state.device_refresh_rx.is_some() {
+        return;
+    }
+    let (tx, rx) = mpsc::sync_channel::<(Vec<Option<String>>, String)>(1);
+    if thread::Builder::new()
+        .name("musicspin-audio-devs".into())
+        .spawn(move || {
+            let mut devices: Vec<Option<String>> = vec![None];
+            let mut default_name = "System default".to_string();
+            if let Ok(devs) = SystemAudioProvider.list_devices() {
+                for d in devs {
+                    if d.is_default {
+                        default_name = d.name.clone();
+                    }
+                    devices.push(Some(d.name));
+                }
+            }
+            let _ = tx.send((devices, default_name));
+        })
+        .is_ok()
+    {
+        state.device_refresh_rx = Some(rx);
+    }
+}
+
+fn drain_ready_output_devices(win: &MainWindow, state: &mut UiState) {
+    let result = match state.device_refresh_rx.as_ref() {
+        Some(rx) => match rx.try_recv() {
+            Ok(data) => Some(Ok(data)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        },
+        None => None,
+    };
+    if let Some(res) = result {
+        state.device_refresh_rx = None;
+        if let Ok((devices, default_name)) = res {
+            let changed = state.output_devices != devices || state.default_device_name != default_name;
+            state.output_devices = devices;
+            state.default_device_name = default_name;
+            if changed {
+                sync_output_devices_to_ui(win, state);
+            }
+        }
+    }
+}
+
+fn sync_output_devices_to_ui(win: &MainWindow, state: &UiState) {
+    let items: Vec<OutputDeviceItem> = state
+        .output_devices
+        .iter()
+        .map(|dev| OutputDeviceItem {
+            label: SharedString::from(dev.as_deref().unwrap_or("System default")),
+            selected: *dev == state.configured_device,
+        })
+        .collect();
+    win.set_output_devices(ModelRc::new(VecModel::from(items)));
 }
 
 fn refresh_library_cache(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
@@ -997,6 +1191,12 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
 
     win.set_playing(status.state == PlaybackState::Playing);
     win.set_radio_on_air(status.is_radio);
+    win.set_prev_restarts(previous_restarts(
+        status.position_seconds,
+        status.current_index,
+        status.repeat,
+        status.is_radio,
+    ));
     win.set_elapsed_text(SharedString::from(format_duration(status.position_seconds)));
     win.set_total_text(SharedString::from(format_duration(status.duration_seconds)));
     win.set_duration_seconds(status.duration_seconds as f32);

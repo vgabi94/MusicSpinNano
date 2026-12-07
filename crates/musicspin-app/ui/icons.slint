@@ -1,342 +1,278 @@
-export component IconHamburger inherits Rectangle {
+export component IconHamburger inherits Image {
     in property <color> tint: #a6adb9;
     width: 16px;
     height: 16px;
-
-    Rectangle { x: 2px; y: 3.5px; width: 12px; height: 1.5px; border-radius: 1px; background: root.tint; }
-    Rectangle { x: 2px; y: 7.25px; width: 12px; height: 1.5px; border-radius: 1px; background: root.tint; }
-    Rectangle { x: 2px; y: 11px; width: 12px; height: 1.5px; border-radius: 1px; background: root.tint; }
+    source: @image-url("../../../assets/icons/hamburger.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconSettings inherits Path {
+export component IconSettings inherits Image {
     in property <color> tint: #a6adb9;
     width: 15px;
     height: 15px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: root.tint;
-    stroke-width: 1.8px;
-    commands: "M12.22,2 H11.78 A2,2 0 0 0 9.78,4 V4.18 A2,2 0 0 1 8.78,5.91 L8.35,6.16 A2,2 0 0 1 6.35,6.16 L6.2,6.08 A2,2 0 0 0 3.47,6.81 L3.25,7.19 A2,2 0 0 0 3.98,9.92 L4.13,10.02 A2,2 0 0 1 5.13,11.74 V12.25 A2,2 0 0 1 4.13,13.99 L3.98,14.08 A2,2 0 0 0 3.25,16.81 L3.47,17.19 A2,2 0 0 0 6.2,17.92 L6.35,17.84 A2,2 0 0 1 8.35,17.84 L8.78,18.09 A2,2 0 0 1 9.78,19.82 V20 A2,2 0 0 0 11.78,22 H12.22 A2,2 0 0 0 14.22,20 V19.82 A2,2 0 0 1 15.22,18.09 L15.65,17.84 A2,2 0 0 1 17.65,17.84 L17.8,17.92 A2,2 0 0 0 20.53,17.19 L20.75,16.8 A2,2 0 0 0 20.02,14.07 L19.87,13.99 A2,2 0 0 1 18.87,12.25 V11.75 A2,2 0 0 1 19.87,10.01 L20.02,9.92 A2,2 0 0 0 20.75,7.19 L20.53,6.81 A2,2 0 0 0 17.8,6.08 L17.65,6.16 A2,2 0 0 1 15.65,6.16 L15.22,5.91 A2,2 0 0 1 14.22,4.18 V4 A2,2 0 0 0 12.22,2 Z M15,12 A3,3 0 1 1 9,12 A3,3 0 1 1 15,12 Z";
+    source: @image-url("../../../assets/icons/settings.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconQueue inherits Rectangle {
+export component IconQueue inherits Image {
     in property <color> tint: #a6adb9;
     width: 16px;
     height: 16px;
-
-    Rectangle {
-        x: 1.5px; y: 2px; width: 13px; height: 12px;
-        border-radius: 2.5px; border-width: 1.3px; border-color: root.tint;
-    }
-    Rectangle { x: 8px; y: 3px; width: 1.2px; height: 10px; background: root.tint; }
-    Rectangle { x: 10.2px; y: 4.8px; width: 2.3px; height: 1.2px; border-radius: 0.6px; background: root.tint; }
-    Rectangle { x: 10.2px; y: 7.4px; width: 2.3px; height: 1.2px; border-radius: 0.6px; background: root.tint; }
-    Rectangle { x: 10.2px; y: 10px; width: 2.3px; height: 1.2px; border-radius: 0.6px; background: root.tint; }
+    source: @image-url("../../../assets/icons/queue.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconPlaylist inherits Path {
+export component IconPlaylist inherits Image {
     in property <color> tint: #a6adb9;
     width: 15px;
     height: 15px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: root.tint;
-    stroke-width: 2px;
-    commands: "M4,6 H16 M4,11 H16 M4,16 H11 M17,14 V20 M14,17 H20";
+    source: @image-url("../../../assets/icons/playlist.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconAlbum inherits Rectangle {
+export component IconAlbum inherits Image {
     in property <color> tint: #a6adb9;
     width: 15px;
     height: 15px;
-
-    Rectangle {
-        x: 1.5px; y: 1.5px; width: 12px; height: 12px;
-        border-radius: 6px; border-width: 1.4px; border-color: root.tint;
-    }
-    Rectangle {
-        x: 5.7px; y: 5.7px; width: 3.6px; height: 3.6px;
-        border-radius: 1.8px; border-width: 1.2px; border-color: root.tint;
-    }
+    source: @image-url("../../../assets/icons/album.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconRadio inherits Rectangle {
+export component IconRadio inherits Image {
     in property <color> tint: #a6adb9;
     width: 15px;
     height: 15px;
-
-    Rectangle {
-        x: 5.8px; y: 5.8px; width: 3.4px; height: 3.4px;
-        border-radius: 1.7px; background: root.tint;
-    }
-    Path {
-        width: 15px; height: 15px;
-        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
-        stroke: root.tint; stroke-width: 1.9px;
-        commands: "M8.5,8.5 A5,5 0 0 0 8.5,15.5 M15.5,8.5 A5,5 0 0 1 15.5,15.5 M5.6,5.6 A9,9 0 0 0 5.6,18.4 M18.4,5.6 A9,9 0 0 1 18.4,18.4";
-    }
+    source: @image-url("../../../assets/icons/radio.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconPlay inherits Path {
+export component IconPlay inherits Image {
     in property <color> tint: #0e0f12;
     width: 14px;
     height: 14px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    fill: root.tint;
-    commands: "M8,5 L19,12 L8,19 Z";
+    source: @image-url("../../../assets/icons/play.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconPause inherits Rectangle {
+export component IconPause inherits Image {
     in property <color> tint: #0e0f12;
     width: 14px;
     height: 14px;
-
-    Rectangle { x: 3.2px; y: 2px; width: 2.8px; height: 10px; border-radius: 1px; background: root.tint; }
-    Rectangle { x: 8px; y: 2px; width: 2.8px; height: 10px; border-radius: 1px; background: root.tint; }
+    source: @image-url("../../../assets/icons/pause.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconPrev inherits Path {
+export component IconPrev inherits Image {
     in property <color> tint: #c8cdd6;
     width: 15px;
     height: 15px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    fill: root.tint;
-    commands: "M6,5 H8 V19 H6 Z M19,5 L9,12 L19,19 Z";
+    source: @image-url("../../../assets/icons/prev.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconNext inherits Path {
+export component IconNext inherits Image {
     in property <color> tint: #c8cdd6;
     width: 15px;
     height: 15px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    fill: root.tint;
-    commands: "M16,5 H18 V19 H16 Z M5,5 L15,12 L5,19 Z";
+    source: @image-url("../../../assets/icons/next.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconShuffle inherits Path {
+export component IconShuffle inherits Image {
     in property <color> tint: #767d8a;
     width: 15px;
     height: 15px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: root.tint;
-    stroke-width: 1.9px;
-    commands: "M3,7 H7 C11,7 13,17 17,17 H21 M3,17 H7 C11,17 13,7 17,7 H21 M18,4 L21,7 L18,10 M18,14 L21,17 L18,20";
+    source: @image-url("../../../assets/icons/shuffle.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconVolume inherits Rectangle {
+export component IconVolume inherits Image {
     in property <color> tint: #8a919f;
     width: 15px;
     height: 15px;
-
-    Path {
-        width: 15px; height: 15px;
-        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
-        fill: root.tint;
-        commands: "M4,9.5 H7.2 L12,5.5 V18.5 L7.2,14.5 H4 Z";
-    }
-    Path {
-        width: 15px; height: 15px;
-        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
-        stroke: root.tint; stroke-width: 1.8px;
-        commands: "M15.2,9.3 A3.8,3.8 0 0 1 15.2,14.7 M17.9,6.6 A7.6,7.6 0 0 1 17.9,17.4";
-    }
+    source: @image-url("../../../assets/icons/volume.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconFolder inherits Path {
+export component IconVolumeLow inherits Image {
+    in property <color> tint: #8a919f;
+    width: 15px;
+    height: 15px;
+    source: @image-url("../../../assets/icons/volume-low.svg");
+    colorize: root.tint;
+    image-fit: contain;
+}
+
+export component IconVolumeMuted inherits Image {
+    in property <color> tint: #8a919f;
+    width: 15px;
+    height: 15px;
+    source: @image-url("../../../assets/icons/volume-muted.svg");
+    colorize: root.tint;
+    image-fit: contain;
+}
+
+export component IconRepeat inherits Image {
+    in property <color> tint: #767d8a;
+    width: 15px;
+    height: 15px;
+    source: @image-url("../../../assets/icons/repeat.svg");
+    colorize: root.tint;
+    image-fit: contain;
+}
+
+export component IconRepeatOne inherits Image {
+    in property <color> tint: #e86a3c;
+    width: 15px;
+    height: 15px;
+    source: @image-url("../../../assets/icons/repeat-one.svg");
+    colorize: root.tint;
+    image-fit: contain;
+}
+
+export component IconFolder inherits Image {
     in property <color> tint: #a6adb9;
     width: 15px;
     height: 15px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: root.tint;
-    stroke-width: 1.8px;
-    commands: "M3,6.5 V18 A1.5,1.5 0 0 0 4.5,19.5 H19.5 A1.5,1.5 0 0 0 21,18 V9 A1.5,1.5 0 0 0 19.5,7.5 H12 L10,5 H4.5 A1.5,1.5 0 0 0 3,6.5 Z";
+    source: @image-url("../../../assets/icons/folder.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconHeart inherits Path {
+export component IconHeart inherits Image {
     in property <color> tint: #a6adb9;
     width: 15px;
     height: 15px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: root.tint;
-    stroke-width: 1.8px;
-    commands: "M12,20 L4.7,12.9 A4.5,4.5 0 0 1 11.1,6.6 L12,7.5 L12.9,6.6 A4.5,4.5 0 0 1 19.3,12.9 Z";
+    source: @image-url("../../../assets/icons/heart.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconEqualizer inherits Path {
+export component IconEqualizer inherits Image {
     in property <color> tint: #a6adb9;
     width: 15px;
     height: 15px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: root.tint;
-    stroke-width: 1.9px;
-    commands: "M6,3.5 V12 M6,16 V20.5 M3.5,14 H8.5 M12,3.5 V6 M12,10 V20.5 M9.5,8 H14.5 M18,3.5 V10 M18,14 V20.5 M15.5,12 H20.5";
+    source: @image-url("../../../assets/icons/equalizer.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconAppearance inherits Rectangle {
+export component IconAppearance inherits Image {
     in property <color> tint: #a6adb9;
     width: 15px;
     height: 15px;
-
-    Rectangle {
-        x: 1px; y: 1px; width: 13px; height: 13px;
-        border-radius: 6.5px; border-width: 1.4px; border-color: root.tint;
-    }
-    Path {
-        x: 2.5px; y: 2.5px; width: 5px; height: 10px;
-        viewbox-x: 0; viewbox-y: 0; viewbox-width: 5; viewbox-height: 10;
-        fill: root.tint;
-        commands: "M5,0 A5,5 0 0 0 5,10 Z";
-    }
+    source: @image-url("../../../assets/icons/appearance.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconClose inherits Path {
+export component IconClose inherits Image {
     in property <color> tint: #6b7280;
     width: 10px;
     height: 10px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 10;
-    viewbox-height: 10;
-    stroke: root.tint;
-    stroke-width: 1.4px;
-    commands: "M1,1 L9,9 M9,1 L1,9";
+    source: @image-url("../../../assets/icons/close.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconMin inherits Rectangle {
+export component IconMin inherits Image {
     in property <color> tint: #6b7280;
     width: 10px;
     height: 10px;
-
-    Rectangle { x: 0.5px; y: 4.4px; width: 9px; height: 1.2px; border-radius: 0.6px; background: root.tint; }
+    source: @image-url("../../../assets/icons/min.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconSearch inherits Rectangle {
+export component IconSearch inherits Image {
     in property <color> tint: #8d94a1;
     width: 14px;
     height: 14px;
-
-    Rectangle {
-        x: 1.5px; y: 1.5px; width: 8.5px; height: 8.5px;
-        border-radius: 4.25px; border-width: 1.3px; border-color: root.tint;
-    }
-    Path {
-        width: 14px; height: 14px;
-        viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
-        stroke: root.tint; stroke-width: 1.4px;
-        commands: "M8.8,8.8 L12.3,12.3";
-    }
+    source: @image-url("../../../assets/icons/search.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconAllSongs inherits Rectangle {
+export component IconAllSongs inherits Image {
     in property <color> tint: #a6adb9;
     width: 14px;
     height: 14px;
-
-    Path {
-        width: 14px; height: 14px;
-        viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
-        stroke: root.tint; stroke-width: 1.35px;
-        commands: "M5.4,10.4 V3.4 L12.2,2.0 V9.4 M5.4,5.4 L12.2,4.0";
-    }
-    Rectangle { x: 2.2px; y: 9.4px; width: 3.6px; height: 3.0px; border-radius: 1.5px; background: root.tint; }
-    Rectangle { x: 9.0px; y: 8.2px; width: 3.6px; height: 3.0px; border-radius: 1.5px; background: root.tint; }
+    source: @image-url("../../../assets/icons/all-songs.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconTrash inherits Path {
+export component IconTrash inherits Image {
     in property <color> tint: #9ba2b0;
     width: 12px;
     height: 12px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 14;
-    viewbox-height: 14;
-    stroke: root.tint;
-    stroke-width: 1.3px;
-    commands: "M2.5,4 H11.5 M5,4 V2.6 C5,2.2 5.3,2 5.7,2 H8.3 C8.7,2 9,2.2 9,2.6 V4 M3.8,4 L4.4,11.4 C4.5,11.8 4.8,12 5.2,12 H8.8 C9.2,12 9.5,11.8 9.6,11.4 L10.2,4";
+    source: @image-url("../../../assets/icons/trash.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconPlus inherits Path {
+export component IconPlus inherits Image {
     in property <color> tint: #b7bcc7;
     width: 12px;
     height: 12px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 14;
-    viewbox-height: 14;
-    stroke: root.tint;
-    stroke-width: 1.6px;
-    commands: "M7,2.5 V11.5 M2.5,7 H11.5";
+    source: @image-url("../../../assets/icons/plus.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconHeartFilled inherits Path {
+export component IconHeartFilled inherits Image {
     in property <color> tint: #e86a3c;
     width: 13px;
     height: 13px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    fill: root.tint;
-    commands: "M12,20.5 L4.5,13.1 A4.7,4.7 0 0 1 11.1,6.5 L12,7.5 L12.9,6.5 A4.7,4.7 0 0 1 19.5,13.1 Z";
+    source: @image-url("../../../assets/icons/heart-filled.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconQueueList inherits Rectangle {
+export component IconQueueList inherits Image {
     in property <color> tint: #a6adb9;
     width: 14px;
     height: 14px;
-
-    Rectangle { x: 2px; y: 3px; width: 10px; height: 1.4px; border-radius: 0.7px; background: root.tint; }
-    Rectangle { x: 2px; y: 6.4px; width: 10px; height: 1.4px; border-radius: 0.7px; background: root.tint; }
-    Rectangle { x: 2px; y: 9.8px; width: 7px; height: 1.4px; border-radius: 0.7px; background: root.tint; }
+    source: @image-url("../../../assets/icons/queue-list.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconSavePlaylist inherits Path {
+export component IconSavePlaylist inherits Image {
     in property <color> tint: #9ba2b0;
     width: 12px;
     height: 12px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 14;
-    viewbox-height: 14;
-    stroke: root.tint;
-    stroke-width: 1.3px;
-    commands: "M2.5,2.5 H9.5 L11.5,4.5 V11.5 H2.5 Z M4.5,2.5 V5.5 H8.8 V2.5 M4.5,8.5 H9.5";
+    source: @image-url("../../../assets/icons/save-playlist.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
 
-export component IconFilter inherits Path {
+export component IconFilter inherits Image {
     in property <color> tint: #a6adb9;
     width: 14px;
     height: 14px;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 16;
-    viewbox-height: 16;
-    stroke: root.tint;
-    stroke-width: 1.45px;
-    commands: "M2,3.5 H14 L9.5,8.6 V13 L6.5,11.6 V8.6 Z";
+    source: @image-url("../../../assets/icons/filter.svg");
+    colorize: root.tint;
+    image-fit: contain;
+}
+
+export component IconChevronDown inherits Image {
+    in property <color> tint: #8d94a1;
+    width: 12px;
+    height: 12px;
+    source: @image-url("../../../assets/icons/chevron-down.svg");
+    colorize: root.tint;
+    image-fit: contain;
 }
