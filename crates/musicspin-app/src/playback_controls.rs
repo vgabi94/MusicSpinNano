@@ -386,4 +386,45 @@ mod tests {
         assert_eq!(parse_typed_volume("+inf dB", 50.0, true), None);
         assert_eq!(parse_typed_volume("loud", 50.0, false), None);
     }
+
+    #[test]
+    fn volume_and_previous_edge_cases_cover_boundaries_and_invalid_inputs() {
+        // Smart previous exact 3.0s boundary and Radio on index 0
+        assert!(!previous_restarts(3.0, Some(1), RepeatMode::Off, false));
+        assert!(previous_restarts(3.01, Some(1), RepeatMode::Off, false));
+        assert!(!previous_restarts(0.5, Some(0), RepeatMode::Off, true));
+        assert!(previous_restarts(0.5, None, RepeatMode::Off, false));
+
+        // Repeat mode int mapping
+        assert_eq!(repeat_mode_to_int(RepeatMode::Off), 0);
+        assert_eq!(repeat_mode_to_int(RepeatMode::All), 1);
+        assert_eq!(repeat_mode_to_int(RepeatMode::One), 2);
+
+        // Non-finite / boundary rounding
+        assert_eq!(round_volume_pct(f64::NAN), 0.0);
+        assert_eq!(round_volume_pct(-5.0), 0.0);
+        assert_eq!(round_volume_pct(150.0), 100.0);
+        assert_eq!(round_for_unit(f64::NAN, true), 0.0);
+        assert_eq!(round_for_unit(100.0, true), 100.0);
+        assert!(round_for_unit(99.95, true) < 100.0);
+
+        // Stepping edge cases: delta 0 is no-op; stepping down at 0 stays 0; stepping up at 100 stays 100
+        assert_eq!(step_volume_pct(42.5, 0.0, false), 42.5);
+        assert_eq!(step_volume_pct(0.0, -1.0, false), 0.0);
+        assert_eq!(step_volume_pct(100.0, 1.0, false), 100.0);
+        assert_eq!(step_volume_pct(100.0, 1.0, true), 100.0);
+        assert_eq!(step_volume_pct(0.0, -1.0, true), 0.0);
+
+        // Typed volume edge cases: empty, double signs, boundaries, CLI fractions 0.0 & 1.0
+        assert_eq!(parse_typed_volume("", 50.0, false), None);
+        assert_eq!(parse_typed_volume("   ", 50.0, true), None);
+        assert_eq!(parse_typed_volume("--5", 50.0, false), None);
+        assert_eq!(parse_typed_volume("++5 dB", 50.0, true), None);
+        assert_eq!(parse_typed_volume("0", 50.0, false), Some(0.0));
+        assert_eq!(parse_typed_volume("100%", 50.0, true), Some(100.0));
+        assert_eq!(parse_typed_volume("100.1%", 50.0, false), None);
+        assert_eq!(parse_typed_volume("0.0", 50.0, false), Some(0.0));
+        assert_eq!(parse_typed_volume("1.0", 50.0, false), Some(100.0));
+        assert_eq!(parse_typed_volume("0", 50.0, true), Some(100.0)); // bare 0 in dB mode = 0 dB = 100%
+    }
 }

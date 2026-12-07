@@ -8,6 +8,7 @@ pub mod queue;
 pub mod radio;
 pub mod settings;
 pub mod tags;
+pub mod watcher;
 
 use thiserror::Error;
 

@@ -57,6 +57,17 @@ export struct OutputDeviceItem {
     selected: bool,
 }
 
+export struct EqPresetItem {
+    id: string,
+    label: string,
+    selected: bool,
+}
+
+export struct EqBandItem {
+    label: string,
+    gain-db: float,
+}
+
 component ToggleSwitch inherits Rectangle {
     in-out property <bool> checked: false;
     in property <color> accent: #e86a3c;
@@ -285,6 +296,11 @@ export component MainWindow inherits Window {
     in-out property <bool> volume-in-db: false;
     in-out property <bool> watch-library: false;
     in-out property <bool> eq-enabled: false;
+    in-out property <string> eq-preset-label: "Flat";
+    in-out property <string> eq-headroom-text: "";
+    in-out property <bool> eq-preset-dropdown-open: false;
+    in-out property <[EqPresetItem]> eq-presets: [];
+    in-out property <[EqBandItem]> eq-bands: [];
     in-out property <string> output-device-label: "System default";
     in-out property <[OutputDeviceItem]> output-devices: [];
     in-out property <bool> output-dropdown-open: false;
@@ -326,6 +342,9 @@ export component MainWindow inherits Window {
     callback end-radio();
     callback select-menu-item(string);
     callback settings-changed();
+    callback select-eq-preset(string);
+    callback set-eq-band(int, float);
+    callback reset-eq();
     callback add-folder();
     callback rescan-library();
 
@@ -335,11 +354,13 @@ export component MainWindow inherits Window {
 
     changed settings-tab => {
         root.output-dropdown-open = false;
+        root.eq-preset-dropdown-open = false;
     }
 
     changed settings-open => {
         if (!root.settings-open) {
             root.output-dropdown-open = false;
+            root.eq-preset-dropdown-open = false;
         }
     }
 
@@ -389,6 +410,10 @@ export component MainWindow inherits Window {
                 }
                 if (root.output-dropdown-open) {
                     root.output-dropdown-open = false;
+                    return accept;
+                }
+                if (root.eq-preset-dropdown-open) {
+                    root.eq-preset-dropdown-open = false;
                     return accept;
                 }
                 if (root.settings-open) {
@@ -2601,11 +2626,18 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // TAB 3: Equalizer
+                    // TAB 3: Equalizer (MusicSpin 10-band graphic EQ + 11 presets + auto-headroom)
                     if root.settings-tab == 3 : Rectangle {
-                        x: 16px; y: 52px; width: parent.width - 32px; height: 190px;
+                        x: 16px; y: 46px; width: parent.width - 32px; height: 224px;
 
                         Text { x: 0; y: 4px; text: "Equalizer"; color: Palette.fg-secondary; font-size: 12px; }
+                        if root.eq-headroom-text != "" : Text {
+                            x: 68px; y: 6px; width: parent.width - 114px;
+                            text: root.eq-headroom-text;
+                            color: Palette.fg-dim;
+                            font-size: 9.5px;
+                            overflow: elide;
+                        }
                         ToggleSwitch {
                             x: parent.width - 36px; y: 2px;
                             checked <=> root.eq-enabled;
@@ -2613,14 +2645,236 @@ export component MainWindow inherits Window {
                             toggled => { root.settings-changed(); }
                         }
 
-                        Rectangle { x: 0; y: 38px; width: parent.width; height: 1px; background: Palette.hairline; }
+                        Rectangle { x: 0; y: 32px; width: parent.width; height: 1px; background: Palette.hairline; }
 
-                        Text { x: 0; y: 54px; text: "Preset"; color: Palette.fg-secondary; font-size: 12px; }
+                        Text { x: 0; y: 44px; text: "Preset"; color: Palette.fg-secondary; font-size: 11.5px; }
+
+                        // Reset to Flat button
                         Rectangle {
-                            x: parent.width - 92px; y: 48px; width: 92px; height: 26px;
-                            border-radius: 6px; background: Palette.control-well;
+                            x: parent.width - 42px; y: 40px; width: 42px; height: 24px;
+                            border-radius: 6px;
+                            background: eq-rst-ta.has-hover ? Palette.control-hover : Palette.control-well;
                             border-width: 1px; border-color: Palette.hairline;
-                            Text { x: 10px; y: 6px; text: "Flat"; color: Palette.fg-secondary; font-size: 11px; }
+                            Text {
+                                text: "Flat";
+                                color: Palette.fg-muted;
+                                font-size: 10px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%; height: 100%;
+                            }
+                            eq-rst-ta := TouchArea {
+                                clicked => {
+                                    root.eq-preset-dropdown-open = false;
+                                    root.reset-eq();
+                                }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? "Reset all EQ bands to 0 dB" : "";
+                                }
+                            }
+                        }
+
+                        // Preset dropdown trigger
+                        Rectangle {
+                            x: parent.width - 166px; y: 40px; width: 118px; height: 24px;
+                            border-radius: 6px;
+                            background: root.eq-preset-dropdown-open ? Palette.row-active : (eq-dd-ta.has-hover ? Palette.control-hover : Palette.control-well);
+                            border-width: 1px;
+                            border-color: root.eq-preset-dropdown-open ? root.accent.transparentize(0.35) : Palette.hairline;
+
+                            Text {
+                                x: 9px; y: 5px; width: 86px;
+                                text: root.eq-preset-label;
+                                color: Palette.fg-primary;
+                                font-size: 10.5px;
+                                overflow: elide;
+                            }
+                            IconChevronDown {
+                                x: 99px; y: 6px;
+                                tint: root.eq-preset-dropdown-open ? root.accent : Palette.fg-muted;
+                                transform-rotation: root.eq-preset-dropdown-open ? 180deg : 0deg;
+                            }
+                            eq-dd-ta := TouchArea {
+                                clicked => { root.eq-preset-dropdown-open = !root.eq-preset-dropdown-open; }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? ("EQ Preset: " + root.eq-preset-label) : "";
+                                }
+                            }
+                        }
+
+                        // 10-band vertical graphic EQ sliders (-12 dB .. +12 dB)
+                        Rectangle {
+                            x: 0; y: 74px; width: parent.width; height: 142px;
+                            border-radius: 8px;
+                            background: Palette.control-well;
+                            border-width: 1px;
+                            border-color: Palette.hairline;
+                            opacity: root.eq-enabled ? 1.0 : 0.45;
+
+                            // 0 dB center reference hairline
+                            Rectangle {
+                                x: 8px; y: 61px; width: parent.width - 16px; height: 1px;
+                                background: #ffffff18;
+                            }
+
+                            HorizontalLayout {
+                                x: 6px; y: 6px;
+                                width: parent.width - 12px;
+                                height: 130px;
+                                spacing: 0px;
+
+                                for band[idx] in root.eq-bands : Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 130px;
+                                    property <float> norm: clamp((12.0 - band.gain-db) / 24.0, 0.0, 1.0);
+                                    property <length> track-top: 8px;
+                                    property <length> track-h: 94px;
+                                    property <length> mid-y: self.track-top + self.track-h / 2;
+                                    property <length> knob-y: self.track-top + self.track-h * self.norm;
+
+                                    // Track rail
+                                    Rectangle {
+                                        x: (parent.width - 3px) / 2;
+                                        y: parent.track-top;
+                                        width: 3px;
+                                        height: parent.track-h;
+                                        border-radius: 1.5px;
+                                        background: #ffffff14;
+                                    }
+
+                                    // Bipolar accent bar from 0 dB center
+                                    Rectangle {
+                                        x: (parent.width - 3px) / 2;
+                                        y: band.gain-db >= 0.0 ? parent.knob-y : parent.mid-y;
+                                        width: 3px;
+                                        height: band.gain-db >= 0.0
+                                            ? max(0px, parent.mid-y - parent.knob-y)
+                                            : max(0px, parent.knob-y - parent.mid-y);
+                                        border-radius: 1.5px;
+                                        background: root.accent;
+                                    }
+
+                                    // Slider knob
+                                    Rectangle {
+                                        x: (parent.width - 8px) / 2;
+                                        y: parent.knob-y - 4px;
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: band-ta.has-hover || band-ta.pressed ? root.accent : Palette.fg-primary;
+                                    }
+
+                                    // Frequency label
+                                    Text {
+                                        x: 0; y: 112px; width: parent.width;
+                                        text: band.label;
+                                        color: band-ta.has-hover ? Palette.fg-primary : Palette.fg-dim;
+                                        font-size: 8.5px;
+                                        horizontal-alignment: center;
+                                    }
+
+                                    band-ta := TouchArea {
+                                        x: 0; y: 0; width: parent.width; height: 110px;
+                                        pointer-event(ev) => {
+                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                let f = clamp((self.mouse-y - parent.track-top) / parent.track-h, 0.0, 1.0);
+                                                let db = Math.round((12.0 - f * 24.0) * 2.0) / 2.0;
+                                                root.set-eq-band(idx, db);
+                                            }
+                                        }
+                                        moved => {
+                                            if (self.pressed) {
+                                                let f = clamp((self.mouse-y - parent.track-top) / parent.track-h, 0.0, 1.0);
+                                                let db = Math.round((12.0 - f * 24.0) * 2.0) / 2.0;
+                                                root.set-eq-band(idx, db);
+                                            }
+                                        }
+                                        scroll-event(ev) => {
+                                            if (ev.delta-y > 0px) {
+                                                root.set-eq-band(idx, clamp(band.gain-db + 1.0, -12.0, 12.0));
+                                                return accept;
+                                            } else if (ev.delta-y < 0px) {
+                                                root.set-eq-band(idx, clamp(band.gain-db - 1.0, -12.0, 12.0));
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover
+                                                ? ("EQ " + band.label + " Hz: " + (band.gain-db > 0 ? "+" : "") + Math.round(band.gain-db * 10) / 10 + " dB")
+                                                : "";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Click-outside catcher while EQ Preset dropdown is open
+                        if root.eq-preset-dropdown-open : TouchArea {
+                            x: -16px; y: -46px;
+                            width: parent.width + 32px;
+                            height: parent.height + 56px;
+                            clicked => { root.eq-preset-dropdown-open = false; }
+                        }
+
+                        // EQ Preset dropdown menu
+                        if root.eq-preset-dropdown-open : Rectangle {
+                            property <length> list-h: min(148px, max(28px, root.eq-presets.length * 24px + 8px));
+                            x: parent.width - 166px;
+                            y: 67px;
+                            width: 146px;
+                            height: self.list-h;
+                            border-radius: 8px;
+                            background: Palette.surface-elevated;
+                            border-width: 1px;
+                            border-color: Palette.chassis-border;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-color: #00000080;
+
+                            eqp-flick := Flickable {
+                                x: 4px;
+                                y: 4px;
+                                width: 132px;
+                                height: parent.list-h - 8px;
+                                content-height: root.eq-presets.length * 24px;
+
+                                for p[idx] in root.eq-presets : Rectangle {
+                                    x: 0;
+                                    y: idx * 24px;
+                                    width: 130px;
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    background: p.selected ? Palette.row-active : (eqp-ta.has-hover ? Palette.control-hover : transparent);
+
+                                    if p.selected : Rectangle {
+                                        x: 6px; y: 8px; width: 6px; height: 6px;
+                                        border-radius: 3px;
+                                        background: root.accent;
+                                    }
+                                    Text {
+                                        x: 18px; y: 4px; width: 108px;
+                                        text: p.label;
+                                        color: p.selected ? Palette.fg-primary : Palette.fg-secondary;
+                                        font-size: 10.5px;
+                                        font-weight: p.selected ? 600 : 400;
+                                        overflow: elide;
+                                    }
+                                    eqp-ta := TouchArea {
+                                        clicked => {
+                                            root.eq-preset-dropdown-open = false;
+                                            root.select-eq-preset(p.id);
+                                        }
+                                    }
+                                }
+                            }
+
+                            ListScrollBar {
+                                x: 138px;
+                                y: 4px;
+                                scroll-y <=> eqp-flick.content-y;
+                                content-height: eqp-flick.content-height;
+                                view-height: eqp-flick.height;
+                            }
                         }
                     }
                 }

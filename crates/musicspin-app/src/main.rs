@@ -7,6 +7,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use musicspin_core::accent::{AccentPalette, Rgb};
+use musicspin_core::audio::equalizer::{
+    find_builtin_preset, matching_builtin_preset, EqualizerSettings, BAND_COUNT, BAND_LABELS,
+    BUILTIN_PRESETS,
+};
+use musicspin_core::audio::normalization::NormalizationSettings;
 use musicspin_core::audio::output::{AudioOutputProvider, SystemAudioProvider};
 use musicspin_core::audio::TrackFormat;
 use musicspin_core::covers;
@@ -16,6 +21,7 @@ use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
 use musicspin_core::radio::RadioFilter;
 use musicspin_core::settings::AppSettings;
+use musicspin_core::watcher::{LibraryWatcher, DEFAULT_WATCH_DEBOUNCE};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
     Color, Image, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
@@ -78,6 +84,11 @@ struct UiState {
     muted: bool,
     volume_in_db: bool,
     repeat_mode: RepeatMode,
+    eq_settings: EqualizerSettings,
+    watch_enabled: bool,
+    watcher: LibraryWatcher,
+    bg_rescan_rx: Option<mpsc::Receiver<()>>,
+    library_db_path: PathBuf,
     covers_dir: PathBuf,
     output_devices: Vec<Option<String>>,
     default_device_name: String,
@@ -123,18 +134,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let default_device_name = "System default".to_string();
 
     let mut engine = PlaybackEngine::new(provider);
-    let (configured_device, initial_volume_pct, initial_muted, initial_in_db, initial_repeat) = {
+    let (
+        configured_device,
+        initial_volume_pct,
+        initial_muted,
+        initial_in_db,
+        initial_repeat,
+        initial_eq,
+        initial_watch,
+    ) = {
         let s = settings.borrow();
         let in_db = s.volume_in_decibels;
         let vol_pct = round_for_unit((s.volume * 100.0).clamp(0.0, 100.0), in_db);
         let repeat = RepeatMode::parse(&s.repeat);
+        let eq = EqualizerSettings::from_app_settings(&s);
+        let norm = NormalizationSettings::from_app_settings(&s);
         engine.set_gapless(s.gapless);
         engine.set_volume(if s.muted { 0.0 } else { (vol_pct / 100.0) as f32 });
         engine.set_repeat(repeat);
         engine.set_shuffle(s.shuffle);
+        engine.set_equalizer(eq.clone());
+        engine.set_normalization(norm);
         let _ = engine.set_exclusive(s.exclusive_mode);
         let _ = engine.set_device_name(s.output_device.clone());
-        (s.output_device.clone(), vol_pct, s.muted, in_db, repeat)
+        (
+            s.output_device.clone(),
+            vol_pct,
+            s.muted,
+            in_db,
+            repeat,
+            eq,
+            s.watch_library,
+        )
     };
 
     let (thumb_tx, worker_rx) = mpsc::channel::<ThumbReq>();
@@ -173,6 +204,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         muted: initial_muted,
         volume_in_db: initial_in_db,
         repeat_mode: initial_repeat,
+        eq_settings: initial_eq,
+        watch_enabled: initial_watch,
+        watcher: LibraryWatcher::new(DEFAULT_WATCH_DEBOUNCE),
+        bg_rescan_rx: None,
+        library_db_path: data_dir.library_db(),
         covers_dir: data_dir.covers_dir(),
         output_devices,
         default_device_name,
@@ -211,6 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     apply_volume_to_ui(&window, &ui_state.borrow());
     {
         let mut st = ui_state.borrow_mut();
+        sync_eq_to_ui(&window, &st.eq_settings);
         sync_output_devices_to_ui(&window, &st);
         start_output_devices_refresh(&mut st);
     }
@@ -277,14 +314,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Playback progress, gapless advance, and background album-thumbnail sync timer (50 ms)
+    // Playback progress, gapless advance, watcher auto-rescan, and async sync timer (50 ms)
     let sync_timer = Timer::default();
     {
         let weak = window.as_weak();
+        let db = Rc::clone(&db);
         let ui_state = Rc::clone(&ui_state);
         sync_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
+            poll_library_watcher(&win, &db.borrow(), &mut st);
             drain_ready_output_devices(&win, &mut st);
             drain_ready_thumbs(&win, &mut st);
             sync_playback_to_ui(&win, &mut st);
@@ -882,6 +921,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let weak = window.as_weak();
+        let db = Rc::clone(&db);
         let settings = Rc::clone(&settings);
         let ui_state = Rc::clone(&ui_state);
         let path = settings_path.clone();
@@ -905,6 +945,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.volume_in_decibels = win.get_volume_in_db();
             s.watch_library = win.get_watch_library();
             s.equalizer_enabled = win.get_eq_enabled();
+            let norm = NormalizationSettings::from_app_settings(&s);
             let _ = s.save(&path);
 
             let mut st = ui_state.borrow_mut();
@@ -913,10 +954,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.volume_pct = round_for_unit(st.volume_pct, st.volume_in_db);
                 apply_volume_to_ui(&win, &st);
             }
+            if st.eq_settings.enabled != s.equalizer_enabled {
+                st.eq_settings.enabled = s.equalizer_enabled;
+                let eq = st.eq_settings.clone();
+                st.engine.set_equalizer(eq.clone());
+                sync_eq_to_ui(&win, &eq);
+            }
+            st.engine.set_normalization(norm);
+            if st.watch_enabled != s.watch_library {
+                st.watch_enabled = s.watch_library;
+                sync_watcher_folders(&db.borrow(), &mut st);
+            }
             let _ = st.engine.set_exclusive(s.exclusive_mode);
             let palette = st.current_accent;
             apply_accent_to_ui(&win, palette);
             sync_playback_to_ui(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(&settings);
+        let ui_state = Rc::clone(&ui_state);
+        let path = settings_path.clone();
+        window.on_select_eq_preset(move |preset_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(preset) = find_builtin_preset(preset_id.as_str()) else {
+                return;
+            };
+            let mut st = ui_state.borrow_mut();
+            st.eq_settings.enabled = true;
+            st.eq_settings.gains = preset.gains;
+            st.eq_settings.preset = Some(preset.id.to_string());
+            win.set_eq_enabled(true);
+            apply_eq_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(&settings);
+        let ui_state = Rc::clone(&ui_state);
+        let path = settings_path.clone();
+        window.on_set_eq_band(move |band_idx, gain_db| {
+            let Some(win) = weak.upgrade() else { return };
+            let idx = band_idx as usize;
+            if idx >= BAND_COUNT {
+                return;
+            }
+            let mut st = ui_state.borrow_mut();
+            st.eq_settings.enabled = true;
+            st.eq_settings.gains[idx] = f64::from(gain_db).clamp(-12.0, 12.0);
+            st.eq_settings.preset = matching_builtin_preset(&st.eq_settings.gains)
+                .map(|p| p.id.to_string());
+            win.set_eq_enabled(true);
+            apply_eq_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(&settings);
+        let ui_state = Rc::clone(&ui_state);
+        let path = settings_path.clone();
+        window.on_reset_eq(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.eq_settings.gains = [0.0; BAND_COUNT];
+            st.eq_settings.preamp_db = 0.0;
+            st.eq_settings.preset = Some("flat".to_string());
+            apply_eq_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
         });
     }
 
@@ -1081,6 +1185,99 @@ fn sync_output_devices_to_ui(win: &MainWindow, state: &UiState) {
     win.set_output_devices(ModelRc::new(VecModel::from(items)));
 }
 
+fn sync_eq_to_ui(win: &MainWindow, eq: &EqualizerSettings) {
+    let label = eq.display_preset_label();
+    win.set_eq_preset_label(SharedString::from(label.as_str()));
+
+    let headroom = eq.headroom_db(48_000);
+    let headroom_text = if eq.is_active() && headroom >= 0.05 {
+        format!("−{headroom:.1} dB headroom")
+    } else {
+        String::new()
+    };
+    win.set_eq_headroom_text(SharedString::from(headroom_text));
+
+    let presets: Vec<EqPresetItem> = BUILTIN_PRESETS
+        .iter()
+        .map(|p| EqPresetItem {
+            id: SharedString::from(p.id),
+            label: SharedString::from(p.label),
+            selected: eq.preset.as_deref() == Some(p.id),
+        })
+        .collect();
+    win.set_eq_presets(ModelRc::new(VecModel::from(presets)));
+
+    let bands: Vec<EqBandItem> = BAND_LABELS
+        .iter()
+        .enumerate()
+        .map(|(i, &lbl)| EqBandItem {
+            label: SharedString::from(lbl),
+            gain_db: eq.gains[i] as f32,
+        })
+        .collect();
+    win.set_eq_bands(ModelRc::new(VecModel::from(bands)));
+}
+
+fn apply_eq_and_save(
+    win: &MainWindow,
+    state: &mut UiState,
+    settings: &mut AppSettings,
+    path: &Path,
+) {
+    let eq = state.eq_settings.clamped();
+    state.eq_settings = eq.clone();
+    state.engine.set_equalizer(eq.clone());
+    sync_eq_to_ui(win, &eq);
+    eq.apply_to_app_settings(settings);
+    let _ = settings.save(path);
+}
+
+fn sync_watcher_folders(db: &LibraryDb, state: &mut UiState) {
+    let folders: Vec<PathBuf> = db
+        .list_folders()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| PathBuf::from(f.path))
+        .collect();
+    state.watcher.sync_folders(state.watch_enabled, &folders);
+}
+
+fn poll_library_watcher(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
+    // 1. Check if a background rescan just completed
+    let finished = match state.bg_rescan_rx.as_ref() {
+        Some(rx) => match rx.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => true,
+            Err(mpsc::TryRecvError::Empty) => false,
+        },
+        None => false,
+    };
+    if finished {
+        state.bg_rescan_rx = None;
+        state.thumb_cache.clear();
+        state.thumb_pending.clear();
+        refresh_library_cache(win, db, state);
+        refresh_active_view(win, state);
+    }
+
+    // 2. If watched folders settled after filesystem changes, launch a background rescan
+    if state.bg_rescan_rx.is_none() && state.watcher.take_ready_rescan() {
+        let db_path = state.library_db_path.clone();
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        if thread::Builder::new()
+            .name("musicspin-watch-scan".into())
+            .spawn(move || {
+                if let Ok(bg_db) = LibraryDb::open(&db_path) {
+                    let _ = bg_db.scan_all_folders();
+                }
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            state.bg_rescan_rx = Some(rx);
+        }
+    }
+}
+
 fn refresh_library_cache(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
     let folders = db.list_folders().unwrap_or_default();
     let stats = db.stats().ok();
@@ -1107,6 +1304,7 @@ fn refresh_library_cache(win: &MainWindow, db: &LibraryDb, state: &mut UiState) 
         .filter(|t| t.is_lossless)
         .map(|t| t.album_id.clone())
         .collect();
+    sync_watcher_folders(db, state);
     refresh_favorites_cache(win, db, state);
 }
 
@@ -2289,5 +2487,68 @@ mod tests {
         // Non-positive dt/rpm/scale leaves angle unchanged
         assert_eq!(advance_disc_angle(42.0, 33.333, 100.0, 0.0), 42.0);
         assert_eq!(advance_disc_angle(42.0, 33.333, 0.0, 0.016), 42.0);
+    }
+
+    #[test]
+    fn bundled_inter_fonts_and_svg_icons_are_present_and_well_formed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fonts_dir = root.join("assets/fonts");
+        for file in [
+            "Inter-Regular.ttf",
+            "Inter-Medium.ttf",
+            "Inter-SemiBold.ttf",
+            "Inter-Bold.ttf",
+            "LICENSE.txt",
+        ] {
+            let p = fonts_dir.join(file);
+            assert!(p.exists(), "missing bundled font asset: {}", p.display());
+            assert!(std::fs::metadata(&p).unwrap().len() > 1000);
+        }
+
+        let icons_dir = root.join("assets/icons");
+        let expected_icons = [
+            "album.svg",
+            "all-songs.svg",
+            "appearance.svg",
+            "chevron-down.svg",
+            "close.svg",
+            "equalizer.svg",
+            "filter.svg",
+            "folder.svg",
+            "hamburger.svg",
+            "heart-filled.svg",
+            "heart.svg",
+            "min.svg",
+            "next.svg",
+            "pause.svg",
+            "play.svg",
+            "playlist.svg",
+            "plus.svg",
+            "prev.svg",
+            "queue-list.svg",
+            "queue.svg",
+            "radio.svg",
+            "repeat-one.svg",
+            "repeat.svg",
+            "save-playlist.svg",
+            "search.svg",
+            "settings.svg",
+            "shuffle.svg",
+            "trash.svg",
+            "volume-low.svg",
+            "volume-muted.svg",
+            "volume.svg",
+        ];
+        for icon in expected_icons {
+            let p = icons_dir.join(icon);
+            let body = std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("failed reading icon {}: {e}", p.display()));
+            assert!(body.contains("<svg"), "{icon} missing <svg");
+            assert!(
+                body.contains("viewBox=\"0 0 24 24\""),
+                "{icon} missing 24x24 viewBox"
+            );
+            assert!(body.contains("</svg>"), "{icon} missing </svg>");
+        }
     }
 }

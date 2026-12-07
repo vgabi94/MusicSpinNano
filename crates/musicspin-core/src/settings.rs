@@ -172,4 +172,47 @@ mod tests {
         let reloaded2 = AppSettings::load(&file).unwrap();
         assert!(!reloaded2.spin_enabled);
     }
+
+    #[test]
+    fn recent_playback_equalizer_normalization_and_watch_settings_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("settings.json");
+
+        let mut s = AppSettings::default();
+        s.volume = 0.725;
+        s.muted = true;
+        s.volume_in_decibels = true;
+        s.repeat = "one".to_string();
+        s.shuffle = true;
+        s.normalization = "auto".to_string();
+        s.normalization_target_lufs = -20.0;
+        s.normalization_preamp_db = -1.5;
+        s.equalizer_enabled = true;
+        s.equalizer_gains = Some(vec![5.0, 4.0, 2.0, -1.0, -2.0, -1.0, 1.0, 3.0, 4.0, 5.0]);
+        s.equalizer_preamp_db = -2.0;
+        s.equalizer_preset = Some("rock".to_string());
+        s.watch_library = true;
+        s.save(&file).unwrap();
+
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("\"Muted\": true"));
+        assert!(raw.contains("\"VolumeInDecibels\": true"));
+        assert!(raw.contains("\"EqualizerEnabled\": true"));
+        assert!(raw.contains("\"WatchLibrary\": true"));
+
+        let loaded = AppSettings::load(&file).unwrap();
+        assert_eq!(loaded, s);
+
+        // Older settings.json missing newer fields loads cleanly with sensible defaults
+        let legacy = tmp.path().join("legacy.json");
+        std::fs::write(&legacy, r#"{"SchemaVersion": 1, "Volume": 0.8}"#).unwrap();
+        let l = AppSettings::load(&legacy).unwrap();
+        assert!((l.volume - 0.8).abs() < 1e-9);
+        assert!(!l.muted);
+        assert!(l.spin_enabled);
+        assert_eq!(l.disc_art_mode, "label");
+        assert_eq!(l.normalization, "off");
+        assert!(!l.equalizer_enabled);
+        assert!(!l.watch_library);
+    }
 }

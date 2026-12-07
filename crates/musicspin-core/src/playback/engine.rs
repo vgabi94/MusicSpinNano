@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::decoder::SymphoniaDecoder;
 use crate::audio::dsp::{apply_volume_in_place, StreamResampler};
+use crate::audio::equalizer::{EqualizerProcessor, EqualizerSettings};
+use crate::audio::normalization::{
+    compute_gain, is_album_context, NormalizationSettings, TrackReplayGain,
+};
 use crate::audio::output::{AudioOutputProvider, AudioOutputStream};
 use crate::audio::{OutputNotice, PcmFormat};
 use crate::db::TrackRecord;
@@ -169,12 +173,29 @@ impl QueueNavigator {
             self.queue.iter().cloned().map(|t| (t, false)).collect()
         }
     }
+
+    fn replay_gain_for(&self, queue_index: usize) -> TrackReplayGain {
+        let Some(item) = self.queue.get(queue_index) else {
+            return TrackReplayGain::default();
+        };
+        let order_pos = self.play_order.iter().position(|&i| i == queue_index);
+        let prev = order_pos
+            .and_then(|p| p.checked_sub(1))
+            .and_then(|p| self.play_order.get(p))
+            .and_then(|&i| self.queue.get(i));
+        let next = order_pos
+            .and_then(|p| self.play_order.get(p + 1))
+            .and_then(|&i| self.queue.get(i));
+        let album_ctx = is_album_context(item, prev, next, self.shuffle, self.is_radio());
+        TrackReplayGain::from_track(item, album_ctx)
+    }
 }
 
 struct TrackBoundary {
     at_stream_frame: u64,
     queue_index: usize,
     duration_seconds: f64,
+    replay_gain: TrackReplayGain,
 }
 
 struct TimelineBookkeeping {
@@ -458,11 +479,19 @@ struct RingBank {
     eos_frame: AtomicU64,
     eos_reached: AtomicBool,
     buffered_ready: AtomicBool,
+    active_rg: Mutex<TrackReplayGain>,
+    rg_version: AtomicU64,
     timeline: Mutex<TimelineBookkeeping>,
 }
 
 impl RingBank {
-    fn new(ring_cap: usize, queue_index: usize, seek_offset_secs: f64, duration_secs: f64) -> Self {
+    fn new(
+        ring_cap: usize,
+        queue_index: usize,
+        seek_offset_secs: f64,
+        duration_secs: f64,
+        rg: TrackReplayGain,
+    ) -> Self {
         Self {
             ring: PcmRing::new(ring_cap),
             frames_played: AtomicU64::new(0),
@@ -474,6 +503,8 @@ impl RingBank {
             eos_frame: AtomicU64::new(u64::MAX),
             eos_reached: AtomicBool::new(false),
             buffered_ready: AtomicBool::new(false),
+            active_rg: Mutex::new(rg),
+            rg_version: AtomicU64::new(1),
             timeline: Mutex::new(TimelineBookkeeping {
                 boundaries: VecDeque::new(),
                 pending_reopen: None,
@@ -481,7 +512,13 @@ impl RingBank {
         }
     }
 
-    fn reset(&self, queue_index: usize, seek_offset_secs: f64, duration_secs: f64) {
+    fn reset(
+        &self,
+        queue_index: usize,
+        seek_offset_secs: f64,
+        duration_secs: f64,
+        rg: TrackReplayGain,
+    ) {
         self.ring.clear();
         self.frames_played.store(0, Ordering::Release);
         self.track_start_frame.store(0, Ordering::Release);
@@ -494,6 +531,8 @@ impl RingBank {
         self.eos_frame.store(u64::MAX, Ordering::Release);
         self.eos_reached.store(false, Ordering::Release);
         self.buffered_ready.store(false, Ordering::Release);
+        *self.active_rg.lock().unwrap() = rg;
+        self.rg_version.fetch_add(1, Ordering::AcqRel);
         self.timeline.lock().unwrap().clear();
     }
 }
@@ -504,6 +543,10 @@ struct SessionShared {
     consumer_bank: AtomicUsize,
     generation: AtomicU64,
     volume_bits: Arc<AtomicU32>,
+    eq_settings: Arc<Mutex<EqualizerSettings>>,
+    eq_version: Arc<AtomicU64>,
+    norm_settings: Arc<Mutex<NormalizationSettings>>,
+    norm_version: Arc<AtomicU64>,
     underruns: AtomicU64,
     /// Number of in-flight control commands (`Seek`/`Retarget`) waiting for the decode thread,
     /// used to immediately interrupt a full-ring push sleep even when playback is paused.
@@ -552,6 +595,10 @@ pub struct PlaybackEngine {
     state: PlaybackState,
     current_index: Option<usize>,
     volume_bits: Arc<AtomicU32>,
+    eq_settings: Arc<Mutex<EqualizerSettings>>,
+    eq_version: Arc<AtomicU64>,
+    norm_settings: Arc<Mutex<NormalizationSettings>>,
+    norm_version: Arc<AtomicU64>,
     exclusive: bool,
     gapless: bool,
     device_name: Option<String>,
@@ -568,12 +615,34 @@ impl PlaybackEngine {
             state: PlaybackState::Stopped,
             current_index: None,
             volume_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            eq_settings: Arc::new(Mutex::new(EqualizerSettings::default())),
+            eq_version: Arc::new(AtomicU64::new(0)),
+            norm_settings: Arc::new(Mutex::new(NormalizationSettings::default())),
+            norm_version: Arc::new(AtomicU64::new(0)),
             exclusive: false,
             gapless: true,
             device_name: None,
             last_notice: None,
             skipped: Vec::new(),
         }
+    }
+
+    pub fn set_equalizer(&mut self, settings: EqualizerSettings) {
+        *self.eq_settings.lock().unwrap() = settings.clamped();
+        self.eq_version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn equalizer(&self) -> EqualizerSettings {
+        self.eq_settings.lock().unwrap().clone()
+    }
+
+    pub fn set_normalization(&mut self, settings: NormalizationSettings) {
+        *self.norm_settings.lock().unwrap() = settings.clamped();
+        self.norm_version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn normalization(&self) -> NormalizationSettings {
+        *self.norm_settings.lock().unwrap()
     }
 
     pub fn set_gapless(&mut self, gapless: bool) {
@@ -1196,6 +1265,9 @@ impl PlaybackEngine {
         self.stop();
 
         let initial_duration = decoder.duration_seconds();
+        let initial_rg = self.nav.lock().unwrap().replay_gain_for(chosen_idx);
+        let initial_eq = self.eq_settings.lock().unwrap().clone();
+        let initial_norm = *self.norm_settings.lock().unwrap();
         let ring_cap = ((new_format.sample_rate.max(48_000) as usize)
             * (new_format.channels as usize)
             * RING_SECONDS)
@@ -1203,13 +1275,29 @@ impl PlaybackEngine {
 
         let shared = Arc::new(SessionShared {
             banks: [
-                RingBank::new(ring_cap, chosen_idx, actual_seek_secs, initial_duration),
-                RingBank::new(ring_cap, chosen_idx, actual_seek_secs, initial_duration),
+                RingBank::new(
+                    ring_cap,
+                    chosen_idx,
+                    actual_seek_secs,
+                    initial_duration,
+                    initial_rg,
+                ),
+                RingBank::new(
+                    ring_cap,
+                    chosen_idx,
+                    actual_seek_secs,
+                    initial_duration,
+                    initial_rg,
+                ),
             ],
             active_bank: AtomicUsize::new(0),
             consumer_bank: AtomicUsize::new(CONSUMER_IDLE),
             generation: AtomicU64::new(0),
             volume_bits: Arc::clone(&self.volume_bits),
+            eq_settings: Arc::clone(&self.eq_settings),
+            eq_version: Arc::clone(&self.eq_version),
+            norm_settings: Arc::clone(&self.norm_settings),
+            norm_version: Arc::clone(&self.norm_version),
             underruns: AtomicU64::new(0),
             cmd_pending: AtomicU64::new(0),
             fade_out_state: AtomicU8::new(FADE_NONE),
@@ -1224,11 +1312,30 @@ impl PlaybackEngine {
         let cb_rate = Arc::clone(&stream_rate_arc);
         let mut last_gen: u64 = 0;
         let mut declick = DeclickProcessor::new(new_format.sample_rate, new_format.channels as usize);
+        let mut eq_proc = EqualizerProcessor::new(new_format, &initial_eq);
+        let mut seen_eq_ver = self.eq_version.load(Ordering::Acquire);
+        let mut cur_eq = initial_eq;
+        let mut seen_norm_ver = self.norm_version.load(Ordering::Acquire);
+        let mut cur_norm = initial_norm;
+        let mut cur_rg = initial_rg;
+        let mut seen_rg_bank: usize = 0;
+        let mut seen_rg_ver: u64 = 1;
+        let mut norm_linear = compute_gain(&cur_norm, &cur_rg).linear as f32;
 
         let callback = Box::new(move |out: &mut [f32]| {
             let channels = cb_channels.load(Ordering::Relaxed).max(1);
             let sample_rate = cb_rate.load(Ordering::Relaxed).max(1);
             declick.configure(sample_rate, channels);
+            eq_proc.reformat(PcmFormat::new(sample_rate, channels as u16, 32), &cur_eq);
+
+            let eq_v = cb_shared.eq_version.load(Ordering::Acquire);
+            if eq_v != seen_eq_ver {
+                if let Ok(g) = cb_shared.eq_settings.try_lock() {
+                    cur_eq = g.clone();
+                    eq_proc.update_settings(&cur_eq);
+                    seen_eq_ver = eq_v;
+                }
+            }
 
             let fo = cb_shared.fade_out_state.load(Ordering::Acquire);
             if fo == FADE_OUT_DONE {
@@ -1254,6 +1361,31 @@ impl PlaybackEngine {
             let cur_gen = cb_shared.generation.load(Ordering::Acquire);
             let bank = &cb_shared.banks[bank_idx];
 
+            // Sync live ReplayGain normalization settings / per-track ReplayGain tags (zero locks in steady state)
+            let norm_v = cb_shared.norm_version.load(Ordering::Acquire);
+            let rg_v = bank.rg_version.load(Ordering::Acquire);
+            if norm_v != seen_norm_ver || bank_idx != seen_rg_bank || rg_v != seen_rg_ver {
+                let mut changed = false;
+                if norm_v != seen_norm_ver {
+                    if let Ok(g) = cb_shared.norm_settings.try_lock() {
+                        cur_norm = *g;
+                        seen_norm_ver = norm_v;
+                        changed = true;
+                    }
+                }
+                if bank_idx != seen_rg_bank || rg_v != seen_rg_ver {
+                    if let Ok(g) = bank.active_rg.try_lock() {
+                        cur_rg = *g;
+                        seen_rg_bank = bank_idx;
+                        seen_rg_ver = rg_v;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    norm_linear = compute_gain(&cur_norm, &cur_rg).linear as f32;
+                }
+            }
+
             if fo == FADE_NONE {
                 if cb_shared.fade_in_requested.swap(false, Ordering::AcqRel) {
                     declick.trigger_fade_in();
@@ -1278,6 +1410,13 @@ impl PlaybackEngine {
                     }
                 }
             }
+
+            // Signal chain: ReplayGain -> 10-band EQ -> Master Volume -> De-click
+            // Every stage is a pure bit-exact bypass when off / flat / unity!
+            if (norm_linear - 1.0).abs() > 1e-6 {
+                apply_volume_in_place(&mut out[..read], norm_linear);
+            }
+            eq_proc.process_in_place(&mut out[..read]);
 
             let vol = f32::from_bits(cb_shared.volume_bits.load(Ordering::Relaxed));
             apply_volume_in_place(&mut out[..read], vol);
@@ -1308,6 +1447,13 @@ impl PlaybackEngine {
                                 .store(0.0_f64.to_bits(), Ordering::Release);
                             bank.active_duration_bits
                                 .store(b.duration_seconds.to_bits(), Ordering::Release);
+                            cur_rg = b.replay_gain;
+                            norm_linear = compute_gain(&cur_norm, &cur_rg).linear as f32;
+                            if let Ok(mut rg_guard) = bank.active_rg.try_lock() {
+                                *rg_guard = b.replay_gain;
+                                let v = bank.rg_version.fetch_add(1, Ordering::AcqRel) + 1;
+                                seen_rg_ver = v;
+                            }
                         } else {
                             break;
                         }
@@ -1471,12 +1617,14 @@ fn decode_loop(
                                 .active_queue_index
                                 .load(Ordering::Acquire);
                             let cur_dur = decoder.duration_seconds();
+                            let cur_rg = nav.lock().unwrap().replay_gain_for(cur_queue_idx);
                             let next_bank_idx = prepare_inactive_bank(
                                 &shared,
                                 active_bank_idx,
                                 cur_queue_idx,
                                 actual_secs,
                                 cur_dur,
+                                cur_rg,
                             );
                             total_pushed_frames = 0;
                             finished_stream = false;
@@ -1519,12 +1667,14 @@ fn decode_loop(
                         out_channels,
                     )
                     .ok();
+                    let next_rg = nav.lock().unwrap().replay_gain_for(queue_index);
                     let next_bank_idx = prepare_inactive_bank(
                         &shared,
                         active_bank_idx,
                         queue_index,
                         seek_offset_secs,
                         decoder.duration_seconds(),
+                        next_rg,
                     );
                     total_pushed_frames = 0;
                     finished_stream = false;
@@ -1600,12 +1750,14 @@ fn decode_loop(
 
                 if can_gapless {
                     let next_dur = next_dec.duration_seconds();
+                    let next_rg = nav.lock().unwrap().replay_gain_for(next_idx);
                     {
                         let mut tl = bank.timeline.lock().unwrap();
                         tl.boundaries.push_back(TrackBoundary {
                             at_stream_frame: total_pushed_frames,
                             queue_index: next_idx,
                             duration_seconds: next_dur,
+                            replay_gain: next_rg,
                         });
                         if let Some(front) = tl.boundaries.front() {
                             bank.next_boundary_frame
@@ -1669,12 +1821,13 @@ fn prepare_inactive_bank(
     queue_index: usize,
     seek_offset_secs: f64,
     duration_secs: f64,
+    rg: TrackReplayGain,
 ) -> usize {
     let next = 1 - cur_bank_idx;
     while shared.consumer_bank.load(Ordering::SeqCst) == next {
         std::hint::spin_loop();
     }
-    shared.banks[next].reset(queue_index, seek_offset_secs, duration_secs);
+    shared.banks[next].reset(queue_index, seek_offset_secs, duration_secs, rg);
     next
 }
 
@@ -2397,5 +2550,198 @@ mod tests {
         assert_eq!(st3.queue_count, 0);
         assert_eq!(st3.queue_duration_seconds, 0.0);
         assert!(st3.current_track.is_none());
+    }
+
+    #[test]
+    fn live_replaygain_and_equalizer_apply_without_reopening_stream() {
+        use crate::audio::equalizer::{find_builtin_preset, EqualizerSettings};
+        use crate::audio::normalization::{NormalizationMode, NormalizationSettings};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let p1 = tmp.path().join("rg.wav");
+        // Constant +16384 (+0.5) at 48 kHz stereo for 0.5 s
+        write_pcm16_wav(&p1, 48_000, 2, &vec![16384i16; 48_000]);
+
+        let cap = CaptureAudioProvider::new();
+        let mut engine = PlaybackEngine::new(Arc::new(cap.clone()));
+        let mut track = make_track_record("rg", &p1, 48_000, 0.5);
+        track.replaygain_track_gain = Some(-6.0206); // ~0.5x linear
+        track.replaygain_track_peak = Some(0.9);
+
+        engine.load_queue(vec![track], 0, true).unwrap();
+        wait_for_buffer(&engine);
+
+        // 1. Both ReplayGain & EQ off -> bit-exact +0.5
+        let s_off = cap.pull_frames(128);
+        assert!(s_off.iter().all(|&s| (s - 0.5).abs() < 1e-4));
+
+        // 2. Turn ReplayGain ON live -> scales by -6 dB (~0.25) with zero device reopen!
+        engine.set_normalization(NormalizationSettings {
+            mode: NormalizationMode::Auto,
+            ..Default::default()
+        });
+        let s_rg = cap.pull_frames(128);
+        assert!(
+            s_rg.iter().all(|&s| (s - 0.25).abs() < 1e-3),
+            "expected ~0.25 after -6 dB ReplayGain, got {}",
+            s_rg[0]
+        );
+
+        // 3. Turn ReplayGain OFF and enable Bass Boost EQ live -> headroom attenuates DC/flat tone smoothly
+        engine.set_normalization(NormalizationSettings::default());
+        engine.set_equalizer(EqualizerSettings {
+            enabled: true,
+            gains: find_builtin_preset("bass-boost").unwrap().gains,
+            preamp_db: 0.0,
+            preset: Some("bass-boost".into()),
+        });
+        // Pull past the 20 ms (960 frame) EQ crossfade
+        let _ = cap.pull_frames(1200);
+        let s_eq = cap.pull_frames(128);
+        assert!(
+            s_eq.iter().all(|&s| s > 0.1 && s < 0.35),
+            "expected clip-safe headroom-attenuated EQ output, got {}",
+            s_eq[0]
+        );
+
+        // Critical invariant: audio output device was NEVER reopened across live DSP toggles!
+        assert_eq!(cap.opened_formats().len(), 1);
+    }
+
+    #[test]
+    fn gapless_tracks_honor_replaygain_album_context_in_auto_and_per_track_in_track_mode() {
+        use crate::audio::normalization::{NormalizationMode, NormalizationSettings};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let p1 = tmp.path().join("alb1.wav");
+        let p2 = tmp.path().join("alb2.wav");
+        // 500 frames each at 44.1 kHz stereo, constant +16384 (+0.5)
+        write_pcm16_wav(&p1, 44_100, 2, &vec![16384i16; 1000]);
+        write_pcm16_wav(&p2, 44_100, 2, &vec![16384i16; 1000]);
+
+        let mut t1 = make_track_record("alb1", &p1, 44_100, 500.0 / 44_100.0);
+        t1.replaygain_track_gain = Some(-6.0206); // ~0.5x
+        t1.replaygain_track_peak = Some(0.9);
+        t1.replaygain_album_gain = Some(-3.0103); // ~0.7071x
+        t1.replaygain_album_peak = Some(0.95);
+
+        let mut t2 = make_track_record("alb2", &p2, 44_100, 500.0 / 44_100.0);
+        t2.replaygain_track_gain = Some(-12.0412); // ~0.25x
+        t2.replaygain_track_peak = Some(0.9);
+        t2.replaygain_album_gain = Some(-3.0103); // ~0.7071x
+        t2.replaygain_album_peak = Some(0.95);
+
+        // 1. Auto mode (same album in order) -> BOTH gapless tracks use album gain (~0.5 * 0.7071 = 0.3536)
+        let cap_auto = CaptureAudioProvider::new();
+        let mut eng_auto = PlaybackEngine::new(Arc::new(cap_auto.clone()));
+        eng_auto.set_normalization(NormalizationSettings {
+            mode: NormalizationMode::Auto,
+            ..Default::default()
+        });
+        eng_auto
+            .load_queue(vec![t1.clone(), t2.clone()], 0, true)
+            .unwrap();
+        wait_for_eos_queued(&eng_auto);
+
+        let mut auto_out = Vec::new();
+        for _ in 0..10 {
+            auto_out.extend(cap_auto.pull_frames(100));
+        }
+        assert_eq!(auto_out.len(), 2000);
+        assert!(
+            auto_out.iter().all(|&s| (s - 0.35355).abs() < 2e-3),
+            "expected shared album gain ~0.3536 across both tracks, got first={} last={}",
+            auto_out[0],
+            auto_out[1999]
+        );
+        assert_eq!(cap_auto.opened_formats().len(), 1);
+
+        // 2. Track mode -> Track 1 plays at -6 dB (~0.25), Track 2 switches at gapless boundary to -12 dB (~0.125)
+        let cap_trk = CaptureAudioProvider::new();
+        let mut eng_trk = PlaybackEngine::new(Arc::new(cap_trk.clone()));
+        eng_trk.set_normalization(NormalizationSettings {
+            mode: NormalizationMode::Track,
+            ..Default::default()
+        });
+        eng_trk.load_queue(vec![t1, t2], 0, true).unwrap();
+        wait_for_eos_queued(&eng_trk);
+
+        let mut trk_out = Vec::new();
+        for _ in 0..10 {
+            trk_out.extend(cap_trk.pull_frames(100));
+        }
+        assert_eq!(trk_out.len(), 2000);
+        assert!(
+            trk_out[..1000].iter().all(|&s| (s - 0.25).abs() < 2e-3),
+            "expected track 1 at -6 dB (~0.25), got {}",
+            trk_out[0]
+        );
+        // After boundary callback updates norm_linear, subsequent pulls of Track 2 are at -12 dB (~0.125)
+        assert!(
+            trk_out[1200..2000].iter().all(|&s| (s - 0.125).abs() < 2e-3),
+            "expected track 2 at -12 dB (~0.125), got {}",
+            trk_out[1500]
+        );
+        assert_eq!(cap_trk.opened_formats().len(), 1);
+    }
+
+    #[test]
+    fn live_retarget_declick_and_rapid_seek_under_active_eq_and_replaygain() {
+        use crate::audio::equalizer::{find_builtin_preset, EqualizerSettings};
+        use crate::audio::normalization::{NormalizationMode, NormalizationSettings};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let p1 = tmp.path().join("track_a.wav");
+        let p2 = tmp.path().join("track_b.wav");
+        // 2 seconds at 1000 Hz stereo: track_a = +0.5, track_b = -0.5
+        write_pcm16_wav(&p1, 1000, 2, &vec![16384i16; 4000]);
+        write_pcm16_wav(&p2, 1000, 2, &vec![-16384i16; 4000]);
+
+        let cap = CaptureAudioProvider::new();
+        let mut engine = PlaybackEngine::new(Arc::new(cap.clone()));
+        let mut t1 = make_track_record("ta", &p1, 1000, 2.0);
+        t1.replaygain_track_gain = Some(-6.0206);
+        t1.replaygain_track_peak = Some(0.9);
+        let mut t2 = make_track_record("tb", &p2, 1000, 2.0);
+        t2.replaygain_track_gain = Some(-6.0206);
+        t2.replaygain_track_peak = Some(0.9);
+
+        engine.set_normalization(NormalizationSettings {
+            mode: NormalizationMode::Track,
+            ..Default::default()
+        });
+        engine.load_queue(vec![t1, t2], 0, true).unwrap();
+        wait_for_buffer(&engine);
+
+        // Track A plays at +0.25 (after -6 dB ReplayGain)
+        let first = cap.pull_frames(50);
+        assert!(first.iter().all(|&s| (s - 0.25).abs() < 2e-3));
+
+        // Live mid-song switch to Track B (-0.25): first 5 frames splice smoothly, rest exact -0.25
+        let ramp_samples = declick_frames_for_rate(1000) * 2;
+        engine.select_index(1, true).unwrap();
+        let switched = cap.pull_frames(50);
+        assert!(
+            switched[0] < 0.25 && switched[0] > 0.0,
+            "expected smooth retarget splice from +0.25, got {}",
+            switched[0]
+        );
+        assert!(switched[ramp_samples..].iter().all(|&s| (s + 0.25).abs() < 2e-3));
+
+        // Enable EQ and perform rapid back-to-back seeks -> zero underruns, zero NaNs, single open device
+        engine.set_equalizer(EqualizerSettings {
+            enabled: true,
+            gains: find_builtin_preset("loudness").unwrap().gains,
+            preamp_db: 0.0,
+            preset: Some("loudness".into()),
+        });
+        for pos in [0.4, 1.5, 0.2, 1.1, 0.8] {
+            engine.seek(pos).unwrap();
+            let chunk = cap.pull_frames(40);
+            assert_eq!(chunk.len(), 80);
+            assert!(chunk.iter().all(|s| s.is_finite()));
+        }
+        assert_eq!(engine.status().underruns, 0);
+        assert_eq!(cap.opened_formats().len(), 1);
     }
 }
