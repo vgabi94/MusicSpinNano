@@ -2882,3 +2882,45 @@ export component MainWindow inherits Window {
         }
     }
 }
+
+export component AppTrayIcon inherits SystemTrayIcon {
+    in property <bool> playing: false;
+    in property <bool> show-window-item: false;
+    in property <string> tray-tooltip: "MusicSpinNano";
+
+    icon: @image-url("../../../assets/app-icon.png");
+    tooltip: root.tray-tooltip;
+    title: "MusicSpinNano";
+
+    callback toggle-play();
+    callback next-track();
+    callback prev-track();
+    callback show-window();
+    callback quit-app();
+
+    clicked => { root.toggle-play(); }
+
+    Menu {
+        MenuItem {
+            title: root.playing ? "Pause" : "Play";
+            activated => { root.toggle-play(); }
+        }
+        MenuItem {
+            title: "Next";
+            activated => { root.next-track(); }
+        }
+        MenuItem {
+            title: "Previous";
+            activated => { root.prev-track(); }
+        }
+        MenuSeparator {}
+        if root.show-window-item : MenuItem {
+            title: "Show MusicSpinNano";
+            activated => { root.show-window(); }
+        }
+        MenuItem {
+            title: "Quit";
+            activated => { root.quit-app(); }
+        }
+    }
+}

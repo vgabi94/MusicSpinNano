@@ -32,6 +32,12 @@ uuid = { version = "1", features = ["v7"] }
 walkdir = "2"
 wasapi = "0.16"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.dev.package.symphonia-core]
 opt-level = 2
 [profile.dev.package.symphonia-bundle-flac]

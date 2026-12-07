@@ -2,12 +2,14 @@ pub mod accent;
 pub mod audio;
 pub mod covers;
 pub mod db;
+pub mod ipc;
 pub mod paths;
 pub mod playback;
 pub mod queue;
 pub mod radio;
 pub mod settings;
 pub mod tags;
+pub mod tray;
 pub mod watcher;
 
 use thiserror::Error;

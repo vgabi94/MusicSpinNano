@@ -1,18 +1,30 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
+use musicspin_core::audio::equalizer::{EqualizerSettings, BUILTIN_PRESETS};
+use musicspin_core::audio::normalization::NormalizationSettings;
 use musicspin_core::audio::output::{AudioOutputProvider, NullAudioProvider, SystemAudioProvider};
 use musicspin_core::audio::supported_formats;
 use musicspin_core::covers;
 use musicspin_core::db::{album_key, path_key, LibraryDb, TrackRecord};
+use musicspin_core::ipc::{
+    dispatch_ipc_command, parse_volume_arg, resolve_targets, EqIpcAction, IpcClient, IpcCommand,
+    IpcResponse, IpcServer, LiveControlContext,
+};
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::playback::engine::PlaybackEngine;
-use musicspin_core::playback::PlaybackState;
+use musicspin_core::playback::{PlaybackState, RepeatMode};
 use musicspin_core::radio::{RadioFilter, StationsFile, YearRange};
 use musicspin_core::settings::AppSettings;
+use musicspin_core::tray::{launch_tray_for_current_process, spawn_detached};
+use musicspin_core::{Error, Result};
 use serde::Serialize;
+use serde_json::{json, Value};
 
 #[derive(Parser)]
 #[command(
@@ -34,17 +46,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show data paths, library summary, and active settings
+    /// Show data paths, library summary, active settings, and live player state
     Status,
     /// List supported audio decoding formats
     Formats,
     /// List available audio output devices
     Devices,
-    /// Play an audio file or library track ID in the foreground
+    /// Inspect or stop the live player instance for this data directory
+    Player {
+        #[command(subcommand)]
+        action: PlayerAction,
+    },
+    /// Shut down the running live player instance
+    Quit,
+    /// Play audio files or library track IDs (starts detached background player + tray if needed)
     Play {
-        /// Audio file path or library track ID
-        target: String,
-        /// Optional maximum playback duration in seconds
+        /// Audio file path(s) or library track ID(s)
+        targets: Vec<String>,
+        /// Shuffle the new queue
+        #[arg(long)]
+        shuffle: bool,
+        /// 0-based start index within targets
+        #[arg(long, default_value_t = 0)]
+        start_index: usize,
+        /// Set playback volume before starting (e.g. 0.5, 20%, -6db)
+        #[arg(long, allow_hyphen_values = true)]
+        volume: Option<String>,
+        /// Force foreground playback inside this CLI process
+        #[arg(long)]
+        foreground: bool,
+        /// Optional maximum foreground playback duration in seconds (implies --foreground)
         #[arg(long)]
         duration: Option<f64>,
         /// Request bit-perfect exclusive audio output
@@ -56,6 +87,83 @@ enum Command {
         /// Use silent real-time Null output (no sound card required)
         #[arg(long)]
         null: bool,
+        /// Do not launch a system tray icon if starting a background player
+        #[arg(long)]
+        no_tray: bool,
+    },
+    /// Pause playback on the running player
+    Pause,
+    /// Resume playback on the running player
+    Resume,
+    /// Toggle play/pause on the running player
+    Toggle,
+    /// Stop playback on the running player
+    Stop,
+    /// Skip to the next track on the running player
+    Next,
+    /// Go to the previous track (or restart current track after 3s) on the running player
+    Prev,
+    /// Seek to an absolute or relative position (e.g. 90, 1:30, +10, -10) on the running player
+    Seek {
+        #[arg(allow_hyphen_values = true)]
+        position: String,
+    },
+    /// Get or set volume (0.5, 50%, -6db, +10%, -0.1) on the running player
+    Volume {
+        #[arg(allow_hyphen_values = true)]
+        value: Option<String>,
+    },
+    /// Set or toggle mute on the running player
+    Mute {
+        /// on, off, or toggle (default: toggle)
+        mode: Option<String>,
+    },
+    /// Get or set repeat mode (off, one, all) on the running player
+    Repeat {
+        mode: Option<String>,
+    },
+    /// Get, set, or toggle shuffle mode (on, off, toggle) on the running player
+    Shuffle {
+        mode: Option<String>,
+    },
+    /// Get or configure ReplayGain volume levelling on the running player
+    Normalize {
+        /// off, track, album, or auto
+        mode: Option<String>,
+        /// Target loudness in LUFS (-30 to -8)
+        #[arg(long, allow_hyphen_values = true)]
+        target: Option<f64>,
+        /// Pre-amp gain in dB (-12 to +12)
+        #[arg(long, allow_hyphen_values = true)]
+        preamp: Option<f64>,
+    },
+    /// Inspect or control the 10-band graphic equalizer on the running player
+    Eq {
+        #[command(subcommand)]
+        action: Option<EqAction>,
+    },
+    /// Inspect or modify the live playback queue on the running player
+    Queue {
+        #[command(subcommand)]
+        action: Option<QueueAction>,
+    },
+    /// Run a headless JSON-Lines playback server (stdin/stdout, and optionally local IPC)
+    Serve {
+        /// Use silent real-time Null output (no sound card required)
+        #[arg(long)]
+        null: bool,
+        /// Request bit-perfect exclusive audio output
+        #[arg(long)]
+        exclusive: bool,
+        /// Preferred output device name
+        #[arg(long)]
+        device: Option<String>,
+        /// Expose local loopback IPC endpoint (<data_dir>/ipc.json) until quit
+        #[arg(long)]
+        ipc: bool,
+        /// Do not launch a system tray icon alongside IPC serve mode
+        #[arg(long)]
+        no_tray: bool,
     },
     /// Manage music folders, scans, tracks, and albums
     Library {
@@ -72,7 +180,7 @@ enum Command {
         #[command(subcommand)]
         action: FavoriteAction,
     },
-    /// Offline library radio filters and saved stations
+    /// Offline library radio filters, saved stations, and live radio control
     Radio {
         #[command(subcommand)]
         action: RadioAction,
@@ -81,6 +189,67 @@ enum Command {
     Settings {
         #[command(subcommand)]
         action: SettingsAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlayerAction {
+    /// Check if a live player is running for this data directory (exits 0 either way)
+    Status,
+    /// Stop the running player
+    Quit,
+}
+
+#[derive(Subcommand)]
+enum EqAction {
+    /// Show equalizer state and band gains
+    Show,
+    /// Enable the equalizer
+    On,
+    /// Bypass the equalizer (keeps band gains)
+    Off,
+    /// Set a single band gain (-12 to +12 dB); band is 1..10 or frequency (e.g. 62.5, 1k, 16k)
+    Set {
+        band: String,
+        #[arg(allow_hyphen_values = true)]
+        db: f64,
+    },
+    /// Set equalizer preamp (-12 to +12 dB)
+    Preamp {
+        #[arg(allow_hyphen_values = true)]
+        db: f64,
+    },
+    /// Apply a built-in equalizer preset by name
+    Preset { name: String },
+    /// List all built-in equalizer presets
+    Presets,
+    /// Reset all bands and preamp to 0 dB (Flat)
+    Flat,
+}
+
+#[derive(Subcommand)]
+enum QueueAction {
+    /// List tracks in the live queue
+    List,
+    /// Append audio files or library track IDs to the live queue (starts background player if needed)
+    Add {
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Use silent real-time Null output if starting a background player
+        #[arg(long)]
+        null: bool,
+        /// Do not launch a system tray icon if starting a background player
+        #[arg(long)]
+        no_tray: bool,
+    },
+    /// Stop playback and clear the live queue
+    Clear,
+    /// Jump to a 1-based position in the live queue
+    Select {
+        position: usize,
+        /// Select without immediately starting playback
+        #[arg(long)]
+        paused: bool,
     },
 }
 
@@ -141,7 +310,7 @@ struct RadioFilterArgs {
 }
 
 impl RadioFilterArgs {
-    fn to_filter(&self) -> musicspin_core::Result<RadioFilter> {
+    fn to_filter(&self) -> Result<RadioFilter> {
         let years = if self.years.is_empty() {
             None
         } else {
@@ -149,7 +318,7 @@ impl RadioFilterArgs {
                 self.years
                     .iter()
                     .map(|y| YearRange::parse(y))
-                    .collect::<musicspin_core::Result<Vec<_>>>()?,
+                    .collect::<Result<Vec<_>>>()?,
             )
         };
         Ok(RadioFilter {
@@ -195,6 +364,19 @@ enum RadioAction {
         #[command(flatten)]
         filter: RadioFilterArgs,
     },
+    /// Start an offline radio station on the running player (starts background player if needed)
+    Start {
+        #[command(flatten)]
+        filter: RadioFilterArgs,
+        /// Use silent real-time Null output if starting a background player
+        #[arg(long)]
+        null: bool,
+        /// Do not launch a system tray icon if starting a background player
+        #[arg(long)]
+        no_tray: bool,
+    },
+    /// End the active radio station on the running player (keeps current track playing)
+    End,
 }
 
 #[derive(Subcommand)]
@@ -216,6 +398,8 @@ enum SettingsAction {
         #[arg(long)]
         watch_library: Option<bool>,
         #[arg(long)]
+        tray_icon: Option<bool>,
+        #[arg(long)]
         output_device: Option<String>,
     },
 }
@@ -226,6 +410,10 @@ struct StatusOutput {
     library_db: String,
     settings_file: String,
     stations_file: String,
+    ipc_file: String,
+    player_running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<Value>,
     stats: musicspin_core::db::LibraryStats,
     settings: AppSettings,
 }
@@ -234,14 +422,14 @@ struct StatusOutput {
 struct RadioPoolOutput {
     description: String,
     track_count: usize,
-    tracks: Vec<musicspin_core::db::TrackRecord>,
+    tracks: Vec<TrackRecord>,
 }
 
 fn main() {
     let cli = Cli::parse();
     if let Err(err) = run(&cli) {
         if cli.json {
-            let payload = serde_json::json!({ "error": err.to_string() });
+            let payload = json!({ "error": err.to_string() });
             eprintln!("{}", serde_json::to_string_pretty(&payload).unwrap());
         } else {
             eprintln!("error: {err}");
@@ -250,20 +438,138 @@ fn main() {
     }
 }
 
-fn run(cli: &Cli) -> musicspin_core::Result<()> {
+fn ensure_background_player_running(
+    dir: &DataDirectory,
+    null: bool,
+    exclusive: bool,
+    device: Option<&str>,
+    no_tray: bool,
+) -> Result<bool> {
+    let ipc_path = dir.ipc_file();
+    if IpcClient::probe(&ipc_path).is_some() {
+        return Ok(false);
+    }
+
+    let exe = std::env::current_exe().map_err(Error::Io)?;
+    let mut args = vec![
+        "--data-dir".to_string(),
+        dir.root().to_string_lossy().to_string(),
+        "serve".to_string(),
+        "--ipc".to_string(),
+    ];
+    if null {
+        args.push("--null".to_string());
+    }
+    if exclusive {
+        args.push("--exclusive".to_string());
+    }
+    if let Some(dev) = device {
+        args.push("--device".to_string());
+        args.push(dev.to_string());
+    }
+    if no_tray {
+        args.push("--no-tray".to_string());
+    }
+
+    spawn_detached(&exe, &args, Some(dir.root())).map_err(Error::Io)?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if IpcClient::probe(&ipc_path).is_some() {
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(Error::Audio(
+        "background MusicSpinNano player did not become reachable within 5s".into(),
+    ))
+}
+
+fn send_ipc_or_err(ipc_path: &Path, command: IpcCommand) -> Result<Value> {
+    let resp = IpcClient::send(ipc_path, command)?;
+    if resp.ok {
+        Ok(resp.data.unwrap_or(Value::Null))
+    } else {
+        let msg = resp
+            .error
+            .unwrap_or_else(|| "live player rejected command".to_string());
+        match resp.error_code.as_deref() {
+            Some("invalid_argument") => Err(Error::InvalidArgument(msg)),
+            Some("not_found") => Err(Error::NotFound(msg)),
+            _ => Err(Error::Audio(msg)),
+        }
+    }
+}
+
+fn parse_toggle_arg(mode: Option<&str>) -> Result<Option<bool>> {
+    match mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("toggle") => Ok(None),
+        Some("on" | "true" | "yes" | "1") => Ok(Some(true)),
+        Some("off" | "false" | "no" | "0") => Ok(Some(false)),
+        Some(other) => Err(Error::InvalidArgument(format!(
+            "invalid mode '{other}' (expected on, off, or toggle)"
+        ))),
+    }
+}
+
+fn print_live_status_text(data: &Value) {
+    let pb = &data["playback"];
+    let state = pb["state"].as_str().unwrap_or("unknown");
+    let pos = pb["position_seconds"].as_f64().unwrap_or(0.0);
+    let dur = pb["duration_seconds"].as_f64().unwrap_or(0.0);
+    let vol_pct = data["volume_pct"].as_f64().unwrap_or(100.0);
+    let muted = data["muted"].as_bool().unwrap_or(false);
+    let repeat = pb["repeat"].as_str().unwrap_or("off");
+    let shuffle = pb["shuffle"].as_bool().unwrap_or(false);
+
+    if let Some(track) = pb["current_track"].as_object() {
+        let title = track.get("title").and_then(|v| v.as_str()).unwrap_or("Unknown");
+        let artist = track.get("artist").and_then(|v| v.as_str()).unwrap_or("");
+        if artist.is_empty() {
+            println!("[{state}] {title}  ({pos:.1}s / {dur:.1}s)");
+        } else {
+            println!("[{state}] {artist} — {title}  ({pos:.1}s / {dur:.1}s)");
+        }
+    } else {
+        println!("[{state}] (no track)");
+    }
+    let vol_str = if muted {
+        format!("{vol_pct:.0}% (muted)")
+    } else {
+        format!("{vol_pct:.0}%")
+    };
+    println!(
+        "Volume: {vol_str} · Repeat: {repeat} · Shuffle: {}",
+        if shuffle { "on" } else { "off" }
+    );
+    if pb["is_radio"].as_bool().unwrap_or(false) {
+        let desc = pb["radio_description"].as_str().unwrap_or("Library radio");
+        println!("Radio:  {desc}");
+    }
+}
+
+fn run(cli: &Cli) -> Result<()> {
     let dir = DataDirectory::resolve(cli.data_dir.clone());
     dir.ensure_exists()?;
-    let db = LibraryDb::open(&dir.library_db())?;
+    let ipc_path = dir.ipc_file();
 
     match &cli.command {
         Command::Status => {
+            let db = LibraryDb::open(&dir.library_db())?;
             let settings = AppSettings::load(&dir.settings_file())?;
             let stats = db.stats()?;
+            let live = IpcClient::send(&ipc_path, IpcCommand::Status)
+                .ok()
+                .filter(|r| r.ok)
+                .and_then(|r| r.data);
             let out = StatusOutput {
                 data_dir: dir.root().display().to_string(),
                 library_db: dir.library_db().display().to_string(),
                 settings_file: dir.settings_file().display().to_string(),
                 stations_file: dir.stations_file().display().to_string(),
+                ipc_file: ipc_path.display().to_string(),
+                player_running: live.is_some(),
+                live,
                 stats,
                 settings,
             };
@@ -286,6 +592,11 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                     out.settings.spin_scale,
                     out.settings.exclusive_mode
                 );
+                if let Some(live_data) = &out.live {
+                    print_live_status_text(live_data);
+                } else {
+                    println!("Player:    not running");
+                }
             }
         }
         Command::Formats => {
@@ -309,58 +620,178 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                 }
             }
         }
+        Command::Player { action } => match action {
+            PlayerAction::Status => {
+                if let Some(ep) = IpcClient::probe(&ipc_path) {
+                    let live = IpcClient::send_to_endpoint(&ep, IpcCommand::Status)
+                        .ok()
+                        .filter(|r| r.ok)
+                        .and_then(|r| r.data);
+                    let payload = json!({
+                        "running": true,
+                        "pid": ep.pid,
+                        "port": ep.port,
+                        "version": ep.version,
+                        "started_at": ep.started_at,
+                        "endpoint": ipc_path.display().to_string(),
+                        "status": live,
+                    });
+                    if cli.json {
+                        print_json(&payload)?;
+                    } else {
+                        println!(
+                            "Player running (pid={}, port={}, version={})",
+                            ep.pid, ep.port, ep.version
+                        );
+                        if let Some(s) = payload.get("status").filter(|v| !v.is_null()) {
+                            print_live_status_text(s);
+                        }
+                    }
+                } else {
+                    let payload = json!({
+                        "running": false,
+                        "endpoint": ipc_path.display().to_string(),
+                    });
+                    if cli.json {
+                        print_json(&payload)?;
+                    } else {
+                        println!("No running MusicSpinNano player for this data directory.");
+                    }
+                }
+            }
+            PlayerAction::Quit => {
+                let data = send_ipc_or_err(&ipc_path, IpcCommand::Quit)?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!("Player shutting down.");
+                }
+            }
+        },
+        Command::Quit => {
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Quit)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                println!("Player shutting down.");
+            }
+        }
         Command::Play {
-            target,
+            targets,
+            shuffle,
+            start_index,
+            volume,
+            foreground,
             duration,
             exclusive,
             device,
             null,
+            no_tray,
         } => {
-            let track = if let Some(found) = db.find_track(target)? {
-                found
-            } else {
-                let p = PathBuf::from(target);
-                let path_str = p.to_string_lossy().to_string();
-                let title = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Unknown")
-                    .to_string();
-                TrackRecord {
-                    id: "direct".into(),
-                    path: path_str.clone(),
-                    path_key: path_key(&path_str),
-                    folder_id: String::new(),
-                    title,
-                    artist: String::new(),
-                    album_artist: String::new(),
-                    album: String::new(),
-                    album_id: album_key("", ""),
-                    track_number: None,
-                    disc_number: None,
-                    year: None,
-                    genre: None,
-                    duration_seconds: 0.0,
-                    format: p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
-                    sample_rate: 44_100,
-                    bits_per_sample: None,
-                    bitrate_kbps: None,
-                    channels: 2,
-                    is_lossless: false,
-                    is_hi_res: false,
-                    has_embedded_cover: false,
-                    replaygain_track_gain: None,
-                    replaygain_track_peak: None,
-                    replaygain_album_gain: None,
-                    replaygain_album_peak: None,
-                    size_bytes: 0,
-                    modified_utc: 0,
+            if let Some(vol_expr) = volume {
+                // Validate volume syntax before starting any player.
+                parse_volume_arg(vol_expr, 100.0)?;
+            }
+
+            let force_foreground = *foreground || duration.is_some();
+            if !force_foreground {
+                let already_running = IpcClient::probe(&ipc_path).is_some();
+                if targets.is_empty() && !already_running {
+                    return Err(Error::InvalidArgument(
+                        "no running player found; pass an audio file or track ID to play".into(),
+                    ));
                 }
-            };
+                if !targets.is_empty() {
+                    // Validate targets before spawning a background player so missing files fail cleanly.
+                    let db = LibraryDb::open(&dir.library_db())?;
+                    resolve_targets(&db, targets)?;
+                }
+                let _started = ensure_background_player_running(
+                    &dir,
+                    *null,
+                    *exclusive,
+                    device.as_deref(),
+                    *no_tray,
+                )?;
+                if let Some(vol_expr) = volume {
+                    send_ipc_or_err(
+                        &ipc_path,
+                        IpcCommand::Volume {
+                            value: Some(vol_expr.clone()),
+                        },
+                    )?;
+                }
+                let data = send_ipc_or_err(
+                    &ipc_path,
+                    IpcCommand::Play {
+                        targets: targets.clone(),
+                        shuffle: *shuffle,
+                        start_index: *start_index,
+                    },
+                )?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_live_status_text(&data);
+                }
+                return Ok(());
+            }
+
+            if targets.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "pass an audio file or track ID to play in the foreground".into(),
+                ));
+            }
+            let db = LibraryDb::open(&dir.library_db())?;
+            let mut tracks = Vec::with_capacity(targets.len());
+            for target in targets {
+                let track = if let Some(found) = db.find_track(target)? {
+                    found
+                } else {
+                    let p = PathBuf::from(target);
+                    let path_str = p.to_string_lossy().to_string();
+                    let title = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Unknown")
+                        .to_string();
+                    TrackRecord {
+                        id: "direct".into(),
+                        path: path_str.clone(),
+                        path_key: path_key(&path_str),
+                        folder_id: String::new(),
+                        title,
+                        artist: String::new(),
+                        album_artist: String::new(),
+                        album: String::new(),
+                        album_id: album_key("", ""),
+                        track_number: None,
+                        disc_number: None,
+                        year: None,
+                        genre: None,
+                        duration_seconds: 0.0,
+                        format: p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase(),
+                        sample_rate: 44_100,
+                        bits_per_sample: None,
+                        bitrate_kbps: None,
+                        channels: 2,
+                        is_lossless: false,
+                        is_hi_res: false,
+                        has_embedded_cover: false,
+                        replaygain_track_gain: None,
+                        replaygain_track_peak: None,
+                        replaygain_album_gain: None,
+                        replaygain_album_peak: None,
+                        size_bytes: 0,
+                        modified_utc: 0,
+                    }
+                };
+                tracks.push(track);
+            }
 
             let provider: Arc<dyn AudioOutputProvider> = if *null {
                 Arc::new(NullAudioProvider)
@@ -368,11 +799,17 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                 Arc::new(SystemAudioProvider)
             };
             let mut engine = PlaybackEngine::new(provider);
+            if let Some(vol_expr) = volume {
+                let pct = parse_volume_arg(vol_expr, 100.0)?;
+                engine.set_volume((pct / 100.0) as f32);
+            }
             engine.set_exclusive(*exclusive)?;
+            engine.set_shuffle(*shuffle);
             if let Some(dev) = device {
                 engine.set_device_name(Some(dev.clone()))?;
             }
-            engine.load_queue(vec![track], 0, true)?;
+            let idx = (*start_index).min(tracks.len().saturating_sub(1));
+            engine.load_queue(tracks, idx, true)?;
 
             let started = Instant::now();
             loop {
@@ -397,166 +834,433 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(25));
             }
         }
-        Command::Library { action } => match action {
-            LibraryAction::Folders => {
-                let folders = db.list_folders()?;
-                if cli.json {
-                    print_json(&folders)?;
-                } else if folders.is_empty() {
-                    println!("No folders configured.");
-                } else {
-                    for f in folders {
-                        println!("{}  ({} tracks)  [{}]", f.path, f.track_count, f.id);
-                    }
-                }
+        Command::Pause => {
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Pause)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
             }
-            LibraryAction::Add { path } => {
-                let record = db.add_folder(path)?;
-                if cli.json {
-                    print_json(&record)?;
-                } else {
-                    println!("Added folder: {} [{}]", record.path, record.id);
-                }
+        }
+        Command::Resume => {
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Resume)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
             }
-            LibraryAction::Remove { target } => {
-                let removed = db.remove_folder(target)?;
-                if cli.json {
-                    print_json(&serde_json::json!({ "removed": removed }))?;
-                } else {
-                    println!("{}", if removed { "Removed." } else { "Not found." });
-                }
+        }
+        Command::Toggle => {
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Toggle)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
             }
-            LibraryAction::Scan => {
-                let report = db.scan_all_folders()?;
-                if cli.json {
-                    print_json(&report)?;
-                } else {
-                    println!(
-                        "Scanned {} folders: +{} added, ~{} updated, -{} removed ({} issues)",
-                        report.folders_scanned,
-                        report.tracks_added,
-                        report.tracks_updated,
-                        report.tracks_removed,
-                        report.issues_recorded
-                    );
-                }
+        }
+        Command::Stop => {
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Stop)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
             }
-            LibraryAction::Issues => {
-                let issues = db.list_scan_issues()?;
-                if cli.json {
-                    print_json(&issues)?;
-                } else if issues.is_empty() {
-                    println!("No scan issues.");
-                } else {
-                    for issue in issues {
-                        println!("[{}] {} — {}", issue.kind, issue.path, issue.message);
-                    }
-                }
+        }
+        Command::Next => {
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Next)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
             }
-            LibraryAction::Cover { target } => {
-                let (album_key, track_path) = if let Some(track) = db.find_track(target)? {
-                    (track.album_id, PathBuf::from(track.path))
-                } else {
-                    let p = PathBuf::from(target);
-                    (target.to_lowercase(), p)
-                };
-                let cover = covers::load_or_cache_cover(&dir.covers_dir(), &album_key, &track_path)?;
-                if cli.json {
-                    if let Some(c) = cover {
-                        print_json(&serde_json::json!({
-                            "found": true,
-                            "cache_path": c.cache_path,
-                            "width": c.width,
-                            "height": c.height,
-                            "accent_dark": c.accent.dark.to_hex(),
-                            "accent_light": c.accent.light.to_hex(),
-                            "accent_base": c.accent.base.to_hex(),
-                        }))?;
-                    } else {
-                        print_json(&serde_json::json!({ "found": false }))?;
-                    }
-                } else if let Some(c) = cover {
-                    println!(
-                        "{}  (dark={} light={})",
-                        c.cache_path.display(),
-                        c.accent.dark.to_hex(),
-                        c.accent.light.to_hex()
-                    );
-                } else {
-                    println!("No cover found.");
-                }
+        }
+        Command::Prev => {
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Prev)?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
             }
-            LibraryAction::Tracks { limit } => {
-                let tracks = db.list_tracks(*limit)?;
-                if cli.json {
-                    print_json(&tracks)?;
-                } else {
-                    for t in tracks {
-                        let hires = if t.is_hi_res { " HI-RES" } else { "" };
-                        println!(
-                            "{} — {} ({}) [{} {}Hz{}]",
-                            t.artist, t.title, t.album, t.format, t.sample_rate, hires
-                        );
-                    }
-                }
+        }
+        Command::Seek { position } => {
+            let data = send_ipc_or_err(
+                &ipc_path,
+                IpcCommand::Seek {
+                    target: position.clone(),
+                },
+            )?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
             }
-            LibraryAction::Albums => {
-                let albums = db.list_albums()?;
-                if cli.json {
-                    print_json(&albums)?;
-                } else {
-                    for a in albums {
-                        println!("{} — {} ({} tracks)", a.album_artist, a.title, a.track_count);
-                    }
-                }
+        }
+        Command::Volume { value } => {
+            let data = send_ipc_or_err(
+                &ipc_path,
+                IpcCommand::Volume {
+                    value: value.clone(),
+                },
+            )?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
             }
-        },
-        Command::Playlists { action } => match action {
-            PlaylistAction::List => {
-                let list = db.list_playlists()?;
+        }
+        Command::Mute { mode } => {
+            let muted = parse_toggle_arg(mode.as_deref())?;
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Mute { muted })?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
+            }
+        }
+        Command::Repeat { mode } => {
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Repeat { mode: mode.clone() })?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
+            }
+        }
+        Command::Shuffle { mode } => {
+            let enabled = parse_toggle_arg(mode.as_deref())?;
+            let data = send_ipc_or_err(&ipc_path, IpcCommand::Shuffle { enabled })?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                print_live_status_text(&data);
+            }
+        }
+        Command::Normalize {
+            mode,
+            target,
+            preamp,
+        } => {
+            let data = send_ipc_or_err(
+                &ipc_path,
+                IpcCommand::Normalize {
+                    mode: mode.clone(),
+                    target_lufs: *target,
+                    preamp_db: *preamp,
+                },
+            )?;
+            if cli.json {
+                print_json(&data)?;
+            } else {
+                let norm = &data["normalization"];
+                println!(
+                    "Normalization: mode={} target={} LUFS preamp={:+.1} dB",
+                    norm["mode"].as_str().unwrap_or("off"),
+                    norm["target_lufs"].as_f64().unwrap_or(-18.0),
+                    norm["preamp_db"].as_f64().unwrap_or(0.0)
+                );
+            }
+        }
+        Command::Eq { action } => match action {
+            Some(EqAction::Presets) => {
+                let list: Vec<Value> = BUILTIN_PRESETS
+                    .iter()
+                    .map(|p| json!({ "id": p.id, "label": p.label, "gains": p.gains }))
+                    .collect();
                 if cli.json {
                     print_json(&list)?;
                 } else {
-                    for p in list {
-                        println!("{} ({} tracks) [{}]", p.name, p.track_count, p.id);
+                    for p in BUILTIN_PRESETS {
+                        println!("{} ({})", p.id, p.label);
                     }
                 }
             }
-            PlaylistAction::Create { name } => {
-                let created = db.create_playlist(name)?;
+            _ => {
+                let ipc_action = match action {
+                    None | Some(EqAction::Show) => EqIpcAction::Show,
+                    Some(EqAction::On) => EqIpcAction::On,
+                    Some(EqAction::Off) => EqIpcAction::Off,
+                    Some(EqAction::Set { band, db }) => EqIpcAction::SetBand {
+                        band: band.clone(),
+                        db: *db,
+                    },
+                    Some(EqAction::Preamp { db }) => EqIpcAction::Preamp { db: *db },
+                    Some(EqAction::Preset { name }) => EqIpcAction::Preset { name: name.clone() },
+                    Some(EqAction::Flat) => EqIpcAction::Flat,
+                    Some(EqAction::Presets) => unreachable!(),
+                };
+                let data = send_ipc_or_err(&ipc_path, IpcCommand::Eq { action: ipc_action })?;
                 if cli.json {
-                    print_json(&created)?;
+                    print_json(&data)?;
                 } else {
-                    println!("Created playlist '{}' [{}]", created.name, created.id);
+                    let enabled = data["enabled"].as_bool().unwrap_or(false);
+                    let preset = data["preset_label"].as_str().unwrap_or("Custom");
+                    let preamp = data["preamp_db"].as_f64().unwrap_or(0.0);
+                    let headroom = data["headroom_db"].as_f64().unwrap_or(0.0);
+                    println!(
+                        "Equalizer: {} · preset={} · preamp={:+.1} dB · headroom=-{:.1} dB",
+                        if enabled { "on" } else { "off" },
+                        preset,
+                        preamp,
+                        headroom
+                    );
                 }
             }
         },
-        Command::Favorites { action } => match action {
-            FavoriteAction::List => {
-                let mut ids: Vec<String> = db.list_favorite_ids()?.into_iter().collect();
-                ids.sort();
+        Command::Queue { action } => match action {
+            None | Some(QueueAction::List) => {
+                let data = send_ipc_or_err(&ipc_path, IpcCommand::Queue)?;
                 if cli.json {
-                    print_json(&ids)?;
+                    print_json(&data)?;
                 } else {
-                    for id in ids {
-                        println!("{id}");
+                    let items = data["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+                    if items.is_empty() {
+                        println!("Queue is empty.");
+                    } else {
+                        for item in items {
+                            let marker = if item["current"].as_bool().unwrap_or(false) {
+                                ">"
+                            } else {
+                                " "
+                            };
+                            let pos = item["position"].as_u64().unwrap_or(0);
+                            let artist = item["artist"].as_str().unwrap_or("");
+                            let title = item["title"].as_str().unwrap_or("Unknown");
+                            if artist.is_empty() {
+                                println!("{marker} {pos}. {title}");
+                            } else {
+                                println!("{marker} {pos}. {artist} — {title}");
+                            }
+                        }
                     }
                 }
             }
-            FavoriteAction::Toggle { track_id } => {
-                let is_fav = db.toggle_favorite(track_id)?;
+            Some(QueueAction::Add {
+                targets,
+                null,
+                no_tray,
+            }) => {
+                let db = LibraryDb::open(&dir.library_db())?;
+                resolve_targets(&db, targets)?;
+                let _ = ensure_background_player_running(&dir, *null, false, None, *no_tray)?;
+                let data = send_ipc_or_err(
+                    &ipc_path,
+                    IpcCommand::QueueAdd {
+                        targets: targets.clone(),
+                    },
+                )?;
                 if cli.json {
-                    print_json(&serde_json::json!({ "track_id": track_id, "favorite": is_fav }))?;
+                    print_json(&data)?;
                 } else {
-                    println!("favorite={is_fav}");
+                    print_live_status_text(&data);
+                }
+            }
+            Some(QueueAction::Clear) => {
+                let data = send_ipc_or_err(&ipc_path, IpcCommand::QueueClear)?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    println!("Queue cleared.");
+                }
+            }
+            Some(QueueAction::Select { position, paused }) => {
+                if *position == 0 {
+                    return Err(Error::InvalidArgument(
+                        "queue position is 1-based (must be >= 1)".into(),
+                    ));
+                }
+                let data = send_ipc_or_err(
+                    &ipc_path,
+                    IpcCommand::QueueSelect {
+                        index: position - 1,
+                        auto_play: !paused,
+                    },
+                )?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_live_status_text(&data);
                 }
             }
         },
+        Command::Serve {
+            null,
+            exclusive,
+            device,
+            ipc,
+            no_tray,
+        } => {
+            run_serve(&dir, *null, *exclusive, device.clone(), *ipc, *no_tray)?;
+        }
+        Command::Library { action } => {
+            let db = LibraryDb::open(&dir.library_db())?;
+            match action {
+                LibraryAction::Folders => {
+                    let folders = db.list_folders()?;
+                    if cli.json {
+                        print_json(&folders)?;
+                    } else if folders.is_empty() {
+                        println!("No folders configured.");
+                    } else {
+                        for f in folders {
+                            println!("{}  ({} tracks)  [{}]", f.path, f.track_count, f.id);
+                        }
+                    }
+                }
+                LibraryAction::Add { path } => {
+                    let record = db.add_folder(path)?;
+                    if cli.json {
+                        print_json(&record)?;
+                    } else {
+                        println!("Added folder: {} [{}]", record.path, record.id);
+                    }
+                }
+                LibraryAction::Remove { target } => {
+                    let removed = db.remove_folder(target)?;
+                    if cli.json {
+                        print_json(&json!({ "removed": removed }))?;
+                    } else {
+                        println!("{}", if removed { "Removed." } else { "Not found." });
+                    }
+                }
+                LibraryAction::Scan => {
+                    let report = db.scan_all_folders()?;
+                    if cli.json {
+                        print_json(&report)?;
+                    } else {
+                        println!(
+                            "Scanned {} folders: +{} added, ~{} updated, -{} removed ({} issues)",
+                            report.folders_scanned,
+                            report.tracks_added,
+                            report.tracks_updated,
+                            report.tracks_removed,
+                            report.issues_recorded
+                        );
+                    }
+                }
+                LibraryAction::Issues => {
+                    let issues = db.list_scan_issues()?;
+                    if cli.json {
+                        print_json(&issues)?;
+                    } else if issues.is_empty() {
+                        println!("No scan issues.");
+                    } else {
+                        for issue in issues {
+                            println!("[{}] {} — {}", issue.kind, issue.path, issue.message);
+                        }
+                    }
+                }
+                LibraryAction::Cover { target } => {
+                    let (album_key_str, track_path) = if let Some(track) = db.find_track(target)? {
+                        (track.album_id, PathBuf::from(track.path))
+                    } else {
+                        let p = PathBuf::from(target);
+                        (target.to_lowercase(), p)
+                    };
+                    let cover =
+                        covers::load_or_cache_cover(&dir.covers_dir(), &album_key_str, &track_path)?;
+                    if cli.json {
+                        if let Some(c) = cover {
+                            print_json(&json!({
+                                "found": true,
+                                "cache_path": c.cache_path,
+                                "width": c.width,
+                                "height": c.height,
+                                "accent_dark": c.accent.dark.to_hex(),
+                                "accent_light": c.accent.light.to_hex(),
+                                "accent_base": c.accent.base.to_hex(),
+                            }))?;
+                        } else {
+                            print_json(&json!({ "found": false }))?;
+                        }
+                    } else if let Some(c) = cover {
+                        println!(
+                            "{}  (dark={} light={})",
+                            c.cache_path.display(),
+                            c.accent.dark.to_hex(),
+                            c.accent.light.to_hex()
+                        );
+                    } else {
+                        println!("No cover found.");
+                    }
+                }
+                LibraryAction::Tracks { limit } => {
+                    let tracks = db.list_tracks(*limit)?;
+                    if cli.json {
+                        print_json(&tracks)?;
+                    } else {
+                        for t in tracks {
+                            let hires = if t.is_hi_res { " HI-RES" } else { "" };
+                            println!(
+                                "{} — {} ({}) [{} {}Hz{}]",
+                                t.artist, t.title, t.album, t.format, t.sample_rate, hires
+                            );
+                        }
+                    }
+                }
+                LibraryAction::Albums => {
+                    let albums = db.list_albums()?;
+                    if cli.json {
+                        print_json(&albums)?;
+                    } else {
+                        for a in albums {
+                            println!("{} — {} ({} tracks)", a.album_artist, a.title, a.track_count);
+                        }
+                    }
+                }
+            }
+        }
+        Command::Playlists { action } => {
+            let db = LibraryDb::open(&dir.library_db())?;
+            match action {
+                PlaylistAction::List => {
+                    let list = db.list_playlists()?;
+                    if cli.json {
+                        print_json(&list)?;
+                    } else {
+                        for p in list {
+                            println!("{} ({} tracks) [{}]", p.name, p.track_count, p.id);
+                        }
+                    }
+                }
+                PlaylistAction::Create { name } => {
+                    let created = db.create_playlist(name)?;
+                    if cli.json {
+                        print_json(&created)?;
+                    } else {
+                        println!("Created playlist '{}' [{}]", created.name, created.id);
+                    }
+                }
+            }
+        }
+        Command::Favorites { action } => {
+            let db = LibraryDb::open(&dir.library_db())?;
+            match action {
+                FavoriteAction::List => {
+                    let mut ids: Vec<String> = db.list_favorite_ids()?.into_iter().collect();
+                    ids.sort();
+                    if cli.json {
+                        print_json(&ids)?;
+                    } else {
+                        for id in ids {
+                            println!("{id}");
+                        }
+                    }
+                }
+                FavoriteAction::Toggle { track_id } => {
+                    let is_fav = db.toggle_favorite(track_id)?;
+                    if cli.json {
+                        print_json(&json!({ "track_id": track_id, "favorite": is_fav }))?;
+                    } else {
+                        println!("favorite={is_fav}");
+                    }
+                }
+            }
+        }
         Command::Radio { action } => match action {
             RadioAction::Pool { filter } => {
+                let db = LibraryDb::open(&dir.library_db())?;
                 let f = filter.to_filter()?;
                 let tracks = db.radio_pool(&f)?;
                 let out = RadioPoolOutput {
@@ -598,12 +1302,41 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                 stations.save_station(name.clone(), f.clone(), *replace)?;
                 stations.save(&dir.stations_file())?;
                 if cli.json {
-                    print_json(&serde_json::json!({
+                    print_json(&json!({
                         "name": name,
                         "description": f.describe(),
                     }))?;
                 } else {
                     println!("Saved station '{name}': {}", f.describe());
+                }
+            }
+            RadioAction::Start {
+                filter,
+                null,
+                no_tray,
+            } => {
+                let f = filter.to_filter()?;
+                let db = LibraryDb::open(&dir.library_db())?;
+                if db.radio_pool(&f)?.is_empty() {
+                    return Err(Error::NotFound(format!(
+                        "no library tracks match radio filter ({})",
+                        f.describe()
+                    )));
+                }
+                let _ = ensure_background_player_running(&dir, *null, false, None, *no_tray)?;
+                let data = send_ipc_or_err(&ipc_path, IpcCommand::RadioStart { filter: f })?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_live_status_text(&data);
+                }
+            }
+            RadioAction::End => {
+                let data = send_ipc_or_err(&ipc_path, IpcCommand::RadioEnd)?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_live_status_text(&data);
                 }
             }
         },
@@ -624,6 +1357,7 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                 normalization,
                 volume_db,
                 watch_library,
+                tray_icon,
                 output_device,
             } => {
                 let mut settings = AppSettings::load(&dir.settings_file())?;
@@ -648,6 +1382,9 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
                 if let Some(w) = watch_library {
                     settings.watch_library = *w;
                 }
+                if let Some(tr) = tray_icon {
+                    settings.tray_icon = *tr;
+                }
                 if let Some(dev) = output_device {
                     settings.output_device = if dev.is_empty() || dev.eq_ignore_ascii_case("default")
                     {
@@ -669,7 +1406,170 @@ fn run(cli: &Cli) -> musicspin_core::Result<()> {
     Ok(())
 }
 
-fn print_json<T: Serialize>(value: &T) -> musicspin_core::Result<()> {
+struct ServeHost {
+    engine: PlaybackEngine,
+    db: LibraryDb,
+    settings: AppSettings,
+    settings_path: PathBuf,
+    volume_pct: f64,
+    muted: bool,
+}
+
+impl ServeHost {
+    fn execute(&mut self, cmd: IpcCommand) -> (IpcResponse, bool) {
+        let mut ctx = LiveControlContext {
+            engine: &mut self.engine,
+            db: &self.db,
+            settings: &mut self.settings,
+            settings_path: &self.settings_path,
+            volume_pct: &mut self.volume_pct,
+            muted: &mut self.muted,
+        };
+        let (resp, mutation) = dispatch_ipc_command(cmd, &mut ctx);
+        (resp, mutation.quit)
+    }
+}
+
+fn run_serve(
+    dir: &DataDirectory,
+    null: bool,
+    exclusive: bool,
+    device: Option<String>,
+    expose_ipc: bool,
+    no_tray: bool,
+) -> Result<()> {
+    let settings_path = dir.settings_file();
+    let settings = AppSettings::load(&settings_path)?;
+    let tray_setting_enabled = settings.tray_icon;
+    let db = LibraryDb::open(&dir.library_db())?;
+
+    let provider: Arc<dyn AudioOutputProvider> = if null {
+        Arc::new(NullAudioProvider)
+    } else {
+        Arc::new(SystemAudioProvider)
+    };
+    let mut engine = PlaybackEngine::new(provider);
+    let volume_pct = (settings.volume * 100.0).clamp(0.0, 100.0);
+    let muted = settings.muted;
+    engine.set_gapless(settings.gapless);
+    engine.set_volume(if muted {
+        0.0
+    } else {
+        (volume_pct / 100.0) as f32
+    });
+    engine.set_repeat(RepeatMode::parse(&settings.repeat));
+    engine.set_shuffle(settings.shuffle);
+    engine.set_equalizer(EqualizerSettings::from_app_settings(&settings));
+    engine.set_normalization(NormalizationSettings::from_app_settings(&settings));
+    engine.set_exclusive(exclusive || settings.exclusive_mode)?;
+    if let Some(dev) = device.or_else(|| settings.output_device.clone()) {
+        engine.set_device_name(Some(dev))?;
+    }
+
+    let host = Arc::new(Mutex::new(ServeHost {
+        engine,
+        db,
+        settings,
+        settings_path,
+        volume_pct,
+        muted,
+    }));
+    let quit_flag = Arc::new(AtomicBool::new(false));
+
+    let _ipc_server = if expose_ipc {
+        let host_ipc = Arc::clone(&host);
+        let quit_ipc = Arc::clone(&quit_flag);
+        let server = IpcServer::start_with_handler(dir.ipc_file(), move |cmd| {
+            let mut h = host_ipc.lock().unwrap();
+            let (resp, quit) = h.execute(cmd);
+            if quit {
+                quit_ipc.store(true, Ordering::Release);
+            }
+            resp
+        })?;
+        let _ = launch_tray_for_current_process(dir.root(), tray_setting_enabled, no_tray);
+        Some(server)
+    } else {
+        None
+    };
+
+    // Background playback poll ticker so gapless advances & state updates stay live.
+    let host_poll = Arc::clone(&host);
+    let quit_poll = Arc::clone(&quit_flag);
+    let poll_thread = thread::Builder::new()
+        .name("musicspin-serve-poll".into())
+        .spawn(move || {
+            while !quit_poll.load(Ordering::Acquire) {
+                if let Ok(mut h) = host_poll.lock() {
+                    let _ = h.engine.poll();
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        })
+        .map_err(Error::Io)?;
+
+    // Read JSON-Lines commands from stdin on a dedicated thread so IPC-only quit can exit cleanly.
+    let stdin_done = Arc::new(AtomicBool::new(false));
+    {
+        let host_in = Arc::clone(&host);
+        let quit_in = Arc::clone(&quit_flag);
+        let done_in = Arc::clone(&stdin_done);
+        let _ = thread::Builder::new()
+            .name("musicspin-serve-stdin".into())
+            .spawn(move || {
+                let stdin = io::stdin();
+                let mut stdout = io::stdout();
+                for line_res in stdin.lock().lines() {
+                    if quit_in.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let (resp, should_quit) = match serde_json::from_str::<IpcCommand>(trimmed) {
+                        Ok(cmd) => {
+                            let mut h = host_in.lock().unwrap();
+                            h.execute(cmd)
+                        }
+                        Err(e) => (
+                            IpcResponse::err("invalid_json", format!("malformed command: {e}")),
+                            false,
+                        ),
+                    };
+                    if let Ok(encoded) = serde_json::to_string(&resp) {
+                        let _ = writeln!(stdout, "{encoded}");
+                        let _ = stdout.flush();
+                    }
+                    if should_quit {
+                        quit_in.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                done_in.store(true, Ordering::Release);
+                if !expose_ipc {
+                    quit_in.store(true, Ordering::Release);
+                }
+            });
+    }
+
+    while !quit_flag.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    // Give any in-flight TCP response a brief moment to flush before dropping IpcServer.
+    thread::sleep(Duration::from_millis(25));
+    if let Ok(mut h) = host.lock() {
+        h.engine.stop();
+    }
+    let _ = poll_thread.join();
+    drop(_ipc_server);
+    Ok(())
+}
+
+fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }

@@ -52,4 +52,12 @@ impl DataDirectory {
     pub fn covers_dir(&self) -> PathBuf {
         self.root.join("covers")
     }
+
+    pub fn ipc_file(&self) -> PathBuf {
+        self.root.join("ipc.json")
+    }
+
+    pub fn tray_lock_file(&self) -> PathBuf {
+        self.root.join("tray.lock")
+    }
 }

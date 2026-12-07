@@ -16,11 +16,16 @@ use musicspin_core::audio::output::{AudioOutputProvider, SystemAudioProvider};
 use musicspin_core::audio::TrackFormat;
 use musicspin_core::covers;
 use musicspin_core::db::{AlbumSummary, LibraryDb, PlaylistSummary, TrackRecord};
+use musicspin_core::ipc::{
+    capture_and_takeover_running_player, dispatch_ipc_command, resolve_targets, IpcClient,
+    IpcCommand, IpcServer, LiveControlContext, LiveHandoverSnapshot, PendingIpcCall,
+};
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
 use musicspin_core::radio::RadioFilter;
 use musicspin_core::settings::AppSettings;
+use musicspin_core::tray::{format_tray_tooltip, is_no_tray_env, TrayLock, APP_TRAY_NAME, TRAY_ARG};
 use musicspin_core::watcher::{LibraryWatcher, DEFAULT_WATCH_DEBOUNCE};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
@@ -88,6 +93,10 @@ struct UiState {
     watch_enabled: bool,
     watcher: LibraryWatcher,
     bg_rescan_rx: Option<mpsc::Receiver<()>>,
+    ipc_rx: Option<mpsc::Receiver<PendingIpcCall>>,
+    tray: Option<AppTrayIcon>,
+    last_tray_tooltip: String,
+    last_tray_playing: bool,
     library_db_path: PathBuf,
     covers_dir: PathBuf,
     output_devices: Vec<Option<String>>,
@@ -122,10 +131,137 @@ struct UiState {
     favs_scroll_y: f32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AppLaunchArgs {
+    tray_only: bool,
+    no_tray: bool,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_app_args<I, S>(args: I) -> AppLaunchArgs
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut parsed = AppLaunchArgs::default();
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == TRAY_ARG {
+            parsed.tray_only = true;
+        } else if s == "--no-tray" {
+            parsed.no_tray = true;
+        } else if s == "--data-dir" {
+            if let Some(val) = iter.next() {
+                let trimmed = val.as_ref().trim();
+                if !trimmed.is_empty() {
+                    parsed.data_dir = Some(PathBuf::from(trimmed));
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--data-dir=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                parsed.data_dir = Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    parsed
+}
+
+fn run_tray_only(data_dir: &DataDirectory) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(_tray_lock) = TrayLock::try_acquire(&data_dir.tray_lock_file()) else {
+        return Ok(());
+    };
+    let ipc_path = data_dir.ipc_file();
+    if IpcClient::probe(&ipc_path).is_none() {
+        return Ok(());
+    }
+
+    // Tray-only mode has no window; select winit + software renderer to avoid loading GPU/Skia drivers.
+    let _ = slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .select();
+
+    let tray = AppTrayIcon::new()?;
+    tray.set_show_window_item(false);
+    tray.set_tray_tooltip(SharedString::from(APP_TRAY_NAME));
+
+    {
+        let p = ipc_path.clone();
+        tray.on_toggle_play(move || {
+            let _ = IpcClient::send(&p, IpcCommand::Toggle);
+        });
+    }
+    {
+        let p = ipc_path.clone();
+        tray.on_next_track(move || {
+            let _ = IpcClient::send(&p, IpcCommand::Next);
+        });
+    }
+    {
+        let p = ipc_path.clone();
+        tray.on_prev_track(move || {
+            let _ = IpcClient::send(&p, IpcCommand::Prev);
+        });
+    }
+    {
+        let p = ipc_path.clone();
+        let weak = tray.as_weak();
+        tray.on_quit_app(move || {
+            let _ = IpcClient::send(&p, IpcCommand::Quit);
+            if let Some(t) = weak.upgrade() {
+                let _ = t.hide();
+            }
+            let _ = slint::quit_event_loop();
+        });
+    }
+
+    let poll_timer = Timer::default();
+    {
+        let weak = tray.as_weak();
+        let p = ipc_path.clone();
+        let last_state = RefCell::new((false, APP_TRAY_NAME.to_string()));
+        poll_timer.start(TimerMode::Repeated, Duration::from_millis(400), move || {
+            let Some(t) = weak.upgrade() else { return };
+            match IpcClient::status(&p) {
+                Ok(live) => {
+                    let is_playing = live.playback.state == PlaybackState::Playing;
+                    let tip = format_tray_tooltip(&live.playback);
+                    let mut prev = last_state.borrow_mut();
+                    if prev.0 != is_playing {
+                        t.set_playing(is_playing);
+                        prev.0 = is_playing;
+                    }
+                    if prev.1 != tip {
+                        t.set_tray_tooltip(SharedString::from(tip.as_str()));
+                        prev.1 = tip;
+                    }
+                }
+                Err(_) => {
+                    let _ = t.hide();
+                    let _ = slint::quit_event_loop();
+                }
+            }
+        });
+    }
+
+    slint::run_event_loop()?;
+    drop(tray);
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let data_dir = DataDirectory::resolve(None);
+    let launch_args = parse_app_args(std::env::args());
+    let data_dir = DataDirectory::resolve(launch_args.data_dir);
     data_dir.ensure_exists()?;
+    if launch_args.tray_only {
+        return run_tray_only(&data_dir);
+    }
     let settings_path = data_dir.settings_file();
+    // If a headless CLI player is already running for this data dir, capture its live queue/position
+    // and cleanly stop it before taking over ipc.json and the audio device.
+    let handover = capture_and_takeover_running_player(&data_dir.ipc_file());
     let settings = Rc::new(RefCell::new(AppSettings::load(&settings_path)?));
     let db = Rc::new(RefCell::new(LibraryDb::open(&data_dir.library_db())?));
 
@@ -195,6 +331,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
 
+    let (_ipc_server, ipc_rx) = match IpcServer::start_channel(data_dir.ipc_file(), None) {
+        Ok((srv, rx)) => (Some(srv), Some(rx)),
+        Err(err) => {
+            eprintln!("warning: failed to start local IPC server: {err}");
+            (None, None)
+        }
+    };
+
+    let want_tray = settings.borrow().tray_icon
+        && !launch_args.no_tray
+        && !is_no_tray_env(|k| std::env::var(k).ok());
+    let _tray_lock = if want_tray {
+        TrayLock::try_acquire(&data_dir.tray_lock_file())
+    } else {
+        None
+    };
+    let tray = if want_tray && _tray_lock.is_some() {
+        match AppTrayIcon::new() {
+            Ok(t) => {
+                t.set_show_window_item(true);
+                t.set_tray_tooltip(SharedString::from(APP_TRAY_NAME));
+                Some(t)
+            }
+            Err(err) => {
+                eprintln!("warning: failed to create system tray icon: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let ui_state = Rc::new(RefCell::new(UiState {
         engine,
         current_accent: AccentPalette::default(),
@@ -208,6 +376,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         watch_enabled: initial_watch,
         watcher: LibraryWatcher::new(DEFAULT_WATCH_DEBOUNCE),
         bg_rescan_rx: None,
+        ipc_rx,
+        tray,
+        last_tray_tooltip: APP_TRAY_NAME.to_string(),
+        last_tray_playing: false,
         library_db_path: data_dir.library_db(),
         covers_dir: data_dir.covers_dir(),
         output_devices,
@@ -252,7 +424,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         start_output_devices_refresh(&mut st);
     }
     refresh_library_cache(&window, &db.borrow(), &mut ui_state.borrow_mut());
-    load_initial_queue(&window, &db.borrow(), &mut ui_state.borrow_mut());
+    if let Some(snap) = handover {
+        apply_handover_to_ui(&window, &db.borrow(), &mut ui_state.borrow_mut(), snap);
+    } else {
+        load_initial_queue(&window, &db.borrow(), &mut ui_state.borrow_mut());
+    }
 
     // 60fps animation timer: real wall-clock delta time for disc rotation + hover marquee
     let spin_timer = Timer::default();
@@ -314,15 +490,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Playback progress, gapless advance, watcher auto-rescan, and async sync timer (50 ms)
+    // Playback progress, gapless advance, watcher auto-rescan, live IPC, and async sync timer (50 ms)
     let sync_timer = Timer::default();
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
+        let settings = Rc::clone(&settings);
+        let settings_path = settings_path.clone();
         let ui_state = Rc::clone(&ui_state);
         sync_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
+            drain_ipc_requests(
+                &win,
+                &db.borrow(),
+                &mut settings.borrow_mut(),
+                &settings_path,
+                &mut st,
+            );
             poll_library_watcher(&win, &db.borrow(), &mut st);
             drain_ready_output_devices(&win, &mut st);
             drain_ready_thumbs(&win, &mut st);
@@ -335,11 +520,96 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
         window.on_window_close(move || {
-            ui_state.borrow_mut().engine.stop();
+            let mut st = ui_state.borrow_mut();
+            st.engine.stop();
+            if let Some(t) = &st.tray {
+                let _ = t.hide();
+            }
             if let Some(win) = weak.upgrade() {
                 let _ = win.hide();
             }
+            let _ = slint::quit_event_loop();
         });
+    }
+
+    // Ensure OS close (Alt+F4 / taskbar close) also hides tray and exits the event loop cleanly
+    {
+        let ui_state = Rc::clone(&ui_state);
+        window.window().on_close_requested(move || {
+            let mut st = ui_state.borrow_mut();
+            st.engine.stop();
+            if let Some(t) = &st.tray {
+                let _ = t.hide();
+            }
+            let _ = slint::quit_event_loop();
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    // System tray callbacks (left-click & Play/Pause, Next, Previous, Show Window, Quit)
+    if let Some(tray_weak) = ui_state.borrow().tray.as_ref().map(|t| t.as_weak()) {
+        if let Some(t) = tray_weak.upgrade() {
+            {
+                let weak = window.as_weak();
+                let ui_state = Rc::clone(&ui_state);
+                t.on_toggle_play(move || {
+                    let mut st = ui_state.borrow_mut();
+                    let _ = st.engine.toggle_play();
+                    if let Some(win) = weak.upgrade() {
+                        sync_playback_to_ui(&win, &mut st);
+                    }
+                });
+            }
+            {
+                let weak = window.as_weak();
+                let ui_state = Rc::clone(&ui_state);
+                t.on_next_track(move || {
+                    let mut st = ui_state.borrow_mut();
+                    let _ = st.engine.next();
+                    if let Some(win) = weak.upgrade() {
+                        sync_playback_to_ui(&win, &mut st);
+                    }
+                });
+            }
+            {
+                let weak = window.as_weak();
+                let ui_state = Rc::clone(&ui_state);
+                t.on_prev_track(move || {
+                    let mut st = ui_state.borrow_mut();
+                    let _ = st.engine.prev();
+                    if let Some(win) = weak.upgrade() {
+                        sync_playback_to_ui(&win, &mut st);
+                    }
+                });
+            }
+            {
+                let weak = window.as_weak();
+                t.on_show_window(move || {
+                    if let Some(win) = weak.upgrade() {
+                        win.window().set_minimized(false);
+                        let _ = win.show();
+                        win.window().with_winit_window(|w| {
+                            w.focus_window();
+                        });
+                    }
+                });
+            }
+            {
+                let weak = window.as_weak();
+                let ui_state = Rc::clone(&ui_state);
+                t.on_quit_app(move || {
+                    let mut st = ui_state.borrow_mut();
+                    st.engine.stop();
+                    if let Some(tray) = &st.tray {
+                        let _ = tray.hide();
+                    }
+                    if let Some(win) = weak.upgrade() {
+                        let _ = win.hide();
+                    }
+                    let _ = slint::quit_event_loop();
+                });
+            }
+        }
     }
     {
         let weak = window.as_weak();
@@ -1025,8 +1295,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     window.run()?;
-    ui_state.borrow_mut().engine.stop();
+    {
+        let mut st = ui_state.borrow_mut();
+        st.engine.stop();
+        st.tray = None;
+    }
+    drop(_ipc_server);
+    drop(_tray_lock);
     Ok(())
+}
+
+fn drain_ipc_requests(
+    win: &MainWindow,
+    db: &LibraryDb,
+    settings: &mut AppSettings,
+    settings_path: &Path,
+    state: &mut UiState,
+) {
+    let mut pending = Vec::new();
+    if let Some(rx) = &state.ipc_rx {
+        while let Ok(call) = rx.try_recv() {
+            pending.push(call);
+        }
+    }
+    for call in pending {
+        let (command, responder) = call.into_parts();
+        let (resp, mutation) = {
+            let mut ctx = LiveControlContext {
+                engine: &mut state.engine,
+                db,
+                settings,
+                settings_path,
+                volume_pct: &mut state.volume_pct,
+                muted: &mut state.muted,
+            };
+            dispatch_ipc_command(command, &mut ctx)
+        };
+        if mutation.settings {
+            state.repeat_mode = RepeatMode::parse(&settings.repeat);
+            state.volume_in_db = settings.volume_in_decibels;
+            apply_settings_to_ui(win, settings);
+        }
+        if mutation.volume {
+            apply_volume_to_ui(win, state);
+        }
+        if mutation.equalizer {
+            state.eq_settings = state.engine.equalizer();
+            sync_eq_to_ui(win, &state.eq_settings);
+        }
+        if mutation.library {
+            state.thumb_cache.clear();
+            state.thumb_pending.clear();
+            refresh_library_cache(win, db, state);
+            refresh_active_view(win, state);
+        }
+        if mutation.playback {
+            sync_playback_to_ui(win, state);
+        }
+        responder.respond(resp);
+        if mutation.quit {
+            if let Some(t) = &state.tray {
+                let _ = t.hide();
+            }
+            let _ = win.hide();
+            let _ = slint::quit_event_loop();
+            break;
+        }
+    }
 }
 
 fn switch_view_mode(win: &MainWindow, db: &LibraryDb, state: &mut UiState, mode: i32) {
@@ -1319,6 +1654,72 @@ fn refresh_favorites_cache(win: &MainWindow, db: &LibraryDb, state: &mut UiState
     win.set_favorites_count_text(SharedString::from(state.favorite_tracks.len().to_string()));
 }
 
+fn apply_handover_to_ui(
+    win: &MainWindow,
+    db: &LibraryDb,
+    state: &mut UiState,
+    snap: LiveHandoverSnapshot,
+) {
+    state.volume_pct = snap.status.volume_pct.clamp(0.0, 100.0);
+    state.muted = snap.status.muted;
+    state.repeat_mode = snap.status.playback.repeat;
+    state.engine.set_repeat(snap.status.playback.repeat);
+    state.engine.set_shuffle(snap.status.playback.shuffle);
+    state.engine.set_volume(if state.muted {
+        0.0
+    } else {
+        (state.volume_pct / 100.0) as f32
+    });
+    state.engine.set_normalization(snap.status.normalization);
+    apply_volume_to_ui(win, state);
+    win.set_shuffle(snap.status.playback.shuffle);
+    win.set_repeat_mode(repeat_mode_to_int(state.repeat_mode));
+
+    let targets: Vec<String> = snap
+        .queue
+        .items
+        .iter()
+        .map(|item| {
+            if !item.track_id.is_empty() && !item.track_id.starts_with("direct:") {
+                item.track_id.clone()
+            } else {
+                item.path.clone()
+            }
+        })
+        .collect();
+
+    if targets.is_empty() {
+        load_initial_queue(win, db, state);
+        return;
+    }
+
+    if let Ok(tracks) = resolve_targets(db, &targets) {
+        if !tracks.is_empty() {
+            let idx = snap
+                .status
+                .playback
+                .current_index
+                .unwrap_or(0)
+                .min(tracks.len().saturating_sub(1));
+            let was_playing = snap.status.playback.state == PlaybackState::Playing;
+            let was_paused = snap.status.playback.state == PlaybackState::Paused;
+            if state.engine.load_queue(tracks, idx, was_playing).is_ok() {
+                let pos = snap.status.playback.position_seconds;
+                if pos > 0.25 && (was_playing || was_paused) {
+                    let _ = state.engine.seek(pos);
+                }
+                if was_paused {
+                    let _ = state.engine.pause();
+                }
+                sync_playback_to_ui(win, state);
+                refresh_active_view(win, state);
+                return;
+            }
+        }
+    }
+    load_initial_queue(win, db, state);
+}
+
 fn load_initial_queue(win: &MainWindow, _db: &LibraryDb, state: &mut UiState) {
     if !state.all_tracks.is_empty() {
         let initial: Vec<TrackRecord> = state.all_tracks.iter().take(200).cloned().collect();
@@ -1360,6 +1761,18 @@ fn apply_empty_deck(win: &MainWindow, state: &UiState) {
 
 fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
     let status = state.engine.status();
+    if let Some(tray) = &state.tray {
+        let is_playing = status.state == PlaybackState::Playing;
+        if state.last_tray_playing != is_playing {
+            tray.set_playing(is_playing);
+            state.last_tray_playing = is_playing;
+        }
+        let tip = format_tray_tooltip(&status);
+        if state.last_tray_tooltip != tip {
+            tray.set_tray_tooltip(SharedString::from(tip.as_str()));
+            state.last_tray_tooltip = tip;
+        }
+    }
     win.set_exclusive_refused(status.is_exclusive_refused());
 
     let dev_label = status
@@ -2550,5 +2963,25 @@ mod tests {
             );
             assert!(body.contains("</svg>"), "{icon} missing </svg>");
         }
+        let app_icon = root.join("assets").join("app-icon.png");
+        let icon_bytes = std::fs::read(&app_icon)
+            .unwrap_or_else(|e| panic!("failed reading tray icon {}: {e}", app_icon.display()));
+        assert!(icon_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "app-icon.png must be a valid PNG");
+    }
+
+    #[test]
+    fn parse_app_args_handles_tray_no_tray_and_data_dir() {
+        let parsed = parse_app_args(["musicspin-nano", "--tray", "--data-dir", "C:\\MusicData"]);
+        assert!(parsed.tray_only);
+        assert!(!parsed.no_tray);
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("C:\\MusicData")));
+
+        let parsed2 = parse_app_args(["musicspin-nano", "--no-tray", "--data-dir=/tmp/nano"]);
+        assert!(!parsed2.tray_only);
+        assert!(parsed2.no_tray);
+        assert_eq!(parsed2.data_dir, Some(PathBuf::from("/tmp/nano")));
+
+        let empty = parse_app_args(["musicspin-nano"]);
+        assert_eq!(empty, AppLaunchArgs::default());
     }
 }
