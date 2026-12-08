@@ -35,7 +35,7 @@ use musicspin_core::tray::{format_tray_tooltip, is_no_tray_env, TrayLock, APP_TR
 use musicspin_core::watcher::{LibraryWatcher, DEFAULT_WATCH_DEBOUNCE};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
-    Color, Image, LogicalSize, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
+    Color, Image, LogicalSize, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
     TimerMode, VecModel,
 };
 
@@ -1387,10 +1387,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "open-folder" => {
                     pick_and_scan_folder(&win, &db.borrow(), &mut ui_state.borrow_mut());
                 }
+                "about" => {
+                    show_about_page(&win, 0);
+                }
                 _ => {}
             }
         });
     }
+
+    // About dialog & external link callbacks
+    window.set_about_version_text(format!("Version {}", env!("CARGO_PKG_VERSION")).into());
+    {
+        let weak = window.as_weak();
+        window.on_open_about(move |page| {
+            if let Some(win) = weak.upgrade() {
+                show_about_page(&win, page);
+            }
+        });
+    }
+    window.on_open_external_url(|url| {
+        open_external_url(url.as_str());
+    });
 
     // Settings & library callbacks
     {
@@ -3040,6 +3057,133 @@ fn format_duration_long(seconds: f64) -> String {
     }
 }
 
+const EMBEDDED_LICENSE: &str = include_str!("../../../LICENSE");
+const EMBEDDED_NOTICES_MD: &str = include_str!("../../../THIRD-PARTY-NOTICES.md");
+
+fn strip_markdown_inline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let end_b = i + 1 + close_bracket;
+                if end_b + 1 < chars.len() && chars[end_b + 1] == '(' {
+                    if let Some(close_paren) = chars[end_b + 2..].iter().position(|&c| c == ')') {
+                        for &ch in &chars[i + 1..end_b] {
+                            if ch != '`' {
+                                out.push(ch);
+                            }
+                        }
+                        i = end_b + 2 + close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if chars[i] != '`' {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+fn parse_third_party_notices(md: &str) -> (String, Vec<(String, String)>) {
+    let mut intro = String::new();
+    let mut rows = Vec::new();
+    let mut in_table = false;
+    let mut skipped_header = false;
+
+    for raw_line in md.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            if in_table && !rows.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if line.starts_with('|') {
+            in_table = true;
+            let cells: Vec<&str> = line
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            if cells.len() >= 2 {
+                let is_separator = cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '));
+                if is_separator {
+                    continue;
+                }
+                if !skipped_header {
+                    skipped_header = true;
+                    continue;
+                }
+                let name = strip_markdown_inline(cells[0]);
+                let license = strip_markdown_inline(cells[1]);
+                if !name.is_empty() && !license.is_empty() {
+                    rows.push((name, license));
+                }
+            }
+            continue;
+        }
+        if !in_table && intro.is_empty() {
+            intro = strip_markdown_inline(line);
+        }
+    }
+
+    (intro, rows)
+}
+
+fn is_safe_external_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() > "https://".len()
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '&' | '|' | ';' | '`'))
+}
+
+fn open_external_url(url: &str) {
+    if !is_safe_external_url(url) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn show_about_page(win: &MainWindow, page: i32) {
+    win.set_about_version_text(format!("Version {}", env!("CARGO_PKG_VERSION")).into());
+    if page == 1 && win.get_about_license_text().is_empty() {
+        win.set_about_license_text(EMBEDDED_LICENSE.replace("\r\n", "\n").into());
+    } else if page == 2 && win.get_about_notices().row_count() == 0 {
+        let (intro, rows) = parse_third_party_notices(EMBEDDED_NOTICES_MD);
+        win.set_about_notices_intro(intro.into());
+        let items: Vec<NoticeItem> = rows
+            .into_iter()
+            .map(|(name, license)| NoticeItem {
+                name: name.into(),
+                license: license.into(),
+            })
+            .collect();
+        win.set_about_notices(ModelRc::new(VecModel::from(items)));
+    }
+    win.set_about_page(page.clamp(0, 2));
+    win.set_about_open(true);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3318,6 +3462,7 @@ mod tests {
             "all-songs.svg",
             "appearance.svg",
             "chevron-down.svg",
+            "chevron-left.svg",
             "close.svg",
             "equalizer.svg",
             "filter.svg",
@@ -3325,6 +3470,7 @@ mod tests {
             "hamburger.svg",
             "heart-filled.svg",
             "heart.svg",
+            "info.svg",
             "min.svg",
             "next.svg",
             "pause.svg",
@@ -3377,5 +3523,33 @@ mod tests {
 
         let empty = parse_app_args(["musicspin-nano"]);
         assert_eq!(empty, AppLaunchArgs::default());
+    }
+
+    #[test]
+    fn about_documents_parse_license_notices_and_validate_urls() {
+        assert!(EMBEDDED_LICENSE.contains("GNU GENERAL PUBLIC LICENSE"));
+        assert!(EMBEDDED_LICENSE.contains("Version 3, 29 June 2007"));
+
+        let (intro, rows) = parse_third_party_notices(EMBEDDED_NOTICES_MD);
+        assert!(intro.contains("GNU GPL, version 3 or later"));
+        assert!(rows.len() >= 10, "expected full component table, got {}", rows.len());
+        assert!(rows.iter().any(|(n, l)| n.contains("Slint") && l.contains("GPL-3.0-only")));
+        assert!(rows.iter().any(|(n, l)| n.contains("Symphonia") && l.contains("MPL-2.0")));
+        assert!(rows.iter().any(|(n, l)| n.contains("Inter") && l.contains("SIL Open Font License 1.1")));
+        // Markdown links and backticks must be stripped for clean UI display
+        for (n, l) in &rows {
+            assert!(!n.contains("](") && !n.contains('`'), "unstripped markdown in name: {n}");
+            assert!(!l.contains("](") && !l.contains('`'), "unstripped markdown in license: {l}");
+        }
+
+        assert!(is_safe_external_url("https://github.com/vgabi94/MusicSpinNano"));
+        assert!(is_safe_external_url(
+            "https://github.com/vgabi94/MusicSpinNano/blob/main/THIRD-PARTY-NOTICES.md"
+        ));
+        assert!(!is_safe_external_url("http://example.com"));
+        assert!(!is_safe_external_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("https://example.com/?a=1&b=2"));
+        assert!(!is_safe_external_url("https://example.com/foo bar"));
     }
 }

@@ -148,4 +148,7 @@ Pass `--data-dir <path>` before `mcp` (or set `MUSICSPIN_NANO_DATA_DIR`) to targ
 
 ## License
 
-MusicSpinNano is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full text.
+MusicSpinNano is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). Combined binaries linked against Slint under its open-source license are distributed under `GPL-3.0-only`.
+
+- [LICENSE](LICENSE): GNU GPL v3 text
+- [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md): Bundled crates, fonts, and license notes
