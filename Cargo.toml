@@ -77,3 +77,9 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.lofty]
 opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
