@@ -1,8 +1,13 @@
 # MusicSpinNano
 
+[![CI status](https://github.com/vgabi94/MusicSpinNano/actions/workflows/ci.yml/badge.svg)](https://github.com/vgabi94/MusicSpinNano/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vgabi94/MusicSpinNano?label=release)](https://github.com/vgabi94/MusicSpinNano/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](#license)
+[![Windows, macOS and Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-555555)](#build--test)
+
 **MusicSpinNano** is a lightweight, offline, hi-res local music player written in Rust with a [Slint](https://slint.dev) desktop UI (`musicspin-nano`), a full command-line interface (`music-spin-nano`), and a built-in stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server (`music-spin-nano mcp`) for AI agents.
 
-Every interface shares the same SQLite library, settings, queue, and live playback session — start an album from your terminal or an AI agent, control it from OS media keys or the system tray, and seamlessly take over in the desktop turntable window (or vice versa).
+Every interface shares the same SQLite library, settings, queue, and live playback session. Start an album from your terminal or an AI agent, control it from OS media keys or the system tray, and seamlessly take over in the desktop turntable window (or vice versa).
 
 ---
 
@@ -11,7 +16,7 @@ Every interface shares the same SQLite library, settings, queue, and live playba
 ### Audio & Playback
 - **Pure-Rust hi-res audio engine:** Symphonia decoding (`FLAC`, `ALAC`, `WAV`, `AIFF`, `MP3`, `AAC`, `Ogg Vorbis`, `Opus`, etc.), native sample-rate & bit-depth output (`16-bit`, `24-bit`, `32-bit float`) with WASAPI Exclusive / Shared support on Windows and CPAL on macOS & Linux, high-quality sinc resampling (`rubato`), and TPDF dithering.
 - **Gapless playback & in-place seeking:** Back-to-back matching-format tracks transition seamlessly without reopening the audio device.
-- **10-band graphic equalizer:** ISO octave bands (`31.25 Hz`–`16 kHz`), built-in presets plus custom user presets, automatic clip-safe headroom, and bit-exact bypass when off or flat.
+- **10-band graphic equalizer:** ISO octave bands (`31.25 Hz` to `16 kHz`), built-in presets plus custom user presets, automatic clip-safe headroom, and bit-exact bypass when off or flat.
 - **Volume levelling (ReplayGain / EBU R128):** Off by default. Supports `auto` (album gain for sequential albums, track gain for shuffle/radio), `track`, and `album` modes, reads embedded tags, and computes ITU-R BS.1770-4 / EBU R128 loudness in the background or on demand via `library analyze`.
 
 ### Desktop UI & OS Integration
@@ -138,3 +143,9 @@ claude mcp add musicspin-nano -- /path/to/music-spin-nano mcp
 ```
 
 Pass `--data-dir <path>` before `mcp` (or set `MUSICSPIN_NANO_DATA_DIR`) to target a specific library directory.
+
+---
+
+## License
+
+MusicSpinNano is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full text.
