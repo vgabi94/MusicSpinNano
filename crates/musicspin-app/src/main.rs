@@ -3057,6 +3057,7 @@ fn format_duration_long(seconds: f64) -> String {
     }
 }
 
+const LICENSE_HEADER: &str = "MusicSpinNano\nCopyright (C) 2026 Gabriel-Eugen Vaduva\n\nThis program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.\n\n";
 const EMBEDDED_LICENSE: &str = include_str!("../../../LICENSE");
 const EMBEDDED_NOTICES_MD: &str = include_str!("../../../THIRD-PARTY-NOTICES.md");
 
@@ -3167,7 +3168,8 @@ fn open_external_url(url: &str) {
 fn show_about_page(win: &MainWindow, page: i32) {
     win.set_about_version_text(format!("Version {}", env!("CARGO_PKG_VERSION")).into());
     if page == 1 && win.get_about_license_text().is_empty() {
-        win.set_about_license_text(EMBEDDED_LICENSE.replace("\r\n", "\n").into());
+        let text = format!("{LICENSE_HEADER}{}", EMBEDDED_LICENSE.replace("\r\n", "\n"));
+        win.set_about_license_text(text.into());
     } else if page == 2 && win.get_about_notices().row_count() == 0 {
         let (intro, rows) = parse_third_party_notices(EMBEDDED_NOTICES_MD);
         win.set_about_notices_intro(intro.into());
