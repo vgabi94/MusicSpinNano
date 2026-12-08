@@ -3,6 +3,7 @@ pub mod audio;
 pub mod covers;
 pub mod db;
 pub mod ipc;
+pub mod media_controls;
 pub mod paths;
 pub mod playback;
 pub mod queue;

@@ -16,6 +16,7 @@ use musicspin_core::ipc::{
     dispatch_ipc_command, parse_volume_arg, resolve_targets, EqIpcAction, IpcClient, IpcCommand,
     IpcResponse, IpcServer, LiveControlContext,
 };
+use musicspin_core::media_controls::{apply_media_command, OsMediaControls};
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
@@ -1599,15 +1600,64 @@ fn run_serve(
         None
     };
 
-    // Background playback poll ticker so gapless advances & state updates stay live.
+    // Background playback poll ticker + OS media keys (SMTC/MPRIS/NowPlaying when not in --null CI mode).
     let host_poll = Arc::clone(&host);
     let quit_poll = Arc::clone(&quit_flag);
+    let enable_os_media = expose_ipc && !null;
+    let covers_dir = dir.covers_dir();
     let poll_thread = thread::Builder::new()
         .name("musicspin-serve-poll".into())
         .spawn(move || {
+            let mut os_media = if enable_os_media {
+                OsMediaControls::attach(None)
+            } else {
+                None
+            };
+            let mut last_cover_track: Option<String> = None;
+            let mut last_cover_path: Option<PathBuf> = None;
             while !quit_poll.load(Ordering::Acquire) {
                 if let Ok(mut h) = host_poll.lock() {
                     let _ = h.engine.poll();
+                    if let Some((mc, rx)) = &mut os_media {
+                        while let Ok(cmd) = rx.try_recv() {
+                            let ServeHost {
+                                engine,
+                                volume_pct,
+                                muted,
+                                settings,
+                                settings_path,
+                                ..
+                            } = &mut *h;
+                            let outcome = apply_media_command(cmd, engine, volume_pct, muted);
+                            if outcome.volume_changed {
+                                settings.volume = (*volume_pct / 100.0).clamp(0.0, 1.0);
+                                settings.muted = *muted;
+                                let _ = settings.save(settings_path);
+                            }
+                            if outcome.quit {
+                                quit_poll.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        let st = h.engine.status();
+                        if let Some(track) = st.current_track.as_ref() {
+                            if last_cover_track.as_deref() != Some(track.id.as_str()) {
+                                last_cover_track = Some(track.id.clone());
+                                last_cover_path = covers::load_or_cache_cover(
+                                    &covers_dir,
+                                    &track.album_id,
+                                    Path::new(&track.path),
+                                )
+                                .ok()
+                                .flatten()
+                                .map(|c| c.cache_path);
+                            }
+                        } else {
+                            last_cover_track = None;
+                            last_cover_path = None;
+                        }
+                        mc.sync_state(&st, last_cover_path.as_deref());
+                    }
                 }
                 thread::sleep(Duration::from_millis(50));
             }

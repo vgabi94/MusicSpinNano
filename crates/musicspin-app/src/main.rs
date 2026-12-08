@@ -20,6 +20,7 @@ use musicspin_core::ipc::{
     capture_and_takeover_running_player, dispatch_ipc_command, resolve_targets, IpcClient,
     IpcCommand, IpcServer, LiveControlContext, LiveHandoverSnapshot, PendingIpcCall,
 };
+use musicspin_core::media_controls::{apply_media_command, MediaCommand, OsMediaControls};
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
@@ -95,6 +96,9 @@ struct UiState {
     watcher: LibraryWatcher,
     bg_rescan_rx: Option<mpsc::Receiver<()>>,
     ipc_rx: Option<mpsc::Receiver<PendingIpcCall>>,
+    media_controls: Option<OsMediaControls>,
+    media_rx: Option<mpsc::Receiver<MediaCommand>>,
+    current_cover_path: Option<PathBuf>,
     tray: Option<AppTrayIcon>,
     last_tray_tooltip: String,
     last_tray_playing: bool,
@@ -365,6 +369,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let (media_controls, media_rx) = match OsMediaControls::attach(None) {
+        Some((mc, rx)) => (Some(mc), Some(rx)),
+        None => (None, None),
+    };
+
     let ui_state = Rc::new(RefCell::new(UiState {
         engine,
         current_accent: AccentPalette::default(),
@@ -379,6 +388,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         watcher: LibraryWatcher::new(DEFAULT_WATCH_DEBOUNCE),
         bg_rescan_rx: None,
         ipc_rx,
+        media_controls,
+        media_rx,
+        current_cover_path: None,
         tray,
         last_tray_tooltip: APP_TRAY_NAME.to_string(),
         last_tray_playing: false,
@@ -525,6 +537,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &settings_path,
                 &mut st,
             );
+            drain_media_commands(&win, &mut settings.borrow_mut(), &settings_path, &mut st);
             poll_library_watcher(&win, &db.borrow(), &mut st);
             drain_ready_output_devices(&win, &mut st);
             drain_ready_thumbs(&win, &mut st);
@@ -1363,6 +1376,51 @@ fn save_persisted_queue(state: &mut UiState) {
     let _ = PersistedQueue::from_engine(&mut state.engine).save(&path);
 }
 
+fn drain_media_commands(
+    win: &MainWindow,
+    settings: &mut AppSettings,
+    settings_path: &Path,
+    state: &mut UiState,
+) {
+    let mut cmds = Vec::new();
+    if let Some(rx) = &state.media_rx {
+        while let Ok(cmd) = rx.try_recv() {
+            cmds.push(cmd);
+        }
+    }
+    for cmd in cmds {
+        let outcome = apply_media_command(
+            cmd,
+            &mut state.engine,
+            &mut state.volume_pct,
+            &mut state.muted,
+        );
+        if outcome.volume_changed {
+            apply_volume_and_save(win, state, settings, settings_path);
+        }
+        if outcome.playback_changed {
+            save_persisted_queue(state);
+            sync_playback_to_ui(win, state);
+        }
+        if outcome.raise_window {
+            win.window().set_minimized(false);
+            let _ = win.show();
+            win.window().with_winit_window(|w| {
+                w.focus_window();
+            });
+        }
+        if outcome.quit {
+            save_persisted_queue(state);
+            if let Some(t) = &state.tray {
+                let _ = t.hide();
+            }
+            let _ = win.hide();
+            let _ = slint::quit_event_loop();
+            break;
+        }
+    }
+}
+
 fn drain_ipc_requests(
     win: &MainWindow,
     db: &LibraryDb,
@@ -1912,13 +1970,19 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
                 win.set_cover_image(img);
                 win.set_has_cover(true);
                 state.current_accent = decoded.accent;
+                state.current_cover_path = Some(decoded.cache_path);
             }
             _ => {
                 win.set_has_cover(false);
                 state.current_accent = AccentPalette::default();
+                state.current_cover_path = None;
             }
         }
         apply_accent_to_ui(win, state.current_accent);
+    }
+
+    if let Some(mc) = &mut state.media_controls {
+        mc.sync_state(&status, state.current_cover_path.as_deref());
     }
 
     if track_changed || queue_changed {
