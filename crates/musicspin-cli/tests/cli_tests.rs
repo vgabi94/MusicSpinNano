@@ -626,7 +626,7 @@ fn cli_mcp_end_to_end_stdio_session_controls_library_playback_eq_norm_radio_and_
     assert_eq!(ping["result"], json!({}));
 
     let listed = mcp.request("tools/list", json!({}));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 34);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 36);
 
     // 2. Read-only library tools work before any player starts
     let (err, stats) = mcp.call_tool("library_stats", json!({}));
@@ -719,9 +719,24 @@ fn cli_mcp_end_to_end_stdio_session_controls_library_playback_eq_norm_radio_and_
     assert!(!err);
     assert_eq!(prev_st["playback"]["current_index"], 0);
 
-    let (err, added) = mcp.call_tool("queue_add", json!({ "files": [wav_std.to_str().unwrap()] }));
+    let (err, added) = mcp.call_tool(
+        "queue_add",
+        json!({ "files": [wav_std.to_str().unwrap()], "position": "next" }),
+    );
     assert!(!err);
     assert_eq!(added["playback"]["queue_count"], 3);
+
+    // Move item 2 -> 1 and remove item 2 via MCP
+    let (err, moved) = mcp.call_tool("queue_move", json!({ "from": 2, "to": 1 }));
+    assert!(!err, "queue_move failed: {moved:?}");
+    let (err, removed) = mcp.call_tool("queue_remove", json!({ "index": 2 }));
+    assert!(!err, "queue_remove failed: {removed:?}");
+    assert_eq!(removed["playback"]["queue_count"], 2);
+
+    // Removing active track (index 0) returns structured error
+    let (err, bad_rm) = mcp.call_tool("queue_remove", json!({ "index": 0 }));
+    assert!(err);
+    assert!(bad_rm.as_str().unwrap().starts_with("usage:"));
 
     let (err, sel) = mcp.call_tool("queue_select", json!({ "position": 2 }));
     assert!(!err);
@@ -888,6 +903,78 @@ fn cli_mcp_player_survives_mcp_disconnect_and_next_mcp_session_takes_over() {
         assert!(mcp2.close().success());
     }
 
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while data_dir.join("ipc.json").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!data_dir.join("ipc.json").exists());
+}
+
+#[test]
+fn cli_queue_persistence_and_editing_roundtrip_across_restarts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let wav1 = tmp.path().join("alpha.wav");
+    let wav2 = tmp.path().join("beta.wav");
+    let wav3 = tmp.path().join("gamma.wav");
+    write_wav(&wav1, 44_100, 16);
+    write_wav(&wav2, 44_100, 16);
+    write_wav(&wav3, 44_100, 16);
+
+    // Start playback of [alpha, beta] at index 0
+    let out = run_cli(
+        &data_dir,
+        &[
+            "play",
+            wav1.to_str().unwrap(),
+            wav2.to_str().unwrap(),
+            "--null",
+            "--no-tray",
+        ],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Insert gamma as Play Next -> [alpha, gamma, beta]
+    let out = run_cli(
+        &data_dir,
+        &["queue", "add", "--next", wav3.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let q: Value = serde_json::from_slice(&run_cli(&data_dir, &["queue", "list"]).stdout).unwrap();
+    let titles: Vec<&str> = q["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["alpha", "gamma", "beta"]);
+
+    // Move beta (pos 3) -> pos 2 -> [alpha, beta, gamma], then remove gamma (pos 3)
+    assert!(run_cli(&data_dir, &["queue", "move", "3", "2"]).status.success());
+    assert!(run_cli(&data_dir, &["queue", "remove", "3"]).status.success());
+
+    // Cannot remove currently playing track (pos 1)
+    assert!(!run_cli(&data_dir, &["queue", "remove", "1"]).status.success());
+
+    // Seek and quit -> queue.json persists [alpha, beta] and position
+    assert!(run_cli(&data_dir, &["seek", "0.35"]).status.success());
+    assert!(run_cli(&data_dir, &["quit"]).status.success());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while data_dir.join("ipc.json").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(data_dir.join("queue.json").exists());
+
+    // `resume --null --no-tray` auto-starts a new background player and restores saved queue.json!
+    let resumed = run_cli(&data_dir, &["resume", "--null", "--no-tray"]);
+    assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
+    let st: Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(st["playback"]["state"], "playing");
+    assert_eq!(st["playback"]["queue_count"], 2);
+    assert_eq!(st["playback"]["current_index"], 0);
+
+    // Clean up background player
+    assert!(run_cli(&data_dir, &["quit"]).status.success());
     let deadline = Instant::now() + Duration::from_secs(3);
     while data_dir.join("ipc.json").exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));

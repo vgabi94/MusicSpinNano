@@ -24,6 +24,7 @@ use crate::audio::normalization::{
 use crate::db::{album_key, path_key, LibraryDb, TrackRecord};
 use crate::playback::engine::{PlaybackEngine, PlaybackStatus};
 use crate::playback::RepeatMode;
+use crate::queue::PersistedQueue;
 use crate::radio::RadioFilter;
 use crate::settings::AppSettings;
 use crate::{Error, Result};
@@ -96,6 +97,15 @@ pub enum IpcCommand {
     },
     QueueAdd {
         targets: Vec<String>,
+        #[serde(default)]
+        play_next: bool,
+    },
+    QueueRemove {
+        index: usize,
+    },
+    QueueMove {
+        from: usize,
+        to: usize,
     },
     QueueClear,
     QueueSelect {
@@ -907,6 +917,10 @@ pub fn dispatch_ipc_command(
     command: IpcCommand,
     ctx: &mut LiveControlContext<'_>,
 ) -> (IpcResponse, LiveMutation) {
+    let queue_path = ctx.settings_path.with_file_name("queue.json");
+    let save_queue = |engine: &mut PlaybackEngine| {
+        let _ = PersistedQueue::from_engine(engine).save(&queue_path);
+    };
     let mut m = LiveMutation::default();
     match command {
         IpcCommand::Ping => (
@@ -982,11 +996,12 @@ pub fn dispatch_ipc_command(
             if let Err(e) = ctx.engine.load_queue(tracks, idx, true) {
                 return (map_error_response(e), m);
             }
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
         }
-        IpcCommand::QueueAdd { targets } => {
+        IpcCommand::QueueAdd { targets, play_next } => {
             if targets.is_empty() {
                 return (
                     IpcResponse::err("invalid_argument", "queue_add requires at least one target"),
@@ -997,15 +1012,40 @@ pub fn dispatch_ipc_command(
                 Ok(t) => t,
                 Err(e) => return (map_error_response(e), m),
             };
-            if let Err(e) = ctx.engine.append_tracks(tracks) {
+            let res = if play_next {
+                ctx.engine.insert_tracks_next(tracks)
+            } else {
+                ctx.engine.append_tracks(tracks)
+            };
+            if let Err(e) = res {
                 return (map_error_response(e), m);
             }
+            save_queue(ctx.engine);
+            m.playback = true;
+            let status = build_live_status(ctx);
+            (IpcResponse::ok_serializable(&status), m)
+        }
+        IpcCommand::QueueRemove { index } => {
+            if let Err(e) = ctx.engine.remove_queue_index(index) {
+                return (map_error_response(e), m);
+            }
+            save_queue(ctx.engine);
+            m.playback = true;
+            let status = build_live_status(ctx);
+            (IpcResponse::ok_serializable(&status), m)
+        }
+        IpcCommand::QueueMove { from, to } => {
+            if let Err(e) = ctx.engine.move_queue_index(from, to) {
+                return (map_error_response(e), m);
+            }
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
         }
         IpcCommand::QueueClear => {
             ctx.engine.clear_queue();
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
@@ -1014,6 +1054,7 @@ pub fn dispatch_ipc_command(
             if let Err(e) = ctx.engine.select_index(index, auto_play) {
                 return (map_error_response(e), m);
             }
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
@@ -1022,6 +1063,7 @@ pub fn dispatch_ipc_command(
             if let Err(e) = ctx.engine.pause() {
                 return (map_error_response(e), m);
             }
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
@@ -1030,6 +1072,7 @@ pub fn dispatch_ipc_command(
             if let Err(e) = ctx.engine.play() {
                 return (map_error_response(e), m);
             }
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
@@ -1038,12 +1081,14 @@ pub fn dispatch_ipc_command(
             if let Err(e) = ctx.engine.toggle_play() {
                 return (map_error_response(e), m);
             }
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
         }
         IpcCommand::Stop => {
             ctx.engine.stop();
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
@@ -1052,6 +1097,7 @@ pub fn dispatch_ipc_command(
             if let Err(e) = ctx.engine.next() {
                 return (map_error_response(e), m);
             }
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
@@ -1060,6 +1106,7 @@ pub fn dispatch_ipc_command(
             if let Err(e) = ctx.engine.prev() {
                 return (map_error_response(e), m);
             }
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
@@ -1068,6 +1115,7 @@ pub fn dispatch_ipc_command(
             if let Err(e) = ctx.engine.seek_syntax(&target) {
                 return (map_error_response(e), m);
             }
+            save_queue(ctx.engine);
             m.playback = true;
             let status = build_live_status(ctx);
             (IpcResponse::ok_serializable(&status), m)
@@ -1309,6 +1357,7 @@ pub fn dispatch_ipc_command(
             Err(e) => (map_error_response(e), m),
         },
         IpcCommand::Quit => {
+            save_queue(ctx.engine);
             ctx.engine.stop();
             m.playback = true;
             m.quit = true;

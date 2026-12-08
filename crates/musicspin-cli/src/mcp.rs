@@ -9,6 +9,7 @@ use musicspin_core::ipc::{
     parse_volume_arg, resolve_targets, EqIpcAction, IpcClient, IpcCommand,
 };
 use musicspin_core::paths::DataDirectory;
+use musicspin_core::queue::PersistedQueue;
 use musicspin_core::radio::{RadioFilter, StationsFile, YearRange};
 use musicspin_core::settings::AppSettings;
 use musicspin_core::tray::spawn_detached;
@@ -650,7 +651,26 @@ fn dispatch_tool(options: &McpOptions, name: &str, args: &Value) -> ToolResult {
             Ok(status)
         }
         "pause" => send_live_ipc(options, IpcCommand::Pause),
-        "resume" => send_live_ipc(options, IpcCommand::Resume),
+        "resume" => {
+            let mut started = false;
+            if IpcClient::probe(&options.data_dir.ipc_file()).is_none() {
+                let has_saved = PersistedQueue::load(&options.data_dir.queue_file())
+                    .ok()
+                    .flatten()
+                    .map(|q| !q.items.is_empty())
+                    .unwrap_or(false);
+                if has_saved {
+                    started = ensure_player_running(options)?;
+                }
+            }
+            let mut status = send_live_ipc(options, IpcCommand::Resume)?;
+            if started {
+                if let Some(obj) = status.as_object_mut() {
+                    obj.insert("player_started".into(), json!(true));
+                }
+            }
+            Ok(status)
+        }
         "toggle" => send_live_ipc(options, IpcCommand::Toggle),
         "stop" => send_live_ipc(options, IpcCommand::Stop),
         "next" => send_live_ipc(options, IpcCommand::Next),
@@ -801,13 +821,47 @@ fn dispatch_tool(options: &McpOptions, name: &str, args: &Value) -> ToolResult {
             }))
         }
         "queue_add" => {
+            let play_next = match opt_str(args, "position")?
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("end") => false,
+                Some("next" | "upnext") => true,
+                Some(other) => {
+                    return Err((
+                        "usage",
+                        format!("invalid queue_add position '{other}' (expected 'end' or 'next')"),
+                    ));
+                }
+            };
             let targets = resolve_source_targets(&db, args, false)?;
             let started = ensure_player_running(options)?;
-            let mut status = send_live_ipc(options, IpcCommand::QueueAdd { targets })?;
+            let mut status =
+                send_live_ipc(options, IpcCommand::QueueAdd { targets, play_next })?;
             if let Some(obj) = status.as_object_mut() {
                 obj.insert("player_started".into(), json!(started));
             }
             Ok(status)
+        }
+        "queue_remove" => {
+            let index = if let Some(pos) = opt_usize(args, "position")? {
+                if pos == 0 {
+                    return Err(("usage", "position is 1-based and must be >= 1".into()));
+                }
+                pos - 1
+            } else if let Some(idx) = opt_usize(args, "index")? {
+                idx
+            } else {
+                return Err(("usage", "provide 0-based 'index' or 1-based 'position'".into()));
+            };
+            send_live_ipc(options, IpcCommand::QueueRemove { index })
+        }
+        "queue_move" => {
+            let from = opt_usize(args, "from")?
+                .ok_or_else(|| ("usage", "required integer parameter 'from' is missing".into()))?;
+            let to = opt_usize(args, "to")?
+                .ok_or_else(|| ("usage", "required integer parameter 'to' is missing".into()))?;
+            send_live_ipc(options, IpcCommand::QueueMove { from, to })
         }
         "queue_select" => {
             let paused = opt_bool(args, "paused")?.unwrap_or(false);
@@ -1174,6 +1228,8 @@ fn is_known_tool(name: &str) -> bool {
             | "equalizer"
             | "queue"
             | "queue_add"
+            | "queue_remove"
+            | "queue_move"
             | "queue_select"
             | "queue_clear"
             | "quit_player"
@@ -1206,7 +1262,12 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         "favorites": { "type": "boolean", "description": "Play/queue favorite tracks." }
     });
 
-    let mut play_props = source_props.clone();
+    let mut queue_add_props = source_props.clone();
+    if let Some(map) = queue_add_props.as_object_mut() {
+        map.insert("position".into(), json!({ "type": "string", "enum": ["end", "next"], "description": "'end' (default) appends to queue; 'next' inserts immediately after current track." }));
+    }
+
+    let mut play_props = source_props;
     if let Some(map) = play_props.as_object_mut() {
         map.insert("shuffle".into(), json!({ "type": "boolean", "description": "Enable shuffle for the new queue." }));
         map.insert("startIndex".into(), json!({ "type": "integer", "minimum": 0, "description": "0-based start index within the queue." }));
@@ -1255,7 +1316,9 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         tool_def("normalize", "Get or configure ReplayGain volume levelling (mode, target LUFS -30..-8, preamp -12..+12 dB).", json!({ "mode": { "type": "string", "enum": ["off", "track", "album", "auto"] }, "target": { "type": "number", "minimum": -30.0, "maximum": -8.0 }, "preamp": { "type": "number", "minimum": -12.0, "maximum": 12.0 } }), &[], false),
         tool_def("equalizer", "Get or configure the 10-band graphic equalizer (enabled, preset, single band + gain, preamp, or flat reset).", json!({ "enabled": { "type": "boolean" }, "preset": { "type": "string" }, "band": { "type": "string", "description": "1..10 or frequency e.g. '62.5', '1k', '16k'." }, "gain": { "type": "number", "minimum": -12.0, "maximum": 12.0 }, "preamp": { "type": "number", "minimum": -12.0, "maximum": 12.0 }, "flat": { "type": "boolean" } }), &[], false),
         tool_def("queue", "List tracks in the live playback queue.", json!({ "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &[], true),
-        tool_def("queue_add", "Append tracks to the live queue (auto-starts detached player if needed).", source_props, &[], false),
+        tool_def("queue_add", "Append or Play-Next tracks into the live queue (auto-starts detached player if needed).", queue_add_props, &[], false),
+        tool_def("queue_remove", "Remove a non-active entry from the live queue by 0-based index or 1-based position.", json!({ "index": { "type": "integer", "minimum": 0 }, "position": { "type": "integer", "minimum": 1 } }), &[], false),
+        tool_def("queue_move", "Move a live queue entry from 0-based 'from' index to 0-based 'to' index.", json!({ "from": { "type": "integer", "minimum": 0 }, "to": { "type": "integer", "minimum": 0 } }), &["from", "to"], false),
         tool_def("queue_select", "Jump to a 1-based position (or 0-based index) in the live queue.", json!({ "position": { "type": "integer", "minimum": 1 }, "index": { "type": "integer", "minimum": 0 }, "paused": { "type": "boolean" } }), &[], false),
         tool_def("queue_clear", "Stop playback and clear the live queue.", json!({}), &[], false),
         tool_def("quit_player", "Shut down the running player (GUI or background daemon).", json!({}), &[], false),
@@ -1334,10 +1397,10 @@ mod tests {
         assert_eq!(ping["id"], "p1");
         assert_eq!(ping["result"], json!({}));
 
-        // 4. tools/list returns all 34 well-formed schemas and every listed tool is recognized
+        // 4. tools/list returns all 36 well-formed schemas and every listed tool is recognized
         let list = handle_mcp_line(&opts, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 34);
+        assert_eq!(tools.len(), 36);
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(is_known_tool(name), "listed tool '{name}' not in is_known_tool");

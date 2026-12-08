@@ -23,6 +23,7 @@ use musicspin_core::ipc::{
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
+use musicspin_core::queue::PersistedQueue;
 use musicspin_core::radio::RadioFilter;
 use musicspin_core::settings::AppSettings;
 use musicspin_core::tray::{format_tray_tooltip, is_no_tray_env, TrayLock, APP_TRAY_NAME, TRAY_ARG};
@@ -98,6 +99,7 @@ struct UiState {
     last_tray_tooltip: String,
     last_tray_playing: bool,
     library_db_path: PathBuf,
+    queue_path: PathBuf,
     covers_dir: PathBuf,
     output_devices: Vec<Option<String>>,
     default_device_name: String,
@@ -381,6 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_tray_tooltip: APP_TRAY_NAME.to_string(),
         last_tray_playing: false,
         library_db_path: data_dir.library_db(),
+        queue_path: data_dir.queue_file(),
         covers_dir: data_dir.covers_dir(),
         output_devices,
         default_device_name,
@@ -427,7 +430,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(snap) = handover {
         apply_handover_to_ui(&window, &db.borrow(), &mut ui_state.borrow_mut(), snap);
     } else {
-        load_initial_queue(&window, &db.borrow(), &mut ui_state.borrow_mut());
+        let restored = PersistedQueue::load(&data_dir.queue_file())
+            .ok()
+            .flatten()
+            .and_then(|pq| {
+                let mut st = ui_state.borrow_mut();
+                pq.restore_into_engine(&db.borrow(), &mut st.engine, false).ok()
+            })
+            .unwrap_or(false);
+        if restored {
+            let mut st = ui_state.borrow_mut();
+            sync_playback_to_ui(&window, &mut st);
+            refresh_active_view(&window, &mut st);
+        } else {
+            load_initial_queue(&window, &db.borrow(), &mut ui_state.borrow_mut());
+        }
     }
 
     // 60fps animation timer: real wall-clock delta time for disc rotation + hover marquee
@@ -521,6 +538,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_state = Rc::clone(&ui_state);
         window.on_window_close(move || {
             let mut st = ui_state.borrow_mut();
+            save_persisted_queue(&mut st);
             st.engine.stop();
             if let Some(t) = &st.tray {
                 let _ = t.hide();
@@ -537,6 +555,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_state = Rc::clone(&ui_state);
         window.window().on_close_requested(move || {
             let mut st = ui_state.borrow_mut();
+            save_persisted_queue(&mut st);
             st.engine.stop();
             if let Some(t) = &st.tray {
                 let _ = t.hide();
@@ -599,6 +618,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let ui_state = Rc::clone(&ui_state);
                 t.on_quit_app(move || {
                     let mut st = ui_state.borrow_mut();
+                    save_persisted_queue(&mut st);
                     st.engine.stop();
                     if let Some(tray) = &st.tray {
                         let _ = tray.hide();
@@ -897,6 +917,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
             if idx >= 0 && st.engine.select_index(idx as usize, true).is_ok() {
+                save_persisted_queue(&mut st);
+                sync_playback_to_ui(&win, &mut st);
+                refresh_active_view(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_remove_queue_track(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if idx >= 0 && st.engine.remove_queue_index(idx as usize).is_ok() {
+                save_persisted_queue(&mut st);
+                st.last_queue_sig = (usize::MAX, None, false);
+                sync_playback_to_ui(&win, &mut st);
+                refresh_active_view(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_move_queue_track(move |from, to| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if from >= 0
+                && to >= 0
+                && st.engine.move_queue_index(from as usize, to as usize).is_ok()
+            {
+                save_persisted_queue(&mut st);
+                st.last_queue_sig = (usize::MAX, None, false);
                 sync_playback_to_ui(&win, &mut st);
                 refresh_active_view(&win, &mut st);
             }
@@ -1297,12 +1349,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.run()?;
     {
         let mut st = ui_state.borrow_mut();
+        save_persisted_queue(&mut st);
         st.engine.stop();
         st.tray = None;
     }
     drop(_ipc_server);
     drop(_tray_lock);
     Ok(())
+}
+
+fn save_persisted_queue(state: &mut UiState) {
+    let path = state.queue_path.clone();
+    let _ = PersistedQueue::from_engine(&mut state.engine).save(&path);
 }
 
 fn drain_ipc_requests(

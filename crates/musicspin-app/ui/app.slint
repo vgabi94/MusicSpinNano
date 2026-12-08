@@ -327,6 +327,8 @@ export component MainWindow inherits Window {
     callback toggle-queue();
     callback select-view-mode(int);
     callback select-queue-track(int);
+    callback remove-queue-track(int);
+    callback move-queue-track(int, int);
     callback clear-queue();
     callback save-queue-as-playlist(string);
     callback play-album(string);
@@ -1368,7 +1370,8 @@ export component MainWindow inherits Window {
                     changed content-y => { root.viewport-scrolled(0, -self.content-y / 1px); }
 
                     for track in root.queue-tracks : Rectangle {
-                        property <bool> row-hovered: qrow-ta.has-hover || qf-ta.has-hover;
+                        property <bool> row-hovered: qrow-ta.has-hover || qf-ta.has-hover || qup-ta.has-hover || qdn-ta.has-hover || qrm-ta.has-hover;
+                        property <bool> show-edit: !root.radio-on-air && !track.active && self.row-hovered;
                         property <bool> show-heart: self.row-hovered || track.favorite;
 
                         x: 0;
@@ -1398,7 +1401,7 @@ export component MainWindow inherits Window {
 
                         Text {
                             x: 30px; y: 8px;
-                            width: parent.show-heart ? 174px : 196px;
+                            width: parent.show-edit ? 148px : (parent.show-heart ? 174px : 196px);
                             text: track.title;
                             color: track.active ? Palette.fg-primary : (track.dimmed ? Palette.fg-muted : Palette.fg-secondary);
                             font-size: 11.5px;
@@ -1408,7 +1411,7 @@ export component MainWindow inherits Window {
 
                         // Favorite heart button — before duration; always visible when favorited
                         Rectangle {
-                            x: 208px; y: 6px; width: 20px; height: 20px;
+                            x: parent.show-edit ? 182px : 208px; y: 6px; width: 20px; height: 20px;
                             border-radius: 5px;
                             visible: parent.show-heart;
                             background: qf-ta.has-hover ? Palette.control-active : transparent;
@@ -1425,9 +1428,66 @@ export component MainWindow inherits Window {
                             }
                         }
 
+                        // Hover-only queue reorder & remove actions (non-active, non-radio rows)
+                        Rectangle {
+                            x: 204px; y: 6px; width: 18px; height: 20px;
+                            border-radius: 5px;
+                            visible: parent.show-edit && track.queue-index > 0;
+                            background: qup-ta.has-hover ? Palette.control-active : transparent;
+                            Text {
+                                width: parent.width; height: parent.height;
+                                text: "↑"; color: qup-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
+                                font-size: 10px; font-weight: 600;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            qup-ta := TouchArea {
+                                enabled: parent.visible;
+                                clicked => { root.move-queue-track(track.queue-index, track.queue-index - 1); }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? ("Move \"" + track.title + "\" up") : "";
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            x: 224px; y: 6px; width: 18px; height: 20px;
+                            border-radius: 5px;
+                            visible: parent.show-edit && track.queue-index + 1 < root.queue-total-rows;
+                            background: qdn-ta.has-hover ? Palette.control-active : transparent;
+                            Text {
+                                width: parent.width; height: parent.height;
+                                text: "↓"; color: qdn-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
+                                font-size: 10px; font-weight: 600;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            qdn-ta := TouchArea {
+                                enabled: parent.visible;
+                                clicked => { root.move-queue-track(track.queue-index, track.queue-index + 1); }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? ("Move \"" + track.title + "\" down") : "";
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            x: 244px; y: 6px; width: 20px; height: 20px;
+                            border-radius: 5px;
+                            visible: parent.show-edit;
+                            background: qrm-ta.has-hover ? Palette.control-active : transparent;
+                            IconClose { x: 4px; y: 4px; tint: qrm-ta.has-hover ? Palette.fg-primary : Palette.fg-muted; }
+                            qrm-ta := TouchArea {
+                                enabled: parent.visible;
+                                clicked => { root.remove-queue-track(track.queue-index); }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? ("Remove \"" + track.title + "\" from queue") : "";
+                                }
+                            }
+                        }
+
                         Text {
                             x: 230px;
                             y: 9px; width: 34px;
+                            visible: !parent.show-edit;
                             text: track.duration;
                             color: track.active ? Palette.fg-muted : Palette.fg-dim;
                             font-size: 10px;

@@ -60,4 +60,8 @@ impl DataDirectory {
     pub fn tray_lock_file(&self) -> PathBuf {
         self.root.join("tray.lock")
     }
+
+    pub fn queue_file(&self) -> PathBuf {
+        self.root.join("queue.json")
+    }
 }

@@ -19,6 +19,7 @@ use musicspin_core::ipc::{
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
+use musicspin_core::queue::PersistedQueue;
 use musicspin_core::radio::{RadioFilter, StationsFile, YearRange};
 use musicspin_core::settings::AppSettings;
 use musicspin_core::tray::{launch_tray_for_current_process, spawn_detached};
@@ -95,8 +96,15 @@ enum Command {
     },
     /// Pause playback on the running player
     Pause,
-    /// Resume playback on the running player
-    Resume,
+    /// Resume playback on the running player (or restore saved queue.json if idle)
+    Resume {
+        /// Use silent real-time Null output if starting a background player
+        #[arg(long)]
+        null: bool,
+        /// Do not launch a system tray icon if starting a background player
+        #[arg(long)]
+        no_tray: bool,
+    },
     /// Toggle play/pause on the running player
     Toggle,
     /// Stop playback on the running player
@@ -252,12 +260,24 @@ enum QueueAction {
     Add {
         #[arg(required = true)]
         targets: Vec<String>,
+        /// Insert immediately after the currently playing track ("Play Next")
+        #[arg(long)]
+        next: bool,
         /// Use silent real-time Null output if starting a background player
         #[arg(long)]
         null: bool,
         /// Do not launch a system tray icon if starting a background player
         #[arg(long)]
         no_tray: bool,
+    },
+    /// Remove a 1-based entry from the live queue
+    Remove {
+        position: usize,
+    },
+    /// Move a 1-based queue entry to a new 1-based position
+    Move {
+        from: usize,
+        to: usize,
     },
     /// Stop playback and clear the live queue
     Clear,
@@ -862,7 +882,17 @@ fn run(cli: &Cli) -> Result<()> {
                 print_live_status_text(&data);
             }
         }
-        Command::Resume => {
+        Command::Resume { null, no_tray } => {
+            if IpcClient::probe(&ipc_path).is_none() {
+                let has_saved = PersistedQueue::load(&dir.queue_file())
+                    .ok()
+                    .flatten()
+                    .map(|q| !q.items.is_empty())
+                    .unwrap_or(false);
+                if has_saved {
+                    let _ = ensure_background_player_running(&dir, *null, false, None, *no_tray)?;
+                }
+            }
             let data = send_ipc_or_err(&ipc_path, IpcCommand::Resume)?;
             if cli.json {
                 print_json(&data)?;
@@ -1055,6 +1085,7 @@ fn run(cli: &Cli) -> Result<()> {
             }
             Some(QueueAction::Add {
                 targets,
+                next,
                 null,
                 no_tray,
             }) => {
@@ -1065,6 +1096,44 @@ fn run(cli: &Cli) -> Result<()> {
                     &ipc_path,
                     IpcCommand::QueueAdd {
                         targets: targets.clone(),
+                        play_next: *next,
+                    },
+                )?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_live_status_text(&data);
+                }
+            }
+            Some(QueueAction::Remove { position }) => {
+                if *position == 0 {
+                    return Err(Error::InvalidArgument(
+                        "queue position is 1-based (must be >= 1)".into(),
+                    ));
+                }
+                let data = send_ipc_or_err(
+                    &ipc_path,
+                    IpcCommand::QueueRemove {
+                        index: position - 1,
+                    },
+                )?;
+                if cli.json {
+                    print_json(&data)?;
+                } else {
+                    print_live_status_text(&data);
+                }
+            }
+            Some(QueueAction::Move { from, to }) => {
+                if *from == 0 || *to == 0 {
+                    return Err(Error::InvalidArgument(
+                        "queue positions are 1-based (must be >= 1)".into(),
+                    ));
+                }
+                let data = send_ipc_or_err(
+                    &ipc_path,
+                    IpcCommand::QueueMove {
+                        from: from - 1,
+                        to: to - 1,
                     },
                 )?;
                 if cli.json {
@@ -1498,6 +1567,9 @@ fn run_serve(
     engine.set_exclusive(exclusive || settings.exclusive_mode)?;
     if let Some(dev) = device.or_else(|| settings.output_device.clone()) {
         engine.set_device_name(Some(dev))?;
+    }
+    if let Ok(Some(saved_queue)) = PersistedQueue::load(&dir.queue_file()) {
+        let _ = saved_queue.restore_into_engine(&db, &mut engine, false);
     }
 
     let host = Arc::new(Mutex::new(ServeHost {

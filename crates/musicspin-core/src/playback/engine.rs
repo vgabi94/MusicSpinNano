@@ -736,6 +736,183 @@ impl PlaybackEngine {
         Ok(())
     }
 
+    /// Inserts tracks immediately after the currently active track ("Play Next") without
+    /// interrupting playback. If the queue is empty, loads the tracks paused and ready to play.
+    pub fn insert_tracks_next(&mut self, tracks: Vec<TrackRecord>) -> Result<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let was_empty = self.nav.lock().unwrap().queue.is_empty();
+        if was_empty {
+            return self.load_queue(tracks, 0, false);
+        }
+        let active = self.active_queue_index();
+        let mut nav = self.nav.lock().unwrap();
+        nav.radio = None;
+        let added = tracks.len();
+        let insert_at = active
+            .map(|a| (a + 1).min(nav.queue.len()))
+            .unwrap_or(0);
+
+        for slot in &mut nav.play_order {
+            if *slot >= insert_at {
+                *slot += added;
+            }
+        }
+        nav.queue.splice(insert_at..insert_at, tracks);
+
+        let order_insert_pos = active
+            .and_then(|a| nav.play_order.iter().position(|&idx| idx == a))
+            .map(|p| (p + 1).min(nav.play_order.len()))
+            .unwrap_or(0);
+        let new_indices: Vec<usize> = (insert_at..insert_at + added).collect();
+        nav.play_order
+            .splice(order_insert_pos..order_insert_pos, new_indices);
+        if let Some(a) = active {
+            if let Some(pos) = nav.play_order.iter().position(|&idx| idx == a) {
+                nav.decode_order_pos = pos;
+            }
+        }
+        drop(nav);
+
+        if let Some(cur) = &mut self.current_index {
+            if *cur >= insert_at {
+                *cur += added;
+            }
+        }
+        if let Some(session) = &self.session {
+            let bank = session.shared.active_bank_ref();
+            let cur = bank.active_queue_index.load(Ordering::Acquire);
+            if cur >= insert_at {
+                bank.active_queue_index
+                    .store(cur + added, Ordering::Release);
+            }
+            let mut tl = bank.timeline.lock().unwrap();
+            for b in &mut tl.boundaries {
+                if b.queue_index >= insert_at {
+                    b.queue_index += added;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a non-active entry from the queue by 0-based index without interrupting playback.
+    pub fn remove_queue_index(&mut self, index: usize) -> Result<TrackRecord> {
+        let active = self.active_queue_index();
+        let mut nav = self.nav.lock().unwrap();
+        if index >= nav.queue.len() {
+            return Err(Error::InvalidArgument(format!(
+                "queue index {index} out of range (len {})",
+                nav.queue.len()
+            )));
+        }
+        if active == Some(index) {
+            return Err(Error::InvalidArgument(
+                "cannot remove the currently playing track; skip to another track first".into(),
+            ));
+        }
+
+        let removed = nav.queue.remove(index);
+        nav.play_order.retain(|&i| i != index);
+        for slot in &mut nav.play_order {
+            if *slot > index {
+                *slot -= 1;
+            }
+        }
+        let remapped_active = active.map(|a| if a > index { a - 1 } else { a });
+        if let Some(a) = remapped_active {
+            if let Some(pos) = nav.play_order.iter().position(|&i| i == a) {
+                nav.decode_order_pos = pos;
+            }
+        } else if !nav.play_order.is_empty() {
+            nav.decode_order_pos = nav.decode_order_pos.min(nav.play_order.len() - 1);
+        } else {
+            nav.decode_order_pos = 0;
+        }
+        drop(nav);
+
+        if let Some(cur) = &mut self.current_index {
+            if *cur > index {
+                *cur -= 1;
+            }
+        }
+        if let Some(session) = &self.session {
+            let bank = session.shared.active_bank_ref();
+            let cur = bank.active_queue_index.load(Ordering::Acquire);
+            if cur > index {
+                bank.active_queue_index.store(cur - 1, Ordering::Release);
+            }
+            let mut tl = bank.timeline.lock().unwrap();
+            tl.boundaries.retain(|b| b.queue_index != index);
+            for b in &mut tl.boundaries {
+                if b.queue_index > index {
+                    b.queue_index -= 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Moves a queue entry from 0-based `from` to 0-based `to` without interrupting playback.
+    pub fn move_queue_index(&mut self, from: usize, to: usize) -> Result<()> {
+        let active = self.active_queue_index();
+        let mut nav = self.nav.lock().unwrap();
+        let len = nav.queue.len();
+        if from >= len || to >= len {
+            return Err(Error::InvalidArgument(format!(
+                "queue move indices ({from} -> {to}) out of range (len {len})"
+            )));
+        }
+        if from == to {
+            return Ok(());
+        }
+
+        let item = nav.queue.remove(from);
+        nav.queue.insert(to, item);
+
+        let remap = |idx: usize| -> usize {
+            if idx == from {
+                to
+            } else if from < to && idx > from && idx <= to {
+                idx - 1
+            } else if to < from && idx >= to && idx < from {
+                idx + 1
+            } else {
+                idx
+            }
+        };
+
+        if nav.shuffle {
+            for slot in &mut nav.play_order {
+                *slot = remap(*slot);
+            }
+        } else {
+            nav.play_order = (0..len).collect();
+        }
+        let remapped_active = active.map(remap);
+        if let Some(a) = remapped_active {
+            if let Some(pos) = nav.play_order.iter().position(|&i| i == a) {
+                nav.decode_order_pos = pos;
+            }
+        }
+        drop(nav);
+
+        if let Some(cur) = &mut self.current_index {
+            *cur = remap(*cur);
+        }
+        if let Some(session) = &self.session {
+            let bank = session.shared.active_bank_ref();
+            let cur = bank.active_queue_index.load(Ordering::Acquire);
+            bank.active_queue_index.store(remap(cur), Ordering::Release);
+            let mut tl = bank.timeline.lock().unwrap();
+            for b in &mut tl.boundaries {
+                b.queue_index = remap(b.queue_index);
+            }
+        }
+        Ok(())
+    }
+
     /// Stops playback and clears the entire queue (and any active radio session).
     pub fn clear_queue(&mut self) {
         self.stop();
@@ -2743,5 +2920,71 @@ mod tests {
         }
         assert_eq!(engine.status().underruns, 0);
         assert_eq!(cap.opened_formats().len(), 1);
+    }
+
+    #[test]
+    fn queue_edit_insert_next_remove_and_move_preserve_active_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, sample: i16| {
+            let p = dir.path().join(format!("{name}.wav"));
+            write_pcm16_wav(&p, 1000, 2, &vec![sample; 2000]);
+            make_track_record(name, &p, 1000, 1.0)
+        };
+        let t_a = make("A", 3000);
+        let t_b = make("B", 6000);
+        let t_c = make("C", 9000);
+        let t_d = make("D", 12000);
+
+        let cap = CaptureAudioProvider::new();
+        let mut engine = PlaybackEngine::new(Arc::new(cap));
+        engine.load_queue(vec![t_a.clone(), t_b.clone(), t_c.clone()], 1, true).unwrap();
+        assert_eq!(engine.status().current_index, Some(1));
+        assert_eq!(engine.status().current_track.unwrap().id, "B");
+
+        // 1. Insert D as Play Next -> [A, B, D, C], active remains B at index 1
+        engine.insert_tracks_next(vec![t_d.clone()]).unwrap();
+        let ids: Vec<String> = engine
+            .visible_queue()
+            .into_iter()
+            .map(|(t, _)| t.id)
+            .collect();
+        assert_eq!(ids, vec!["A", "B", "D", "C"]);
+        assert_eq!(engine.status().current_index, Some(1));
+
+        // 2. Removing active track fails cleanly
+        assert!(engine.remove_queue_index(1).is_err());
+        assert!(engine.remove_queue_index(99).is_err());
+
+        // 3. Removing index 0 (before active) shifts active index from 1 -> 0 while keeping B playing
+        let removed = engine.remove_queue_index(0).unwrap();
+        assert_eq!(removed.id, "A");
+        let ids: Vec<String> = engine
+            .visible_queue()
+            .into_iter()
+            .map(|(t, _)| t.id)
+            .collect();
+        assert_eq!(ids, vec!["B", "D", "C"]);
+        assert_eq!(engine.status().current_index, Some(0));
+        assert_eq!(engine.status().current_track.unwrap().id, "B");
+
+        // 4. Move C (index 2) to index 0 -> [C, B, D], active B remaps from 0 -> 1
+        engine.move_queue_index(2, 0).unwrap();
+        let ids: Vec<String> = engine
+            .visible_queue()
+            .into_iter()
+            .map(|(t, _)| t.id)
+            .collect();
+        assert_eq!(ids, vec!["C", "B", "D"]);
+        assert_eq!(engine.status().current_index, Some(1));
+        assert_eq!(engine.status().current_track.unwrap().id, "B");
+
+        // 5. Out-of-bounds move fails cleanly; no-op move succeeds
+        assert!(engine.move_queue_index(0, 10).is_err());
+        engine.move_queue_index(1, 1).unwrap();
+
+        // 6. Next advances to D (index 2)
+        engine.next().unwrap();
+        assert_eq!(engine.status().current_index, Some(2));
+        assert_eq!(engine.status().current_track.unwrap().id, "D");
     }
 }
