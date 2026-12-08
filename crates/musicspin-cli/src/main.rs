@@ -20,6 +20,7 @@ use musicspin_core::media_controls::{apply_media_command, OsMediaControls};
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
+use musicspin_core::playlist_io::{export_playlist_file, import_playlist_file, PlaylistFormat};
 use musicspin_core::queue::PersistedQueue;
 use musicspin_core::radio::{RadioFilter, StationsFile, YearRange};
 use musicspin_core::settings::AppSettings;
@@ -312,7 +313,56 @@ enum LibraryAction {
 #[derive(Subcommand)]
 enum PlaylistAction {
     List,
-    Create { name: String },
+    Show {
+        name: String,
+    },
+    Create {
+        name: String,
+    },
+    Rename {
+        name: String,
+        new_name: String,
+    },
+    Delete {
+        name: String,
+    },
+    Add {
+        name: String,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    Remove {
+        name: String,
+        /// 1-based entry position
+        position: usize,
+    },
+    Move {
+        name: String,
+        /// 1-based source position
+        from: usize,
+        /// 1-based target position
+        to: usize,
+    },
+    Clear {
+        name: String,
+    },
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        replace: bool,
+    },
+    Export {
+        name: String,
+        file: PathBuf,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        relative: bool,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -402,6 +452,8 @@ enum RadioAction {
         #[command(flatten)]
         filter: RadioFilterArgs,
     },
+    /// Delete a saved station from stations.json
+    Delete { name: String },
     /// Start an offline radio station on the running player (starts background player if needed)
     Start {
         #[command(flatten)]
@@ -1328,12 +1380,129 @@ fn run(cli: &Cli) -> Result<()> {
                         }
                     }
                 }
+                PlaylistAction::Show { name } => {
+                    let Some(pl) = db.find_playlist(name)? else {
+                        return Err(Error::NotFound(format!("playlist '{name}' not found")));
+                    };
+                    let tracks = db.list_playlist_tracks(&pl.id)?;
+                    if cli.json {
+                        print_json(&json!({ "playlist": pl, "tracks": tracks }))?;
+                    } else {
+                        println!("{} ({} tracks):", pl.name, tracks.len());
+                        for (i, t) in tracks.iter().enumerate() {
+                            println!("  {}. {} — {}", i + 1, t.artist, t.title);
+                        }
+                    }
+                }
                 PlaylistAction::Create { name } => {
                     let created = db.create_playlist(name)?;
                     if cli.json {
                         print_json(&created)?;
                     } else {
                         println!("Created playlist '{}' [{}]", created.name, created.id);
+                    }
+                }
+                PlaylistAction::Rename { name, new_name } => {
+                    let renamed = db.rename_playlist(name, new_name)?;
+                    if cli.json {
+                        print_json(&renamed)?;
+                    } else {
+                        println!("Renamed playlist to '{}'", renamed.name);
+                    }
+                }
+                PlaylistAction::Delete { name } => {
+                    let deleted = db.delete_playlist(name)?;
+                    if !deleted {
+                        return Err(Error::NotFound(format!("playlist '{name}' not found")));
+                    }
+                    if cli.json {
+                        print_json(&json!({ "deleted": true, "name": name }))?;
+                    } else {
+                        println!("Deleted playlist '{name}'.");
+                    }
+                }
+                PlaylistAction::Add { name, targets } => {
+                    let Some(pl) = db.find_playlist(name)? else {
+                        return Err(Error::NotFound(format!("playlist '{name}' not found")));
+                    };
+                    let resolved = resolve_targets(&db, targets)?;
+                    for t in &resolved {
+                        db.add_track_to_playlist(&pl.id, t)?;
+                    }
+                    if cli.json {
+                        print_json(&json!({ "playlist": pl.name, "added": resolved.len() }))?;
+                    } else {
+                        println!("Added {} track(s) to '{}'.", resolved.len(), pl.name);
+                    }
+                }
+                PlaylistAction::Remove { name, position } => {
+                    if *position == 0 {
+                        return Err(Error::InvalidArgument(
+                            "playlist position is 1-based (must be >= 1)".into(),
+                        ));
+                    }
+                    db.remove_playlist_entry(name, position - 1)?;
+                    if cli.json {
+                        print_json(&json!({ "playlist": name, "removed_position": position }))?;
+                    } else {
+                        println!("Removed entry {position} from '{name}'.");
+                    }
+                }
+                PlaylistAction::Move { name, from, to } => {
+                    if *from == 0 || *to == 0 {
+                        return Err(Error::InvalidArgument(
+                            "playlist positions are 1-based (must be >= 1)".into(),
+                        ));
+                    }
+                    db.move_playlist_entry(name, from - 1, to - 1)?;
+                    if cli.json {
+                        print_json(&json!({ "playlist": name, "from": from, "to": to }))?;
+                    } else {
+                        println!("Moved entry {from} -> {to} in '{name}'.");
+                    }
+                }
+                PlaylistAction::Clear { name } => {
+                    let removed = db.clear_playlist(name)?;
+                    if cli.json {
+                        print_json(&json!({ "playlist": name, "removed": removed }))?;
+                    } else {
+                        println!("Cleared {removed} entry(s) from '{name}'.");
+                    }
+                }
+                PlaylistAction::Import {
+                    file,
+                    name,
+                    replace,
+                } => {
+                    let report = import_playlist_file(&db, file, name.as_deref(), *replace)?;
+                    if cli.json {
+                        print_json(&report)?;
+                    } else {
+                        println!(
+                            "Imported '{}' ({} tracks, {} streams skipped, {} unresolved)",
+                            report.playlist.name,
+                            report.imported_count,
+                            report.streams_skipped,
+                            report.unresolved.len()
+                        );
+                    }
+                }
+                PlaylistAction::Export {
+                    name,
+                    file,
+                    format,
+                    relative,
+                    force,
+                } => {
+                    let fmt = format.as_deref().map(PlaylistFormat::parse).transpose()?;
+                    let report = export_playlist_file(&db, name, file, fmt, *relative, *force)?;
+                    if cli.json {
+                        print_json(&report)?;
+                    } else {
+                        println!(
+                            "Exported '{}' ({} entries) to {}",
+                            report.name, report.entries, report.file
+                        );
                     }
                 }
             }
@@ -1412,6 +1581,18 @@ fn run(cli: &Cli) -> Result<()> {
                     }))?;
                 } else {
                     println!("Saved station '{name}': {}", f.describe());
+                }
+            }
+            RadioAction::Delete { name } => {
+                let mut stations = StationsFile::load(&dir.stations_file())?;
+                if !stations.delete_station(name) {
+                    return Err(Error::NotFound(format!("saved station '{name}' not found")));
+                }
+                stations.save(&dir.stations_file())?;
+                if cli.json {
+                    print_json(&json!({ "deleted": true, "name": name }))?;
+                } else {
+                    println!("Deleted station '{name}'.");
                 }
             }
             RadioAction::Start {

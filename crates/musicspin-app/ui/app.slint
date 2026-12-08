@@ -52,6 +52,17 @@ export struct PlaylistListItem {
     subtitle: string,
 }
 
+export struct FolderListItem {
+    folder-id: string,
+    path: string,
+    track-count: int,
+}
+
+export struct SavedStationItem {
+    name: string,
+    description: string,
+}
+
 export struct OutputDeviceItem {
     label: string,
     selected: bool,
@@ -278,6 +289,10 @@ export component MainWindow inherits Window {
     in-out property <[AlbumListItem]> albums-list: [];
     in-out property <int> albums-total-rows: 0;
     in-out property <length> albums-scroll-y: 0px;
+    in-out property <string> selected-album-id: "";
+    in-out property <string> selected-album-title: "";
+    in-out property <string> selected-album-artist: "";
+    in-out property <[SongListItem]> album-detail-tracks: [];
 
     in-out property <[SongListItem]> songs-list: [];
     in-out property <int> songs-total-rows: 0;
@@ -295,6 +310,12 @@ export component MainWindow inherits Window {
     in-out property <bool> volume-levelling: false;
     in-out property <bool> volume-in-db: false;
     in-out property <bool> watch-library: false;
+    in-out property <bool> tray-icon-enabled: true;
+    in-out property <[FolderListItem]> library-folders: [];
+    in-out property <bool> radio-hires-only: false;
+    in-out property <bool> radio-favorites-only: false;
+    in-out property <string> radio-filter-query: "";
+    in-out property <[SavedStationItem]> saved-stations: [];
     in-out property <bool> eq-enabled: false;
     in-out property <string> eq-preset-label: "Flat";
     in-out property <string> eq-headroom-text: "";
@@ -333,21 +354,31 @@ export component MainWindow inherits Window {
     callback save-queue-as-playlist(string);
     callback play-album(string);
     callback add-album-to-queue(string);
+    callback open-album(string);
+    callback close-album();
     callback play-song(string);
     callback add-song-to-queue(string);
     callback toggle-favorite(string);
     callback play-playlist(string);
     callback add-playlist-to-queue(string);
+    callback delete-playlist(string);
+    callback import-playlist();
+    callback export-playlist(string);
     callback search-changed(string);
     callback filter-changed();
     callback viewport-scrolled(int, float);
     callback end-radio();
+    callback start-custom-radio();
+    callback save-custom-station();
+    callback start-saved-station(string);
+    callback delete-saved-station(string);
     callback select-menu-item(string);
     callback settings-changed();
     callback select-eq-preset(string);
     callback set-eq-band(int, float);
     callback reset-eq();
     callback add-folder();
+    callback remove-folder(string);
     callback rescan-library();
 
     changed dark-theme => {
@@ -1350,7 +1381,114 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.queue-total-rows == 0 : Text {
+                // Offline Radio filter builder & saved stations (when view-mode == 5 and NOT on air)
+                if root.view-mode == 5 && !root.radio-on-air : Rectangle {
+                    x: 8px; y: 6px; width: 279px; height: 248px;
+
+                    // Filter text input (genre / artist / keyword)
+                    Rectangle {
+                        x: 0; y: 0; width: 279px; height: 26px;
+                        border-radius: 6px;
+                        background: Palette.control-well;
+                        border-width: 1px; border-color: Palette.hairline;
+
+                        if root.radio-filter-query == "" : Text {
+                            x: 8px; y: 6px; width: 260px;
+                            text: "Filter by genre, artist, or keyword…";
+                            color: Palette.fg-dim;
+                            font-size: 10.5px;
+                        }
+                        TextInput {
+                            x: 8px; y: 5px; width: 263px; height: 16px;
+                            text <=> root.radio-filter-query;
+                            color: Palette.fg-primary;
+                            font-size: 10.5px;
+                            single-line: true;
+                            accepted => { root.start-custom-radio(); }
+                        }
+                    }
+
+                    // Filter chips + Start / Save actions
+                    Rectangle {
+                        x: 0; y: 32px; width: 54px; height: 22px; border-radius: 6px;
+                        background: root.radio-hires-only ? root.accent.transparentize(0.75) : Palette.control-well;
+                        border-width: 1px; border-color: root.radio-hires-only ? root.accent : Palette.hairline;
+                        Text { text: "Hi-Res"; color: root.radio-hires-only ? root.accent : Palette.fg-secondary; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                        TouchArea { clicked => { root.radio-hires-only = !root.radio-hires-only; } }
+                    }
+                    Rectangle {
+                        x: 60px; y: 32px; width: 64px; height: 22px; border-radius: 6px;
+                        background: root.radio-favorites-only ? root.accent.transparentize(0.75) : Palette.control-well;
+                        border-width: 1px; border-color: root.radio-favorites-only ? root.accent : Palette.hairline;
+                        Text { text: "Favorites"; color: root.radio-favorites-only ? root.accent : Palette.fg-secondary; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                        TouchArea { clicked => { root.radio-favorites-only = !root.radio-favorites-only; } }
+                    }
+                    Rectangle {
+                        x: 132px; y: 32px; width: 64px; height: 22px; border-radius: 6px;
+                        background: Palette.control-well;
+                        border-width: 1px; border-color: Palette.hairline;
+                        Text { text: "Save"; color: Palette.fg-secondary; font-size: 10px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                        TouchArea { clicked => { root.save-custom-station(); } }
+                    }
+                    Rectangle {
+                        x: 202px; y: 32px; width: 77px; height: 22px; border-radius: 6px;
+                        background: root.accent;
+                        Text { text: "Start Radio"; color: #ffffff; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                        TouchArea { clicked => { root.start-custom-radio(); } }
+                    }
+
+                    Text {
+                        x: 2px; y: 64px;
+                        text: "Saved stations";
+                        color: Palette.fg-muted;
+                        font-size: 10px;
+                        font-weight: 600;
+                    }
+
+                    if root.saved-stations.length == 0 : Text {
+                        x: 8px; y: 106px; width: 263px;
+                        text: "No saved stations yet — configure filters above and click Save";
+                        color: Palette.fg-dim;
+                        font-size: 10.5px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    Flickable {
+                        x: 0; y: 82px; width: 279px; height: 162px;
+                        content-height: root.saved-stations.length * 40px;
+
+                        for st[idx] in root.saved-stations : Rectangle {
+                            property <bool> row-hovered: st-ta.has-hover || st-del-ta.has-hover;
+                            x: 0; y: idx * 40px; width: 274px; height: 36px; border-radius: 7px;
+                            background: self.row-hovered ? Palette.control-hover : Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+
+                            st-ta := TouchArea {
+                                clicked => { root.start-saved-station(st.name); }
+                            }
+                            Text {
+                                x: 10px; y: 5px; width: 228px;
+                                text: st.name; color: Palette.fg-primary; font-size: 11px; font-weight: 600; overflow: elide;
+                            }
+                            Text {
+                                x: 10px; y: 20px; width: 228px;
+                                text: st.description; color: Palette.fg-muted; font-size: 9.5px; overflow: elide;
+                            }
+                            Rectangle {
+                                x: 246px; y: 8px; width: 20px; height: 20px; border-radius: 5px;
+                                visible: parent.row-hovered;
+                                background: st-del-ta.has-hover ? Palette.control-active : transparent;
+                                IconTrash { x: 4px; y: 4px; tint: st-del-ta.has-hover ? Palette.fg-primary : Palette.fg-muted; }
+                                st-del-ta := TouchArea {
+                                    clicked => { root.delete-saved-station(st.name); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (root.view-mode == 0 || root.radio-on-air) && root.queue-total-rows == 0 : Text {
                     x: 16px; y: 96px; width: 263px;
                     text: root.search-query != "" ? "No matching tracks in queue" : "Queue is empty";
                     color: Palette.fg-dim;
@@ -1359,6 +1497,7 @@ export component MainWindow inherits Window {
                 }
 
                 queue-flick := Flickable {
+                    visible: root.view-mode == 0 || root.radio-on-air;
                     x: 8px;
                     y: (root.view-mode == 0 && root.save-playlist-open) ? 40px : 6px;
                     width: 274px;
@@ -1540,11 +1679,94 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // ── VIEW 1: ALBUMS (COVER ART ON LEFT + HOVER-ONLY ADD TO QUEUE + GROUP HEADERS) ──
+            // ── VIEW 1: ALBUMS (DRILL-DOWN TRACKLIST + COVER ART + HOVER ADD TO QUEUE) ──
             if root.view-mode == 1 : Rectangle {
                 x: 1px; y: 36px; width: 295px; height: 260px;
 
-                if root.albums-total-rows == 0 : Text {
+                // Album drill-down tracklist
+                if root.selected-album-id != "" : Rectangle {
+                    x: 0; y: 0; width: 295px; height: 260px;
+
+                    Rectangle {
+                        x: 8px; y: 4px; width: 279px; height: 34px;
+                        border-radius: 7px;
+                        background: Palette.control-well;
+                        border-width: 1px; border-color: Palette.hairline;
+
+                        Rectangle {
+                            x: 4px; y: 5px; width: 44px; height: 24px; border-radius: 5px;
+                            background: back-al-ta.has-hover ? Palette.control-hover : transparent;
+                            Text { text: "← Back"; color: Palette.fg-secondary; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            back-al-ta := TouchArea { clicked => { root.close-album(); } }
+                        }
+                        Text {
+                            x: 52px; y: 4px; width: 156px;
+                            text: root.selected-album-title;
+                            color: Palette.fg-primary; font-size: 11px; font-weight: 600; overflow: elide;
+                        }
+                        Text {
+                            x: 52px; y: 18px; width: 156px;
+                            text: root.selected-album-artist;
+                            color: Palette.fg-muted; font-size: 9px; overflow: elide;
+                        }
+                        Rectangle {
+                            x: 212px; y: 6px; width: 38px; height: 22px; border-radius: 5px;
+                            background: root.accent;
+                            Text { text: "Play"; color: #ffffff; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            TouchArea { clicked => { root.play-album(root.selected-album-id); } }
+                        }
+                        Rectangle {
+                            x: 254px; y: 6px; width: 20px; height: 22px; border-radius: 5px;
+                            background: Palette.surface-elevated; border-width: 1px; border-color: Palette.hairline;
+                            IconPlus { x: 4px; y: 5px; tint: Palette.fg-secondary; }
+                            TouchArea { clicked => { root.add-album-to-queue(root.selected-album-id); } }
+                        }
+                    }
+
+                    Flickable {
+                        x: 8px; y: 42px; width: 279px; height: 212px;
+                        content-height: root.album-detail-tracks.length * 36px;
+
+                        for s[idx] in root.album-detail-tracks : Rectangle {
+                            property <bool> row-hovered: ad-ta.has-hover || ada-ta.has-hover || adf-ta.has-hover;
+                            x: 0; y: idx * 36px; width: 272px; height: 34px; border-radius: 7px;
+                            background: s.active ? Palette.row-active : (self.row-hovered ? Palette.control-hover : transparent);
+
+                            ad-ta := TouchArea {
+                                clicked => { root.play-song(s.track-id); }
+                            }
+                            Text {
+                                x: 8px; y: 10px; width: 18px;
+                                text: (idx + 1) + ""; color: s.active ? root.accent : Palette.fg-dim; font-size: 9.5px;
+                            }
+                            Text {
+                                x: 28px; y: 9px; width: parent.row-hovered ? 156px : 196px;
+                                text: s.title; color: s.active ? Palette.fg-primary : Palette.fg-secondary; font-size: 11px; overflow: elide;
+                            }
+                            Rectangle {
+                                x: 188px; y: 7px; width: 20px; height: 20px; border-radius: 5px;
+                                visible: parent.row-hovered;
+                                background: ada-ta.has-hover ? Palette.control-active : Palette.control-hover;
+                                IconPlus { x: 4px; y: 4px; tint: Palette.icon-default; }
+                                ada-ta := TouchArea { clicked => { root.add-song-to-queue(s.track-id); } }
+                            }
+                            Rectangle {
+                                x: 210px; y: 7px; width: 20px; height: 20px; border-radius: 5px;
+                                visible: parent.row-hovered || s.favorite;
+                                background: adf-ta.has-hover ? Palette.control-active : transparent;
+                                if s.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
+                                if !s.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
+                                adf-ta := TouchArea { clicked => { root.toggle-favorite(s.track-id); } }
+                            }
+                            Text {
+                                x: 232px; y: 10px; width: 32px;
+                                text: s.duration; color: Palette.fg-dim; font-size: 9.5px; horizontal-alignment: right;
+                            }
+                        }
+                    }
+                }
+
+                if root.selected-album-id == "" && root.albums-total-rows == 0 : Text {
                     x: 16px; y: 96px; width: 263px;
                     text: (root.search-query != "" || root.filter-mode != 0) ? "No matching albums" : "No albums in library";
                     color: Palette.fg-dim;
@@ -1553,6 +1775,7 @@ export component MainWindow inherits Window {
                 }
 
                 albums-flick := Flickable {
+                    visible: root.selected-album-id == "";
                     x: 8px;
                     y: 6px;
                     width: 274px;
@@ -1587,7 +1810,7 @@ export component MainWindow inherits Window {
 
                         al-ta := TouchArea {
                             enabled: !al.is-header;
-                            clicked => { root.play-album(al.album-id); }
+                            clicked => { root.open-album(al.album-id); }
                             changed has-hover => {
                                 if (!al.is-header) {
                                     root.hover-info-text = (self.has-hover || al-add-ta.has-hover)
@@ -1800,12 +2023,28 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // ── VIEW 3: PLAYLISTS (HOVER-ONLY PLUS) ──
+            // ── VIEW 3: PLAYLISTS (IMPORT + HOVER ADD / EXPORT / DELETE) ──
             if root.view-mode == 3 : Rectangle {
                 x: 1px; y: 36px; width: 295px; height: 260px;
 
+                Rectangle {
+                    x: 8px; y: 4px; width: 279px; height: 24px;
+                    Text {
+                        x: 2px; y: 5px;
+                        text: root.playlists-list.length + " playlist" + (root.playlists-list.length == 1 ? "" : "s");
+                        color: Palette.fg-dim; font-size: 10px;
+                    }
+                    Rectangle {
+                        x: 189px; y: 1px; width: 90px; height: 22px; border-radius: 6px;
+                        background: pl-imp-ta.has-hover ? Palette.control-hover : Palette.control-well;
+                        border-width: 1px; border-color: Palette.hairline;
+                        Text { text: "Import M3U/PLS"; color: Palette.fg-secondary; font-size: 9.5px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                        pl-imp-ta := TouchArea { clicked => { root.import-playlist(); } }
+                    }
+                }
+
                 if root.playlists-list.length == 0 : Text {
-                    x: 16px; y: 96px; width: 263px;
+                    x: 16px; y: 104px; width: 263px;
                     text: root.search-query != "" ? "No matching playlists" : "No saved playlists yet";
                     color: Palette.fg-dim;
                     font-size: 11.5px;
@@ -1814,13 +2053,13 @@ export component MainWindow inherits Window {
 
                 pl-flick := Flickable {
                     x: 8px;
-                    y: 6px;
+                    y: 32px;
                     width: 274px;
-                    height: 246px;
+                    height: 222px;
                     content-height: root.playlists-list.length * 49px;
 
                     for pl[idx] in root.playlists-list : Rectangle {
-                        property <bool> row-hovered: pl-ta.has-hover || pl-add-ta.has-hover;
+                        property <bool> row-hovered: pl-ta.has-hover || pl-add-ta.has-hover || pl-exp-ta.has-hover || pl-del-ta.has-hover;
 
                         x: 0;
                         y: idx * 49px;
@@ -1850,7 +2089,7 @@ export component MainWindow inherits Window {
 
                         Text {
                             x: 50px; y: 8px;
-                            width: parent.row-hovered ? 186px : 214px;
+                            width: parent.row-hovered ? 136px : 214px;
                             text: pl.name;
                             color: Palette.fg-primary;
                             font-size: 11.5px;
@@ -1859,11 +2098,43 @@ export component MainWindow inherits Window {
                         }
                         Text {
                             x: 50px; y: 24px;
-                            width: parent.row-hovered ? 186px : 214px;
+                            width: parent.row-hovered ? 136px : 214px;
                             text: pl.subtitle;
                             color: Palette.fg-muted;
                             font-size: 9.5px;
                             overflow: elide;
+                        }
+
+                        // Export playlist — hover
+                        Rectangle {
+                            x: 192px; y: 12px; width: 22px; height: 22px;
+                            border-radius: 6px;
+                            visible: parent.row-hovered;
+                            background: pl-exp-ta.has-hover ? Palette.control-active : Palette.control-hover;
+                            border-width: 1px; border-color: Palette.hairline;
+                            IconSavePlaylist { x: 4px; y: 4px; tint: pl-exp-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                            pl-exp-ta := TouchArea {
+                                clicked => { root.export-playlist(pl.playlist-id); }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? ("Export \"" + pl.name + "\" to M3U8/PLS") : "";
+                                }
+                            }
+                        }
+
+                        // Delete playlist — hover
+                        Rectangle {
+                            x: 217px; y: 12px; width: 22px; height: 22px;
+                            border-radius: 6px;
+                            visible: parent.row-hovered;
+                            background: pl-del-ta.has-hover ? Palette.control-active : Palette.control-hover;
+                            border-width: 1px; border-color: Palette.hairline;
+                            IconTrash { x: 4px; y: 4px; tint: pl-del-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                            pl-del-ta := TouchArea {
+                                clicked => { root.delete-playlist(pl.playlist-id); }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? ("Delete playlist \"" + pl.name + "\"") : "";
+                                }
+                            }
                         }
 
                         // Add playlist to queue (+) — visible only on hover
@@ -2515,10 +2786,10 @@ export component MainWindow inherits Window {
 
                     // TAB 1: Library
                     if root.settings-tab == 1 : Rectangle {
-                        x: 16px; y: 52px; width: parent.width - 32px; height: 190px;
+                        x: 16px; y: 50px; width: parent.width - 32px; height: 214px;
 
                         Text { x: 0; y: 4px; text: "Music folders"; color: Palette.fg-secondary; font-size: 12px; }
-                        Text { x: 0; y: 24px; width: parent.width - 148px; text: root.folders-summary; color: Palette.fg-muted; font-size: 10.5px; overflow: elide; }
+                        Text { x: 0; y: 22px; width: parent.width - 148px; text: root.folders-summary; color: Palette.fg-muted; font-size: 10px; overflow: elide; }
                         Rectangle {
                             x: parent.width - 140px; y: 2px; width: 72px; height: 24px;
                             border-radius: 6px; background: Palette.control-well;
@@ -2534,12 +2805,48 @@ export component MainWindow inherits Window {
                             TouchArea { clicked => { root.rescan-library(); } }
                         }
 
-                        Rectangle { x: 0; y: 54px; width: parent.width; height: 1px; background: Palette.hairline; }
+                        // Scrollable per-folder list with Remove button
+                        Flickable {
+                            x: 0; y: 40px; width: parent.width; height: 92px;
+                            content-height: root.library-folders.length * 28px;
 
-                        Text { x: 0; y: 68px; text: "Watch folders"; color: Palette.fg-secondary; font-size: 12px; }
+                            for f[idx] in root.library-folders : Rectangle {
+                                x: 0; y: idx * 28px; width: parent.width; height: 25px;
+                                border-radius: 6px;
+                                background: Palette.control-well;
+                                border-width: 1px; border-color: Palette.hairline;
+
+                                Text {
+                                    x: 8px; y: 5px; width: parent.width - 82px;
+                                    text: f.path; color: Palette.fg-secondary; font-size: 10px; overflow: elide;
+                                }
+                                Text {
+                                    x: parent.width - 72px; y: 5px; width: 44px;
+                                    text: f.track-count + ""; color: Palette.fg-dim; font-size: 9.5px; horizontal-alignment: right;
+                                }
+                                Rectangle {
+                                    x: parent.width - 24px; y: 3px; width: 20px; height: 19px; border-radius: 4px;
+                                    background: rm-f-ta.has-hover ? Palette.control-active : transparent;
+                                    IconClose { x: 4px; y: 3.5px; tint: rm-f-ta.has-hover ? Palette.fg-primary : Palette.fg-muted; }
+                                    rm-f-ta := TouchArea { clicked => { root.remove-folder(f.folder-id); } }
+                                }
+                            }
+                        }
+
+                        Rectangle { x: 0; y: 140px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                        Text { x: 0; y: 151px; text: "Watch folders"; color: Palette.fg-secondary; font-size: 12px; }
                         ToggleSwitch {
-                            x: parent.width - 36px; y: 66px;
+                            x: parent.width - 36px; y: 149px;
                             checked <=> root.watch-library;
+                            accent: root.accent;
+                            toggled => { root.settings-changed(); }
+                        }
+
+                        Text { x: 0; y: 185px; text: "System tray icon"; color: Palette.fg-secondary; font-size: 12px; }
+                        ToggleSwitch {
+                            x: parent.width - 36px; y: 183px;
+                            checked <=> root.tray-icon-enabled;
                             accent: root.accent;
                             toggled => { root.settings-changed(); }
                         }

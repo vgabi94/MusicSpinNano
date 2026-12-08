@@ -626,7 +626,7 @@ fn cli_mcp_end_to_end_stdio_session_controls_library_playback_eq_norm_radio_and_
     assert_eq!(ping["result"], json!({}));
 
     let listed = mcp.request("tools/list", json!({}));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 36);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 44);
 
     // 2. Read-only library tools work before any player starts
     let (err, stats) = mcp.call_tool("library_stats", json!({}));
@@ -654,16 +654,47 @@ fn cli_mcp_end_to_end_stdio_session_controls_library_playback_eq_norm_radio_and_
     assert!(!err);
     assert!(devs.is_array());
 
-    // Playlists create + list + show
+    // Playlists create + add + rename + export + import + remove + clear + delete via MCP
     let (err, created_pl) = mcp.call_tool("playlist_create", json!({ "name": "Focus" }));
     assert!(!err);
     assert_eq!(created_pl["name"], "Focus");
+    let (err, added_pl) = mcp.call_tool("playlist_add", json!({ "name": "Focus", "album": "Spaces" }));
+    assert!(!err, "playlist_add failed: {added_pl:?}");
+    assert_eq!(added_pl["added"], 2);
+    let (err, renamed_pl) = mcp.call_tool("playlist_rename", json!({ "name": "Focus", "newName": "Deep Focus" }));
+    assert!(!err);
+    assert_eq!(renamed_pl["name"], "Deep Focus");
     let (err, pls) = mcp.call_tool("playlists", json!({}));
     assert!(!err);
     assert_eq!(pls["total"], 1);
-    let (err, pl_show) = mcp.call_tool("playlist_show", json!({ "name": "focus" }));
+    let (err, pl_show) = mcp.call_tool("playlist_show", json!({ "name": "deep focus" }));
     assert!(!err);
-    assert_eq!(pl_show["playlist"]["name"], "Focus");
+    assert_eq!(pl_show["playlist"]["name"], "Deep Focus");
+    assert_eq!(pl_show["tracks"].as_array().unwrap().len(), 2);
+
+    let export_file = tmp.path().join("deep_focus.m3u8");
+    let (err, exported) = mcp.call_tool(
+        "playlist_export",
+        json!({ "name": "Deep Focus", "file": export_file.to_str().unwrap(), "relative": true }),
+    );
+    assert!(!err, "playlist_export failed: {exported:?}");
+    assert_eq!(exported["entries"], 2);
+
+    let (err, imported) = mcp.call_tool(
+        "playlist_import",
+        json!({ "file": export_file.to_str().unwrap(), "name": "Imported Focus" }),
+    );
+    assert!(!err, "playlist_import failed: {imported:?}");
+    assert_eq!(imported["imported_count"], 2);
+
+    let (err, rm_pl) = mcp.call_tool("playlist_remove", json!({ "name": "Deep Focus", "position": 1 }));
+    assert!(!err, "playlist_remove failed: {rm_pl:?}");
+    let (err, clr_pl) = mcp.call_tool("playlist_clear", json!({ "name": "Deep Focus" }));
+    assert!(!err);
+    assert_eq!(clr_pl["removed"], 1);
+    let (err, del_pl) = mcp.call_tool("playlist_delete", json!({ "name": "Imported Focus" }));
+    assert!(!err);
+    assert_eq!(del_pl["deleted"], true);
 
     // Idle status is not an error; pause without player returns player_not_running
     let (err, st0) = mcp.call_tool("status", json!({}));
@@ -814,6 +845,9 @@ fn cli_mcp_end_to_end_stdio_session_controls_library_playback_eq_norm_radio_and_
     let (err, r_end) = mcp.call_tool("radio_end", json!({}));
     assert!(!err);
     assert_eq!(r_end["playback"]["is_radio"], false);
+    let (err, r_del) = mcp.call_tool("radio_delete", json!({ "name": "HiRes Mix" }));
+    assert!(!err);
+    assert_eq!(r_del["deleted"], true);
 
     // 8. Unhappy tool & JSON-RPC errors recover cleanly without crashing session
     let parse_err = mcp.send_raw("{bad json");

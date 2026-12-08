@@ -214,9 +214,12 @@ impl StationsFile {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
         let body = serde_json::to_string_pretty(self)?;
         std::fs::write(&tmp, body)?;
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -249,6 +252,13 @@ impl StationsFile {
         self.saved
             .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         Ok(())
+    }
+
+    pub fn delete_station(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        let before = self.saved.len();
+        self.saved.retain(|s| !s.name.eq_ignore_ascii_case(trimmed));
+        self.saved.len() != before
     }
 
     pub fn record_recent(&mut self, filter: RadioFilter) {

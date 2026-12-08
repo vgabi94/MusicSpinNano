@@ -6,6 +6,7 @@ pub mod ipc;
 pub mod media_controls;
 pub mod paths;
 pub mod playback;
+pub mod playlist_io;
 pub mod queue;
 pub mod radio;
 pub mod settings;

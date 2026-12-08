@@ -737,6 +737,164 @@ impl LibraryDb {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn find_playlist(&self, id_or_name: &str) -> Result<Option<PlaylistSummary>> {
+        let trimmed = id_or_name.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let all = self.list_playlists()?;
+        Ok(all
+            .into_iter()
+            .find(|p| p.id.eq_ignore_ascii_case(trimmed) || p.name.eq_ignore_ascii_case(trimmed)))
+    }
+
+    pub fn rename_playlist(&self, id_or_name: &str, new_name: &str) -> Result<PlaylistSummary> {
+        let new_trimmed = new_name.trim();
+        if new_trimmed.is_empty() {
+            return Err(Error::InvalidArgument(
+                "new playlist name must not be empty".into(),
+            ));
+        }
+        let Some(existing) = self.find_playlist(id_or_name)? else {
+            return Err(Error::NotFound(format!("playlist '{id_or_name}' not found")));
+        };
+        let new_key = new_trimmed.to_lowercase();
+        let conflict: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM playlists WHERE name_key = ?1 AND id != ?2",
+                params![new_key, existing.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if conflict.is_some() {
+            return Err(Error::InvalidArgument(format!(
+                "playlist '{new_trimmed}' already exists"
+            )));
+        }
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "UPDATE playlists SET name = ?1, name_key = ?2, modified_utc = ?3 WHERE id = ?4",
+            params![new_trimmed, new_key, now, existing.id],
+        )?;
+        Ok(PlaylistSummary {
+            name: new_trimmed.to_string(),
+            ..existing
+        })
+    }
+
+    pub fn delete_playlist(&self, id_or_name: &str) -> Result<bool> {
+        let Some(existing) = self.find_playlist(id_or_name)? else {
+            return Ok(false);
+        };
+        self.conn.execute(
+            "DELETE FROM playlist_entries WHERE playlist_id = ?1",
+            params![existing.id],
+        )?;
+        let rows = self
+            .conn
+            .execute("DELETE FROM playlists WHERE id = ?1", params![existing.id])?;
+        Ok(rows > 0)
+    }
+
+    pub fn clear_playlist(&self, id_or_name: &str) -> Result<usize> {
+        let Some(existing) = self.find_playlist(id_or_name)? else {
+            return Err(Error::NotFound(format!("playlist '{id_or_name}' not found")));
+        };
+        let removed = self.conn.execute(
+            "DELETE FROM playlist_entries WHERE playlist_id = ?1",
+            params![existing.id],
+        )?;
+        self.conn.execute(
+            "UPDATE playlists SET modified_utc = ?1 WHERE id = ?2",
+            params![Utc::now().timestamp(), existing.id],
+        )?;
+        Ok(removed)
+    }
+
+    pub fn remove_playlist_entry(&self, id_or_name: &str, zero_based_index: usize) -> Result<bool> {
+        let Some(existing) = self.find_playlist(id_or_name)? else {
+            return Err(Error::NotFound(format!("playlist '{id_or_name}' not found")));
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT position, track_id, path, title, artist, duration_seconds
+             FROM playlist_entries WHERE playlist_id = ?1 ORDER BY position ASC",
+        )?;
+        let mut entries: Vec<(String, String, String, String, f64)> = stmt
+            .query_map(params![existing.id], |r| {
+                Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if zero_based_index >= entries.len() {
+            return Err(Error::InvalidArgument(format!(
+                "playlist index {zero_based_index} out of range (len {})",
+                entries.len()
+            )));
+        }
+        entries.remove(zero_based_index);
+        self.rewrite_playlist_entries(&existing.id, &entries)?;
+        Ok(true)
+    }
+
+    pub fn move_playlist_entry(
+        &self,
+        id_or_name: &str,
+        from: usize,
+        to: usize,
+    ) -> Result<()> {
+        let Some(existing) = self.find_playlist(id_or_name)? else {
+            return Err(Error::NotFound(format!("playlist '{id_or_name}' not found")));
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT track_id, path, title, artist, duration_seconds
+             FROM playlist_entries WHERE playlist_id = ?1 ORDER BY position ASC",
+        )?;
+        let mut entries: Vec<(String, String, String, String, f64)> = stmt
+            .query_map(params![existing.id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        if from >= entries.len() || to >= entries.len() {
+            return Err(Error::InvalidArgument(format!(
+                "playlist move ({from} -> {to}) out of range (len {})",
+                entries.len()
+            )));
+        }
+        if from == to {
+            return Ok(());
+        }
+        let item = entries.remove(from);
+        entries.insert(to, item);
+        self.rewrite_playlist_entries(&existing.id, &entries)
+    }
+
+    fn rewrite_playlist_entries(
+        &self,
+        playlist_id: &str,
+        entries: &[(String, String, String, String, f64)],
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM playlist_entries WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+        for (pos, (track_id, path, title, artist, dur)) in entries.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO playlist_entries (playlist_id, position, track_id, path, title, artist, duration_seconds)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![playlist_id, pos as i64, track_id, path, title, artist, dur],
+            )?;
+        }
+        self.conn.execute(
+            "UPDATE playlists SET modified_utc = ?1 WHERE id = ?2",
+            params![Utc::now().timestamp(), playlist_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_playlist_tracks(&self, playlist_id: &str) -> Result<Vec<TrackRecord>> {
         let qualified: String = TRACK_COLUMNS
             .split(',')

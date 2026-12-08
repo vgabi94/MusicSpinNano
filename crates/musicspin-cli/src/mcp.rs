@@ -9,6 +9,7 @@ use musicspin_core::ipc::{
     parse_volume_arg, resolve_targets, EqIpcAction, IpcClient, IpcCommand,
 };
 use musicspin_core::paths::DataDirectory;
+use musicspin_core::playlist_io::{export_playlist_file, import_playlist_file, PlaylistFormat};
 use musicspin_core::queue::PersistedQueue;
 use musicspin_core::radio::{RadioFilter, StationsFile, YearRange};
 use musicspin_core::settings::AppSettings;
@@ -945,6 +946,18 @@ fn dispatch_tool(options: &McpOptions, name: &str, args: &Value) -> ToolResult {
                 "description": filter.describe()
             }))
         }
+        "radio_delete" => {
+            let station_name = req_str(args, "name")?.trim().to_string();
+            let mut stations =
+                StationsFile::load(&options.data_dir.stations_file()).map_err(map_core_err)?;
+            if !stations.delete_station(&station_name) {
+                return Err(("not_found", format!("saved station '{station_name}' not found")));
+            }
+            stations
+                .save(&options.data_dir.stations_file())
+                .map_err(map_core_err)?;
+            Ok(json!({ "deleted": true, "name": station_name }))
+        }
         "library_stats" => {
             let stats = db.stats().map_err(map_core_err)?;
             let settings =
@@ -1180,6 +1193,69 @@ fn dispatch_tool(options: &McpOptions, name: &str, args: &Value) -> ToolResult {
             let created = db.create_playlist(pl_name).map_err(map_core_err)?;
             serde_json::to_value(created).map_err(|e| ("json_error", e.to_string()))
         }
+        "playlist_rename" => {
+            let pl_name = req_str(args, "name")?;
+            let new_name = req_str(args, "newName")?;
+            let renamed = db.rename_playlist(pl_name, new_name).map_err(map_core_err)?;
+            serde_json::to_value(renamed).map_err(|e| ("json_error", e.to_string()))
+        }
+        "playlist_delete" => {
+            let pl_name = req_str(args, "name")?;
+            let deleted = db.delete_playlist(pl_name).map_err(map_core_err)?;
+            if !deleted {
+                return Err(("not_found", format!("playlist '{pl_name}' not found")));
+            }
+            Ok(json!({ "deleted": true, "name": pl_name }))
+        }
+        "playlist_add" => {
+            let pl_name = req_str(args, "name")?;
+            let Some(pl) = db.find_playlist(pl_name).map_err(map_core_err)? else {
+                return Err(("not_found", format!("playlist '{pl_name}' not found")));
+            };
+            let targets = resolve_source_targets(&db, args, false)?;
+            let tracks = resolve_targets(&db, &targets).map_err(map_core_err)?;
+            for t in &tracks {
+                db.add_track_to_playlist(&pl.id, t).map_err(map_core_err)?;
+            }
+            Ok(json!({ "playlist": pl.name, "added": tracks.len() }))
+        }
+        "playlist_remove" => {
+            let pl_name = req_str(args, "name")?;
+            let pos = opt_usize(args, "position")?
+                .ok_or_else(|| ("usage", "required 1-based 'position' is missing".into()))?;
+            if pos == 0 {
+                return Err(("usage", "position is 1-based and must be >= 1".into()));
+            }
+            db.remove_playlist_entry(pl_name, pos - 1)
+                .map_err(map_core_err)?;
+            Ok(json!({ "playlist": pl_name, "removed_position": pos }))
+        }
+        "playlist_clear" => {
+            let pl_name = req_str(args, "name")?;
+            let removed = db.clear_playlist(pl_name).map_err(map_core_err)?;
+            Ok(json!({ "playlist": pl_name, "removed": removed }))
+        }
+        "playlist_import" => {
+            let file = PathBuf::from(req_str(args, "file")?);
+            let name = opt_str(args, "name")?;
+            let replace = opt_bool(args, "replace")?.unwrap_or(false);
+            let report =
+                import_playlist_file(&db, &file, name, replace).map_err(map_core_err)?;
+            serde_json::to_value(report).map_err(|e| ("json_error", e.to_string()))
+        }
+        "playlist_export" => {
+            let pl_name = req_str(args, "name")?;
+            let file = PathBuf::from(req_str(args, "file")?);
+            let fmt = opt_str(args, "format")?
+                .map(PlaylistFormat::parse)
+                .transpose()
+                .map_err(map_core_err)?;
+            let relative = opt_bool(args, "relative")?.unwrap_or(false);
+            let force = opt_bool(args, "overwrite")?.unwrap_or(false);
+            let report = export_playlist_file(&db, pl_name, &file, fmt, relative, force)
+                .map_err(map_core_err)?;
+            serde_json::to_value(report).map_err(|e| ("json_error", e.to_string()))
+        }
         "devices" => {
             let devs = SystemAudioProvider.list_devices().map_err(map_core_err)?;
             serde_json::to_value(devs).map_err(|e| ("json_error", e.to_string()))
@@ -1237,6 +1313,7 @@ fn is_known_tool(name: &str) -> bool {
             | "radio_end"
             | "radio_stations"
             | "radio_save"
+            | "radio_delete"
             | "library_stats"
             | "search"
             | "tracks"
@@ -1247,6 +1324,13 @@ fn is_known_tool(name: &str) -> bool {
             | "playlists"
             | "playlist_show"
             | "playlist_create"
+            | "playlist_rename"
+            | "playlist_delete"
+            | "playlist_add"
+            | "playlist_remove"
+            | "playlist_clear"
+            | "playlist_import"
+            | "playlist_export"
             | "devices"
     )
 }
@@ -1261,6 +1345,11 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         "search": { "type": "string", "description": "Match library tracks containing all words." },
         "favorites": { "type": "boolean", "description": "Play/queue favorite tracks." }
     });
+
+    let mut playlist_add_props = source_props.clone();
+    if let Some(map) = playlist_add_props.as_object_mut() {
+        map.insert("name".into(), json!({ "type": "string", "description": "Playlist name or ID." }));
+    }
 
     let mut queue_add_props = source_props.clone();
     if let Some(map) = queue_add_props.as_object_mut() {
@@ -1326,6 +1415,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         tool_def("radio_end", "End the active radio station while keeping the current track playing.", json!({}), &[], false),
         tool_def("radio_stations", "List saved and recent radio stations.", json!({}), &[], true),
         tool_def("radio_save", "Save a named radio station into stations.json.", radio_save_props, &["name"], false),
+        tool_def("radio_delete", "Delete a saved radio station by name.", json!({ "name": { "type": "string" } }), &["name"], false),
         tool_def("library_stats", "Show library totals (folders, tracks, albums, playlists, favorites) and settings.", json!({}), &[], true),
         tool_def("search", "Search library albums and tracks by text (case-insensitive multi-word).", json!({ "text": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 200 } }), &["text"], true),
         tool_def("tracks", "List library tracks with optional artist, album, search, hiresOnly, favorites, offset, and limit filters.", json!({ "artist": { "type": "string" }, "album": { "type": "string" }, "search": { "type": "string" }, "hiresOnly": { "type": "boolean" }, "favorites": { "type": "boolean" }, "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &[], true),
@@ -1336,6 +1426,13 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         tool_def("playlists", "List saved playlists.", json!({}), &[], true),
         tool_def("playlist_show", "Show tracks inside a saved playlist by name or ID.", json!({ "name": { "type": "string" } }), &["name"], true),
         tool_def("playlist_create", "Create a new empty playlist.", json!({ "name": { "type": "string" } }), &["name"], false),
+        tool_def("playlist_rename", "Rename an existing playlist.", json!({ "name": { "type": "string" }, "newName": { "type": "string" } }), &["name", "newName"], false),
+        tool_def("playlist_delete", "Delete a saved playlist (music files are untouched).", json!({ "name": { "type": "string" } }), &["name"], false),
+        tool_def("playlist_add", "Add tracks (by targets/files, album, artist, search, or favorites) to a playlist.", playlist_add_props, &["name"], false),
+        tool_def("playlist_remove", "Remove a 1-based entry from a playlist.", json!({ "name": { "type": "string" }, "position": { "type": "integer", "minimum": 1 } }), &["name", "position"], false),
+        tool_def("playlist_clear", "Remove all entries from a playlist while keeping it.", json!({ "name": { "type": "string" } }), &["name"], false),
+        tool_def("playlist_import", "Import an M3U, M3U8, or PLS file as a saved playlist.", json!({ "file": { "type": "string" }, "name": { "type": "string" }, "replace": { "type": "boolean" } }), &["file"], false),
+        tool_def("playlist_export", "Export a saved playlist to M3U8, M3U, or PLS.", json!({ "name": { "type": "string" }, "file": { "type": "string" }, "format": { "type": "string", "enum": ["m3u8", "m3u", "pls"] }, "relative": { "type": "boolean" }, "overwrite": { "type": "boolean" } }), &["name", "file"], false),
         tool_def("devices", "List available audio output devices.", json!({}), &[], true),
     ]
 }
@@ -1397,10 +1494,10 @@ mod tests {
         assert_eq!(ping["id"], "p1");
         assert_eq!(ping["result"], json!({}));
 
-        // 4. tools/list returns all 36 well-formed schemas and every listed tool is recognized
+        // 4. tools/list returns all 44 well-formed schemas and every listed tool is recognized
         let list = handle_mcp_line(&opts, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 36);
+        assert_eq!(tools.len(), 44);
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(is_known_tool(name), "listed tool '{name}' not in is_known_tool");

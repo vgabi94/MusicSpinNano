@@ -24,8 +24,9 @@ use musicspin_core::media_controls::{apply_media_command, MediaCommand, OsMediaC
 use musicspin_core::paths::DataDirectory;
 use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
+use musicspin_core::playlist_io::{export_playlist_file, import_playlist_file};
 use musicspin_core::queue::PersistedQueue;
-use musicspin_core::radio::RadioFilter;
+use musicspin_core::radio::{RadioFilter, StationsFile};
 use musicspin_core::settings::AppSettings;
 use musicspin_core::tray::{format_tray_tooltip, is_no_tray_env, TrayLock, APP_TRAY_NAME, TRAY_ARG};
 use musicspin_core::watcher::{LibraryWatcher, DEFAULT_WATCH_DEBOUNCE};
@@ -104,6 +105,7 @@ struct UiState {
     last_tray_playing: bool,
     library_db_path: PathBuf,
     queue_path: PathBuf,
+    stations_path: PathBuf,
     covers_dir: PathBuf,
     output_devices: Vec<Option<String>>,
     default_device_name: String,
@@ -396,6 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_tray_playing: false,
         library_db_path: data_dir.library_db(),
         queue_path: data_dir.queue_file(),
+        stations_path: data_dir.stations_file(),
         covers_dir: data_dir.covers_dir(),
         output_devices,
         default_device_name,
@@ -1118,6 +1121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut st = ui_state.borrow_mut();
             let _ = st.engine.load_queue(tracks, 0, true);
+            save_persisted_queue(&mut st);
             sync_playback_to_ui(&win, &mut st);
             refresh_active_view(&win, &mut st);
         });
@@ -1133,8 +1137,100 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut st = ui_state.borrow_mut();
             let _ = st.engine.append_tracks(tracks);
+            save_persisted_queue(&mut st);
             sync_playback_to_ui(&win, &mut st);
             refresh_active_view(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_delete_playlist(move |playlist_id| {
+            let Some(win) = weak.upgrade() else { return };
+            if db.borrow().delete_playlist(playlist_id.as_str()).unwrap_or(false) {
+                let mut st = ui_state.borrow_mut();
+                refresh_library_cache(&win, &db.borrow(), &mut st);
+                refresh_active_view(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_import_playlist(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(file) = rfd::FileDialog::new()
+                .add_filter("Playlists", &["m3u8", "m3u", "pls"])
+                .pick_file()
+            else {
+                return;
+            };
+            if import_playlist_file(&db.borrow(), &file, None, true).is_ok() {
+                let mut st = ui_state.borrow_mut();
+                refresh_library_cache(&win, &db.borrow(), &mut st);
+                refresh_active_view(&win, &mut st);
+            }
+        });
+    }
+    {
+        let db = Rc::clone(&db);
+        window.on_export_playlist(move |playlist_id| {
+            let Ok(Some(pl)) = db.borrow().find_playlist(playlist_id.as_str()) else {
+                return;
+            };
+            let Some(dest) = rfd::FileDialog::new()
+                .set_file_name(format!("{}.m3u8", pl.name))
+                .add_filter("M3U8 Playlist", &["m3u8"])
+                .add_filter("PLS Playlist", &["pls"])
+                .save_file()
+            else {
+                return;
+            };
+            let _ = export_playlist_file(&db.borrow(), &pl.id, &dest, None, false, true);
+        });
+    }
+
+    // Album drill-down callbacks
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_open_album(move |album_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let st = ui_state.borrow();
+            let Some(album) = st.all_albums.iter().find(|a| a.album_id == album_id.as_str()) else {
+                return;
+            };
+            let tracks = db.borrow().list_album_tracks(&album.album_id).unwrap_or_default();
+            let active_id = st.last_track_id.as_deref();
+            let items: Vec<SongListItem> = tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| SongListItem {
+                    row_index: i as i32,
+                    track_id: SharedString::from(t.id.as_str()),
+                    title: SharedString::from(t.title.as_str()),
+                    subtitle: SharedString::from(t.artist.as_str()),
+                    duration: SharedString::from(format_duration(t.duration_seconds)),
+                    active: active_id == Some(t.id.as_str()),
+                    favorite: st.favorite_ids.contains(&t.id),
+                    is_header: false,
+                })
+                .collect();
+            win.set_selected_album_id(SharedString::from(album.album_id.as_str()));
+            win.set_selected_album_title(SharedString::from(album.title.as_str()));
+            win.set_selected_album_artist(SharedString::from(album.album_artist.as_str()));
+            win.set_album_detail_tracks(ModelRc::new(VecModel::from(items)));
+        });
+    }
+    {
+        let weak = window.as_weak();
+        window.on_close_album(move || {
+            if let Some(win) = weak.upgrade() {
+                win.set_selected_album_id(SharedString::new());
+            }
         });
     }
 
@@ -1147,10 +1243,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             win.set_radio_on_air(false);
             let mut st = ui_state.borrow_mut();
             st.engine.end_radio();
-            st.view_mode = 0;
-            win.set_view_mode(0);
+            save_persisted_queue(&mut st);
+            sync_saved_stations_to_ui(&win, &st.stations_path);
             sync_playback_to_ui(&win, &mut st);
             refresh_active_view(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_start_custom_radio(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let filter = build_radio_filter_from_ui(&win);
+            let pool = db.borrow().radio_pool(&filter).unwrap_or_default();
+            if pool.is_empty() {
+                return;
+            }
+            let favs = db.borrow().list_favorite_ids().unwrap_or_default();
+            let mut st = ui_state.borrow_mut();
+            if st.engine.start_radio(pool, filter.clone(), favs, true).is_ok() {
+                if let Ok(mut stations) = StationsFile::load(&st.stations_path) {
+                    stations.record_recent(filter);
+                    let _ = stations.save(&st.stations_path);
+                }
+                st.last_track_id = None;
+                sync_playback_to_ui(&win, &mut st);
+                refresh_active_view(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_save_custom_station(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let filter = build_radio_filter_from_ui(&win);
+            let name = {
+                let raw = win.get_radio_filter_query().to_string();
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    trimmed.to_string()
+                } else {
+                    filter.describe()
+                }
+            };
+            let st = ui_state.borrow();
+            if let Ok(mut stations) = StationsFile::load(&st.stations_path) {
+                if stations.save_station(name, filter, true).is_ok() {
+                    let _ = stations.save(&st.stations_path);
+                    sync_saved_stations_to_ui(&win, &st.stations_path);
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_start_saved_station(move |station_name| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let Ok(stations) = StationsFile::load(&st.stations_path) else {
+                return;
+            };
+            let Some(found) = stations
+                .saved
+                .into_iter()
+                .find(|s| s.name.eq_ignore_ascii_case(station_name.as_str()))
+            else {
+                return;
+            };
+            let pool = db.borrow().radio_pool(&found.filter).unwrap_or_default();
+            if pool.is_empty() {
+                return;
+            }
+            let favs = db.borrow().list_favorite_ids().unwrap_or_default();
+            if st.engine.start_radio(pool, found.filter, favs, true).is_ok() {
+                st.last_track_id = None;
+                sync_playback_to_ui(&win, &mut st);
+                refresh_active_view(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_delete_saved_station(move |station_name| {
+            let Some(win) = weak.upgrade() else { return };
+            let st = ui_state.borrow();
+            if let Ok(mut stations) = StationsFile::load(&st.stations_path) {
+                if stations.delete_station(station_name.as_str()) {
+                    let _ = stations.save(&st.stations_path);
+                    sync_saved_stations_to_ui(&win, &st.stations_path);
+                }
+            }
         });
     }
 
@@ -1208,6 +1395,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         window.on_add_folder(move || {
             if let Some(win) = weak.upgrade() {
                 pick_and_scan_folder(&win, &db.borrow(), &mut ui_state.borrow_mut());
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_remove_folder(move |folder_id| {
+            let Some(win) = weak.upgrade() else { return };
+            if db.borrow().remove_folder(folder_id.as_str()).unwrap_or(false) {
+                let mut st = ui_state.borrow_mut();
+                st.thumb_cache.clear();
+                st.thumb_pending.clear();
+                refresh_library_cache(&win, &db.borrow(), &mut st);
+                refresh_active_view(&win, &mut st);
             }
         });
     }
@@ -1279,11 +1481,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.normalization = if win.get_volume_levelling() { "auto" } else { "off" }.to_string();
             s.volume_in_decibels = win.get_volume_in_db();
             s.watch_library = win.get_watch_library();
+            s.tray_icon = win.get_tray_icon_enabled();
             s.equalizer_enabled = win.get_eq_enabled();
             let norm = NormalizationSettings::from_app_settings(&s);
             let _ = s.save(&path);
 
             let mut st = ui_state.borrow_mut();
+            if let Some(t) = &st.tray {
+                if s.tray_icon {
+                    let _ = t.show();
+                } else {
+                    let _ = t.hide();
+                }
+            }
             if st.volume_in_db != s.volume_in_decibels {
                 st.volume_in_db = s.volume_in_decibels;
                 st.volume_pct = round_for_unit(st.volume_pct, st.volume_in_db);
@@ -1480,26 +1690,44 @@ fn drain_ipc_requests(
     }
 }
 
-fn switch_view_mode(win: &MainWindow, db: &LibraryDb, state: &mut UiState, mode: i32) {
+fn switch_view_mode(win: &MainWindow, _db: &LibraryDb, state: &mut UiState, mode: i32) {
     state.view_mode = mode;
     win.set_view_mode(mode);
-
-    if mode == 5 && !state.engine.status().is_radio {
-        let pool = db.radio_pool(&RadioFilter::default()).unwrap_or_default();
-        if !pool.is_empty() {
-            let favs = db.list_favorite_ids().unwrap_or_default();
-            if state
-                .engine
-                .start_radio(pool, RadioFilter::default(), favs, true)
-                .is_ok()
-            {
-                state.last_track_id = None;
-                sync_playback_to_ui(win, state);
-            }
-        }
+    if mode != 1 {
+        win.set_selected_album_id(SharedString::new());
     }
-
+    if mode == 5 {
+        sync_saved_stations_to_ui(win, &state.stations_path);
+    }
     refresh_active_view(win, state);
+}
+
+fn build_radio_filter_from_ui(win: &MainWindow) -> RadioFilter {
+    let raw = win.get_radio_filter_query().to_string();
+    let trimmed = raw.trim();
+    RadioFilter {
+        searches: if trimmed.is_empty() {
+            None
+        } else {
+            Some(vec![trimmed.to_string()])
+        },
+        hi_res: win.get_radio_hires_only(),
+        favorites: win.get_radio_favorites_only(),
+        ..Default::default()
+    }
+}
+
+fn sync_saved_stations_to_ui(win: &MainWindow, stations_path: &Path) {
+    let items: Vec<SavedStationItem> = StationsFile::load(stations_path)
+        .unwrap_or_default()
+        .saved
+        .into_iter()
+        .map(|s| SavedStationItem {
+            name: SharedString::from(s.name),
+            description: SharedString::from(s.filter.describe()),
+        })
+        .collect();
+    win.set_saved_stations(ModelRc::new(VecModel::from(items)));
 }
 
 fn pick_and_scan_folder(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
@@ -1532,6 +1760,7 @@ fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
     win.set_volume_levelling(!s.normalization.eq_ignore_ascii_case("off"));
     win.set_volume_in_db(s.volume_in_decibels);
     win.set_watch_library(s.watch_library);
+    win.set_tray_icon_enabled(s.tray_icon);
     win.set_eq_enabled(s.equalizer_enabled);
     win.set_spin_scale((s.spin_scale.round() as i32).clamp(10, 100));
     let speed_idx = if (s.record_speed_rpm - 45.0).abs() < 1.0 {
@@ -1745,6 +1974,16 @@ fn refresh_library_cache(win: &MainWindow, db: &LibraryDb, state: &mut UiState) 
         format!("{} folders", folders.len())
     };
     win.set_folders_summary(SharedString::from(summary));
+    let folder_items: Vec<FolderListItem> = folders
+        .iter()
+        .map(|f| FolderListItem {
+            folder_id: SharedString::from(f.id.as_str()),
+            path: SharedString::from(f.path.as_str()),
+            track_count: f.track_count as i32,
+        })
+        .collect();
+    win.set_library_folders(ModelRc::new(VecModel::from(folder_items)));
+    sync_saved_stations_to_ui(win, &state.stations_path);
 
     state.all_tracks = db.list_tracks(50_000).unwrap_or_default();
     state.all_albums = db.list_albums().unwrap_or_default();
