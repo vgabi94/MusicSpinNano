@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeMap;
+
 use crate::audio::PcmFormat;
 use crate::settings::AppSettings;
+use crate::{Error, Result};
 
 pub const BAND_COUNT: usize = 10;
 pub const BANDS_HZ: [f64; BAND_COUNT] = [
@@ -103,6 +106,86 @@ pub fn matching_builtin_preset(gains: &[f64; BAND_COUNT]) -> Option<&'static Equ
     })
 }
 
+/// Looks up a built-in OR user-saved preset by name (case/space/dash insensitive).
+pub fn find_any_preset(
+    settings: &AppSettings,
+    name: &str,
+) -> Option<(String, [f64; BAND_COUNT])> {
+    if let Some(p) = find_builtin_preset(name) {
+        return Some((p.id.to_string(), p.gains));
+    }
+    let key = normalize_preset_name(name);
+    if key.is_empty() {
+        return None;
+    }
+    let map = settings.equalizer_presets.as_ref()?;
+    for (k, v) in map {
+        if normalize_preset_name(k) == key && v.len() == BAND_COUNT {
+            let mut arr = [0.0; BAND_COUNT];
+            for (i, &g) in v.iter().enumerate() {
+                arr[i] = if g.is_finite() {
+                    g.clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+                } else {
+                    0.0
+                };
+            }
+            return Some((key, arr));
+        }
+    }
+    None
+}
+
+/// Saves or updates a custom user EQ preset in `AppSettings`. Built-in preset names are rejected.
+pub fn save_user_preset(
+    settings: &mut AppSettings,
+    name: &str,
+    gains: &[f64; BAND_COUNT],
+) -> Result<String> {
+    let key = normalize_preset_name(name);
+    if key.is_empty() {
+        return Err(Error::InvalidArgument("preset name cannot be empty".into()));
+    }
+    if find_builtin_preset(&key).is_some() {
+        return Err(Error::InvalidArgument(format!(
+            "cannot overwrite built-in preset '{key}'"
+        )));
+    }
+    let clamped: Vec<f64> = gains
+        .iter()
+        .map(|&g| {
+            if g.is_finite() {
+                g.clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let map = settings
+        .equalizer_presets
+        .get_or_insert_with(BTreeMap::new);
+    map.insert(key.clone(), clamped);
+    Ok(key)
+}
+
+/// Deletes a custom user EQ preset from `AppSettings`.
+pub fn delete_user_preset(settings: &mut AppSettings, name: &str) -> Result<bool> {
+    let key = normalize_preset_name(name);
+    if key.is_empty() {
+        return Err(Error::InvalidArgument("preset name cannot be empty".into()));
+    }
+    if find_builtin_preset(&key).is_some() {
+        return Err(Error::InvalidArgument(format!(
+            "cannot delete built-in preset '{key}'"
+        )));
+    }
+    let Some(map) = settings.equalizer_presets.as_mut() else {
+        return Ok(false);
+    };
+    let before = map.len();
+    map.retain(|k, _| normalize_preset_name(k) != key);
+    Ok(map.len() != before)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EqualizerSettings {
     pub enabled: bool,
@@ -136,8 +219,8 @@ impl EqualizerSettings {
                 }
             }
         } else if let Some(preset_name) = &s.equalizer_preset {
-            if let Some(p) = find_builtin_preset(preset_name) {
-                gains = p.gains;
+            if let Some((_, preset_gains)) = find_any_preset(s, preset_name) {
+                gains = preset_gains;
             }
         }
         let preamp_db = if s.equalizer_preamp_db.is_finite() {
@@ -783,6 +866,19 @@ mod tests {
         .clamped();
         assert_eq!(dirty.gains[0], 0.0);
         assert_eq!(dirty.gains[1], 0.0);
+
+        // User presets save, lookup, reject built-in names, and delete cleanly
+        let mut user_app = AppSettings::default();
+        let custom_gains = [4.0, 2.0, 0.0, -1.0, 0.0, 1.5, 2.5, 3.0, 1.0, 0.0];
+        let saved_key = save_user_preset(&mut user_app, "My Headphones", &custom_gains).unwrap();
+        assert_eq!(saved_key, "my-headphones");
+        let (found_name, found_gains) = find_any_preset(&user_app, "my headphones").unwrap();
+        assert_eq!(found_name, "my-headphones");
+        assert_eq!(found_gains, custom_gains);
+        assert!(save_user_preset(&mut user_app, "rock", &custom_gains).is_err());
+        assert!(delete_user_preset(&mut user_app, "rock").is_err());
+        assert!(delete_user_preset(&mut user_app, "My Headphones").unwrap());
+        assert!(find_any_preset(&user_app, "my-headphones").is_none());
         assert_eq!(dirty.gains[2], MIN_GAIN_DB);
         assert_eq!(dirty.gains[3], MAX_GAIN_DB);
         assert_eq!(dirty.preamp_db, 0.0);

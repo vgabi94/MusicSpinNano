@@ -11,6 +11,7 @@ use musicspin_core::audio::equalizer::{
     find_builtin_preset, matching_builtin_preset, EqualizerSettings, BAND_COUNT, BAND_LABELS,
     BUILTIN_PRESETS,
 };
+use musicspin_core::audio::loudness::measure_file_loudness;
 use musicspin_core::audio::normalization::NormalizationSettings;
 use musicspin_core::audio::output::{AudioOutputProvider, SystemAudioProvider};
 use musicspin_core::audio::TrackFormat;
@@ -96,6 +97,7 @@ struct UiState {
     watch_enabled: bool,
     watcher: LibraryWatcher,
     bg_rescan_rx: Option<mpsc::Receiver<()>>,
+    bg_loudness_running: bool,
     ipc_rx: Option<mpsc::Receiver<PendingIpcCall>>,
     media_controls: Option<OsMediaControls>,
     media_rx: Option<mpsc::Receiver<MediaCommand>>,
@@ -389,6 +391,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         watch_enabled: initial_watch,
         watcher: LibraryWatcher::new(DEFAULT_WATCH_DEBOUNCE),
         bg_rescan_rx: None,
+        bg_loudness_running: false,
         ipc_rx,
         media_controls,
         media_rx,
@@ -1506,6 +1509,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sync_eq_to_ui(&win, &eq);
             }
             st.engine.set_normalization(norm);
+            if !s.normalization.eq_ignore_ascii_case("off") {
+                spawn_background_loudness_pass(&mut st);
+            }
             if st.watch_enabled != s.watch_library {
                 st.watch_enabled = s.watch_library;
                 sync_watcher_folders(&db.borrow(), &mut st);
@@ -1584,6 +1590,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn save_persisted_queue(state: &mut UiState) {
     let path = state.queue_path.clone();
     let _ = PersistedQueue::from_engine(&mut state.engine).save(&path);
+}
+
+fn spawn_background_loudness_pass(state: &mut UiState) {
+    if state.bg_loudness_running {
+        return;
+    }
+    state.bg_loudness_running = true;
+    let db_path = state.library_db_path.clone();
+    let _ = thread::Builder::new()
+        .name("musicspin-r128".into())
+        .spawn(move || {
+            if let Ok(bg_db) = LibraryDb::open(&db_path) {
+                if let Ok(tracks) = bg_db.list_unmeasured_tracks(250) {
+                    for t in tracks {
+                        if let Ok(res) = measure_file_loudness(Path::new(&t.path)) {
+                            let _ = bg_db.update_track_replaygain(
+                                &t.id,
+                                res.track_gain_db,
+                                res.track_peak,
+                            );
+                        }
+                    }
+                }
+            }
+        });
 }
 
 fn drain_media_commands(

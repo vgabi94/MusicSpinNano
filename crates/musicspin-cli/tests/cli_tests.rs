@@ -1015,3 +1015,197 @@ fn cli_queue_persistence_and_editing_roundtrip_across_restarts() {
     }
     assert!(!data_dir.join("ipc.json").exists());
 }
+
+fn write_sine_wav(path: &Path, sample_rate: u32, freq_hz: f32, amplitude: f32, duration_secs: f32) {
+    let channels: u16 = 2;
+    let bits: u16 = 16;
+    let frames = (sample_rate as f32 * duration_secs) as u32;
+    let bps = (bits / 8) as u32;
+    let data_size = frames * channels as u32 * bps;
+    let mut buf = Vec::with_capacity((44 + data_size) as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_size).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(sample_rate * channels as u32 * bps).to_le_bytes());
+    buf.extend_from_slice(&(channels * (bits / 8)).to_le_bytes());
+    buf.extend_from_slice(&bits.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_size.to_le_bytes());
+    for i in 0..frames {
+        let t = i as f32 / sample_rate as f32;
+        let sample = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * amplitude;
+        let q = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+        let bytes = q.to_le_bytes();
+        buf.extend_from_slice(&bytes);
+        buf.extend_from_slice(&bytes);
+    }
+    std::fs::write(path, buf).unwrap();
+}
+
+#[test]
+fn cli_library_analyze_measures_loudness_and_persists_replaygain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let music_dir = tmp.path().join("music");
+    std::fs::create_dir_all(&music_dir).unwrap();
+
+    let sine_wav = music_dir.join("tone.wav");
+    let silent_wav = music_dir.join("silence.wav");
+    write_sine_wav(&sine_wav, 48_000, 1_000.0, 0.25, 1.5);
+    write_wav(&silent_wav, 48_000, 16);
+
+    assert!(run_cli(&data_dir, &["library", "add", music_dir.to_str().unwrap()]).status.success());
+    assert!(run_cli(&data_dir, &["library", "scan"]).status.success());
+
+    // Initially neither WAV has ReplayGain tags
+    let tracks_before: Value =
+        serde_json::from_slice(&run_cli(&data_dir, &["library", "tracks"]).stdout).unwrap();
+    assert_eq!(tracks_before.as_array().unwrap().len(), 2);
+    for t in tracks_before.as_array().unwrap() {
+        assert!(t["replaygain_track_gain"].is_null());
+    }
+
+    // Analyze computes EBU R128 loudness for the audible sine and skips the pure silence
+    let out = run_cli(&data_dir, &["library", "analyze"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["candidates"], 2);
+    assert_eq!(report["analyzed"], 1);
+    assert_eq!(report["failed"], 1);
+
+    // Persisted gain & peak are visible on the tone track
+    let tracks_after: Value =
+        serde_json::from_slice(&run_cli(&data_dir, &["library", "tracks"]).stdout).unwrap();
+    let tone = tracks_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["title"] == "tone")
+        .expect("tone track missing");
+    let gain = tone["replaygain_track_gain"].as_f64().expect("gain should be measured");
+    let peak = tone["replaygain_track_peak"].as_f64().expect("peak should be measured");
+    assert!(gain.is_finite() && gain.abs() < 20.0, "unexpected gain {gain}");
+    assert!((peak - 0.25).abs() < 0.02, "unexpected peak {peak}");
+
+    // Second pass only sees the remaining unmeasured silent track
+    let out2 = run_cli(&data_dir, &["library", "analyze"]);
+    assert!(out2.status.success());
+    let report2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(report2["candidates"], 1);
+    assert_eq!(report2["analyzed"], 0);
+}
+
+#[test]
+fn cli_and_mcp_custom_user_eq_presets_roundtrip_and_builtin_protection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let wav = tmp.path().join("eq_test.wav");
+    write_wav(&wav, 44_100, 16);
+
+    // Start live player so CLI & MCP EQ commands operate through IPC and persist to settings.json
+    let started = run_cli(&data_dir, &["play", wav.to_str().unwrap(), "--null", "--no-tray"]);
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+
+    // Configure custom curve and save as user preset via CLI
+    assert!(run_cli(&data_dir, &["eq", "on"]).status.success());
+    assert!(run_cli(&data_dir, &["eq", "set", "1", "6.0"]).status.success());
+    assert!(run_cli(&data_dir, &["eq", "set", "10", "-4.0"]).status.success());
+    let saved = run_cli(&data_dir, &["eq", "save-preset", "Late Night"]);
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+
+    // Reset to flat, then recall the custom preset (case-insensitive)
+    assert!(run_cli(&data_dir, &["eq", "flat"]).status.success());
+    let applied = run_cli(&data_dir, &["eq", "preset", "late night"]);
+    assert!(applied.status.success(), "{}", String::from_utf8_lossy(&applied.stderr));
+    let eq_val: Value = serde_json::from_slice(&applied.stdout).unwrap();
+    assert_eq!(eq_val["gains"][0], 6.0);
+    assert_eq!(eq_val["gains"][9], -4.0);
+    assert!(eq_val["user_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("late-night")));
+
+    // Built-in preset names cannot be overwritten or deleted
+    assert!(!run_cli(&data_dir, &["eq", "save-preset", "rock"]).status.success());
+    assert!(!run_cli(&data_dir, &["eq", "delete-preset", "rock"]).status.success());
+    assert!(!run_cli(&data_dir, &["eq", "delete-preset", "NoSuchPreset"]).status.success());
+
+    // Delete custom preset cleanly
+    assert!(run_cli(&data_dir, &["eq", "delete-preset", "Late Night"]).status.success());
+    assert!(!run_cli(&data_dir, &["eq", "preset", "Late Night"]).status.success());
+
+    // MCP custom preset save / recall / delete + built-in rejection
+    let mut mcp = McpSession::spawn(&data_dir);
+    let (err, _) = mcp.call_tool("equalizer", json!({ "band": "31.25", "gain": 5.5 }));
+    assert!(!err);
+    let (err, saved_mcp) = mcp.call_tool("equalizer", json!({ "save": "Warm Studio" }));
+    assert!(!err, "{saved_mcp:?}");
+    assert!(saved_mcp["user_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("warm-studio")));
+
+    let (err, _) = mcp.call_tool("equalizer", json!({ "preset": "flat" }));
+    assert!(!err);
+    let (err, recalled) = mcp.call_tool("equalizer", json!({ "preset": "Warm Studio" }));
+    assert!(!err, "{recalled:?}");
+    assert_eq!(recalled["gains"][0], 5.5);
+
+    let (err, _) = mcp.call_tool("equalizer", json!({ "save": "rock" }));
+    assert!(err);
+
+    let (err, deleted) = mcp.call_tool("equalizer", json!({ "delete": "Warm Studio" }));
+    assert!(!err, "{deleted:?}");
+    assert!(deleted["user_presets"].as_array().unwrap().is_empty());
+
+    let (err, quit) = mcp.call_tool("quit_player", json!({}));
+    assert!(!err, "{quit:?}");
+    assert!(mcp.close().success());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while data_dir.join("ipc.json").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!data_dir.join("ipc.json").exists());
+}
+
+#[test]
+fn cli_serve_idle_timeout_exits_cleanly_and_removes_ipc_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let mut child = Command::new(cli_bin())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["serve", "--null", "--ipc", "--no-tray", "--idle-timeout", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn serve --idle-timeout");
+
+    // Wait for IPC server to come up
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while !data_dir.join("ipc.json").exists() && Instant::now() < start_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(data_dir.join("ipc.json").exists(), "serve did not create ipc.json");
+
+    // Wait for automatic idle shutdown (~1s timeout + margin)
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(Instant::now() < exit_deadline, "serve did not auto-exit after idle timeout");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "serve exited with non-zero status: {status}");
+    assert!(!data_dir.join("ipc.json").exists(), "ipc.json was not cleaned up on idle exit");
+}

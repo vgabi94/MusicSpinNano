@@ -570,6 +570,31 @@ impl LibraryDb {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn list_unmeasured_tracks(&self, limit: usize) -> Result<Vec<TrackRecord>> {
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks
+             WHERE replaygain_track_gain IS NULL
+             ORDER BY modified_utc DESC
+             LIMIT ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], map_track)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn update_track_replaygain(
+        &self,
+        track_id: &str,
+        track_gain_db: f64,
+        track_peak: f64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET replaygain_track_gain = ?1, replaygain_track_peak = ?2 WHERE id = ?3",
+            params![track_gain_db, track_peak, track_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_album_tracks(&self, album_id: &str) -> Result<Vec<TrackRecord>> {
         let sql = format!(
             "SELECT {TRACK_COLUMNS} FROM tracks

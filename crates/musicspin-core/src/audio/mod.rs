@@ -1,6 +1,7 @@
 pub mod decoder;
 pub mod dsp;
 pub mod equalizer;
+pub mod loudness;
 pub mod normalization;
 pub mod output;
 

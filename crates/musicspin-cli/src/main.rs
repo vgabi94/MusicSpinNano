@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use musicspin_core::audio::equalizer::{EqualizerSettings, BUILTIN_PRESETS};
+use musicspin_core::audio::loudness::measure_file_loudness;
 use musicspin_core::audio::normalization::NormalizationSettings;
 use musicspin_core::audio::output::{AudioOutputProvider, NullAudioProvider, SystemAudioProvider};
 use musicspin_core::audio::supported_formats;
@@ -176,6 +177,9 @@ enum Command {
         /// Do not launch a system tray icon alongside IPC serve mode
         #[arg(long)]
         no_tray: bool,
+        /// Auto-exit after being stopped & idle for this many seconds (0 = disabled)
+        #[arg(long, default_value_t = 1800)]
+        idle_timeout: u64,
     },
     /// Run a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
     Mcp {
@@ -246,8 +250,12 @@ enum EqAction {
         #[arg(allow_hyphen_values = true)]
         db: f64,
     },
-    /// Apply a built-in equalizer preset by name
+    /// Apply a built-in or user-saved equalizer preset by name
     Preset { name: String },
+    /// Save the current band gains as a custom user preset
+    SavePreset { name: String },
+    /// Delete a custom user preset
+    DeletePreset { name: String },
     /// List all built-in equalizer presets
     Presets,
     /// Reset all bands and preamp to 0 dB (Flat)
@@ -298,6 +306,11 @@ enum LibraryAction {
     Add { path: PathBuf },
     Remove { target: String },
     Scan,
+    /// Measure EBU R128 loudness & peak for tracks lacking ReplayGain tags
+    Analyze {
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     Issues,
     Cover {
         /// Track ID or audio file path
@@ -1087,6 +1100,12 @@ fn run(cli: &Cli) -> Result<()> {
                     },
                     Some(EqAction::Preamp { db }) => EqIpcAction::Preamp { db: *db },
                     Some(EqAction::Preset { name }) => EqIpcAction::Preset { name: name.clone() },
+                    Some(EqAction::SavePreset { name }) => {
+                        EqIpcAction::SavePreset { name: name.clone() }
+                    }
+                    Some(EqAction::DeletePreset { name }) => {
+                        EqIpcAction::DeletePreset { name: name.clone() }
+                    }
                     Some(EqAction::Flat) => EqIpcAction::Flat,
                     Some(EqAction::Presets) => unreachable!(),
                 };
@@ -1229,8 +1248,17 @@ fn run(cli: &Cli) -> Result<()> {
             device,
             ipc,
             no_tray,
+            idle_timeout,
         } => {
-            run_serve(&dir, *null, *exclusive, device.clone(), *ipc, *no_tray)?;
+            run_serve(
+                &dir,
+                *null,
+                *exclusive,
+                device.clone(),
+                *ipc,
+                *no_tray,
+                *idle_timeout,
+            )?;
         }
         Command::Mcp {
             null,
@@ -1293,6 +1321,32 @@ fn run(cli: &Cli) -> Result<()> {
                             report.tracks_removed,
                             report.issues_recorded
                         );
+                    }
+                }
+                LibraryAction::Analyze { limit } => {
+                    let unmeasured = db.list_unmeasured_tracks(*limit)?;
+                    let mut analyzed = 0usize;
+                    let mut failed = 0usize;
+                    for t in &unmeasured {
+                        match measure_file_loudness(Path::new(&t.path)) {
+                            Ok(res) => {
+                                db.update_track_replaygain(&t.id, res.track_gain_db, res.track_peak)?;
+                                analyzed += 1;
+                            }
+                            Err(_) => {
+                                failed += 1;
+                            }
+                        }
+                    }
+                    let out = json!({
+                        "candidates": unmeasured.len(),
+                        "analyzed": analyzed,
+                        "failed": failed
+                    });
+                    if cli.json {
+                        print_json(&out)?;
+                    } else {
+                        println!("Analyzed {analyzed}/{} tracks ({failed} skipped/failed).", unmeasured.len());
                     }
                 }
                 LibraryAction::Issues => {
@@ -1722,6 +1776,7 @@ fn run_serve(
     device: Option<String>,
     expose_ipc: bool,
     no_tray: bool,
+    idle_timeout_secs: u64,
 ) -> Result<()> {
     let settings_path = dir.settings_file();
     let settings = AppSettings::load(&settings_path)?;
@@ -1763,11 +1818,16 @@ fn run_serve(
         muted,
     }));
     let quit_flag = Arc::new(AtomicBool::new(false));
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
 
     let _ipc_server = if expose_ipc {
         let host_ipc = Arc::clone(&host);
         let quit_ipc = Arc::clone(&quit_flag);
+        let act_ipc = Arc::clone(&last_activity);
         let server = IpcServer::start_with_handler(dir.ipc_file(), move |cmd| {
+            if let Ok(mut ts) = act_ipc.lock() {
+                *ts = Instant::now();
+            }
             let mut h = host_ipc.lock().unwrap();
             let (resp, quit) = h.execute(cmd);
             if quit {
@@ -1893,7 +1953,33 @@ fn run_serve(
             });
     }
 
+    let idle_limit = if expose_ipc && idle_timeout_secs > 0 {
+        Some(Duration::from_secs(idle_timeout_secs))
+    } else {
+        None
+    };
     while !quit_flag.load(Ordering::Acquire) {
+        if let Some(limit) = idle_limit {
+            let is_playing = host
+                .lock()
+                .map(|mut h| h.engine.status().state == PlaybackState::Playing)
+                .unwrap_or(false);
+            if is_playing {
+                if let Ok(mut ts) = last_activity.lock() {
+                    *ts = Instant::now();
+                }
+            } else if last_activity
+                .lock()
+                .map(|ts| ts.elapsed() >= limit)
+                .unwrap_or(false)
+            {
+                if let Ok(mut h) = host.lock() {
+                    let _ = PersistedQueue::from_engine(&mut h.engine).save(&dir.queue_file());
+                }
+                quit_flag.store(true, Ordering::Release);
+                break;
+            }
+        }
         thread::sleep(Duration::from_millis(25));
     }
     // Give any in-flight TCP response a brief moment to flush before dropping IpcServer.

@@ -740,6 +740,8 @@ fn dispatch_tool(options: &McpOptions, name: &str, args: &Value) -> ToolResult {
         "equalizer" => {
             let enabled = opt_bool(args, "enabled")?;
             let preset = opt_str(args, "preset")?.map(|s| s.to_string());
+            let save_name = opt_str(args, "save")?.map(|s| s.to_string());
+            let delete_name = opt_str(args, "delete")?.map(|s| s.to_string());
             let band = opt_str(args, "band")?.map(|s| s.to_string());
             let gain = opt_f64(args, "gain")?;
             let preamp = opt_f64(args, "preamp")?;
@@ -779,6 +781,22 @@ fn dispatch_tool(options: &McpOptions, name: &str, args: &Value) -> ToolResult {
                     options,
                     IpcCommand::Eq {
                         action: EqIpcAction::Preamp { db },
+                    },
+                )?);
+            }
+            if let Some(name) = save_name {
+                last = Some(send_live_ipc(
+                    options,
+                    IpcCommand::Eq {
+                        action: EqIpcAction::SavePreset { name },
+                    },
+                )?);
+            }
+            if let Some(name) = delete_name {
+                last = Some(send_live_ipc(
+                    options,
+                    IpcCommand::Eq {
+                        action: EqIpcAction::DeletePreset { name },
                     },
                 )?);
             }
@@ -1403,7 +1421,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         tool_def("repeat", "Get or set repeat mode ('off', 'one', 'all').", json!({ "mode": { "type": "string", "enum": ["off", "one", "all"] } }), &[], false),
         tool_def("shuffle", "Get, set, or toggle shuffle mode ('on', 'off', 'toggle').", json!({ "mode": { "type": "string", "enum": ["on", "off", "toggle"] } }), &[], false),
         tool_def("normalize", "Get or configure ReplayGain volume levelling (mode, target LUFS -30..-8, preamp -12..+12 dB).", json!({ "mode": { "type": "string", "enum": ["off", "track", "album", "auto"] }, "target": { "type": "number", "minimum": -30.0, "maximum": -8.0 }, "preamp": { "type": "number", "minimum": -12.0, "maximum": 12.0 } }), &[], false),
-        tool_def("equalizer", "Get or configure the 10-band graphic equalizer (enabled, preset, single band + gain, preamp, or flat reset).", json!({ "enabled": { "type": "boolean" }, "preset": { "type": "string" }, "band": { "type": "string", "description": "1..10 or frequency e.g. '62.5', '1k', '16k'." }, "gain": { "type": "number", "minimum": -12.0, "maximum": 12.0 }, "preamp": { "type": "number", "minimum": -12.0, "maximum": 12.0 }, "flat": { "type": "boolean" } }), &[], false),
+        tool_def("equalizer", "Get or configure the 10-band graphic equalizer (enabled, preset, single band + gain, preamp, save/delete user preset, or flat reset).", json!({ "enabled": { "type": "boolean" }, "preset": { "type": "string" }, "band": { "type": "string", "description": "1..10 or frequency e.g. '62.5', '1k', '16k'." }, "gain": { "type": "number", "minimum": -12.0, "maximum": 12.0 }, "preamp": { "type": "number", "minimum": -12.0, "maximum": 12.0 }, "save": { "type": "string", "description": "Save current gains as a custom user preset." }, "delete": { "type": "string", "description": "Delete a custom user preset." }, "flat": { "type": "boolean" } }), &[], false),
         tool_def("queue", "List tracks in the live playback queue.", json!({ "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &[], true),
         tool_def("queue_add", "Append or Play-Next tracks into the live queue (auto-starts detached player if needed).", queue_add_props, &[], false),
         tool_def("queue_remove", "Remove a non-active entry from the live queue by 0-based index or 1-based position.", json!({ "index": { "type": "integer", "minimum": 0 }, "position": { "type": "integer", "minimum": 1 } }), &[], false),

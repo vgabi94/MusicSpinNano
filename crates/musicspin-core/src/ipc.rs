@@ -13,9 +13,9 @@ use serde_json::{json, Value};
 
 use crate::audio::dsp::{db_to_linear, linear_to_db};
 use crate::audio::equalizer::{
-    find_builtin_preset, matching_builtin_preset, EqualizerSettings, BAND_COUNT, BAND_LABELS,
-    BUILTIN_PRESETS, MAX_GAIN_DB, MAX_PREAMP_DB as EQ_MAX_PREAMP_DB, MIN_GAIN_DB,
-    MIN_PREAMP_DB as EQ_MIN_PREAMP_DB,
+    delete_user_preset, find_any_preset, matching_builtin_preset, save_user_preset,
+    EqualizerSettings, BAND_COUNT, BAND_LABELS, BUILTIN_PRESETS, MAX_GAIN_DB,
+    MAX_PREAMP_DB as EQ_MAX_PREAMP_DB, MIN_GAIN_DB, MIN_PREAMP_DB as EQ_MIN_PREAMP_DB,
 };
 use crate::audio::normalization::{
     NormalizationMode, NormalizationSettings, MAX_PREAMP_DB as NORM_MAX_PREAMP_DB,
@@ -166,6 +166,8 @@ pub enum EqIpcAction {
     SetBand { band: String, db: f64 },
     Preamp { db: f64 },
     Preset { name: String },
+    SavePreset { name: String },
+    DeletePreset { name: String },
     Flat,
 }
 
@@ -217,10 +219,21 @@ pub struct EqualizerStatusPayload {
     pub gains: [f64; BAND_COUNT],
     pub band_labels: Vec<String>,
     pub builtin_presets: Vec<String>,
+    #[serde(default)]
+    pub user_presets: Vec<String>,
 }
 
 impl EqualizerStatusPayload {
-    pub fn from_settings(eq: &EqualizerSettings, sample_rate: u32) -> Self {
+    pub fn from_settings(
+        eq: &EqualizerSettings,
+        app: &AppSettings,
+        sample_rate: u32,
+    ) -> Self {
+        let user_presets = app
+            .equalizer_presets
+            .as_ref()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
         Self {
             enabled: eq.enabled,
             preset: eq.preset.clone(),
@@ -230,6 +243,7 @@ impl EqualizerStatusPayload {
             gains: eq.gains,
             band_labels: BAND_LABELS.iter().map(|s| (*s).to_string()).collect(),
             builtin_presets: BUILTIN_PRESETS.iter().map(|p| p.id.to_string()).collect(),
+            user_presets,
         }
     }
 }
@@ -894,7 +908,7 @@ pub fn build_live_status(ctx: &mut LiveControlContext<'_>) -> LiveStatusPayload 
         volume_pct: *ctx.volume_pct,
         muted: *ctx.muted,
         volume_in_decibels: ctx.settings.volume_in_decibels,
-        equalizer: EqualizerStatusPayload::from_settings(&eq, sample_rate),
+        equalizer: EqualizerStatusPayload::from_settings(&eq, ctx.settings, sample_rate),
         normalization: norm,
     }
 }
@@ -1294,23 +1308,53 @@ pub fn dispatch_ipc_command(
                     changed = true;
                 }
                 EqIpcAction::Preset { name } => {
-                    let Some(preset) = find_builtin_preset(&name) else {
+                    let Some((resolved_id, gains)) = find_any_preset(ctx.settings, &name) else {
                         let names: Vec<&str> = BUILTIN_PRESETS.iter().map(|p| p.id).collect();
                         return (
                             IpcResponse::err(
                                 "invalid_argument",
                                 format!(
-                                    "unknown EQ preset '{name}' (available: {})",
+                                    "unknown EQ preset '{name}' (built-in: {})",
                                     names.join(", ")
                                 ),
                             ),
                             m,
                         );
                     };
-                    eq.gains = preset.gains;
-                    eq.preset = Some(preset.id.to_string());
+                    eq.gains = gains;
+                    eq.preset = Some(resolved_id);
                     eq.enabled = true;
                     changed = true;
+                }
+                EqIpcAction::SavePreset { name } => {
+                    match save_user_preset(ctx.settings, &name, &eq.gains) {
+                        Ok(key) => {
+                            eq.preset = Some(key);
+                            changed = true;
+                        }
+                        Err(e) => return (map_error_response(e), m),
+                    }
+                }
+                EqIpcAction::DeletePreset { name } => {
+                    match delete_user_preset(ctx.settings, &name) {
+                        Ok(true) => {
+                            let norm = crate::audio::equalizer::normalize_preset_name(&name);
+                            if eq.preset.as_deref() == Some(norm.as_str()) {
+                                eq.preset = None;
+                            }
+                            changed = true;
+                        }
+                        Ok(false) => {
+                            return (
+                                IpcResponse::err(
+                                    "not_found",
+                                    format!("user EQ preset '{name}' not found"),
+                                ),
+                                m,
+                            );
+                        }
+                        Err(e) => return (map_error_response(e), m),
+                    }
                 }
                 EqIpcAction::Flat => {
                     eq.gains = [0.0; BAND_COUNT];
