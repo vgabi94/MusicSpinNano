@@ -10,6 +10,7 @@ pub mod playlist_io;
 pub mod queue;
 pub mod radio;
 pub mod settings;
+pub mod skins;
 pub mod tags;
 pub mod tray;
 pub mod watcher;

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="264" height="170" viewBox="0 0 264 170">
+  <defs>
+    <linearGradient id="perspexGlass" x1="12%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="24%" stop-color="#ffffff" stop-opacity="0.05"/>
+      <stop offset="44%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="76%" stop-color="#000000" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="glossArc" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="darkHub" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#3b414d"/>
+      <stop offset="70%" stop-color="#1b1f27"/>
+      <stop offset="100%" stop-color="#0b0d11"/>
+    </radialGradient>
+    <radialGradient id="silverHub" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f5f7fb"/>
+      <stop offset="65%" stop-color="#c5cbd6"/>
+      <stop offset="100%" stop-color="#868f9e"/>
+    </radialGradient>
+  </defs>
+  <circle cx="132" cy="85" r="10.67" fill="url(#darkHub)" stroke="#ffffff" stroke-opacity="0.28" stroke-width="0.8"/>
+  <circle cx="138.29" cy="88.63" r="1.6" fill="#e2e7f0" fill-opacity="0.95"/>
+  <circle cx="125.71" cy="88.63" r="1.6" fill="#e2e7f0" fill-opacity="0.95"/>
+  <circle cx="132.00" cy="77.74" r="1.6" fill="#e2e7f0" fill-opacity="0.95"/>
+  <circle cx="132" cy="85" r="2.3" fill="#090b0f"/>
+  <circle cx="132" cy="85" r="63.0" fill="url(#perspexGlass)" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1"/>
+  <ellipse cx="132" cy="49.72" rx="42.84" ry="16.38" fill="url(#glossArc)"/>
+</svg>

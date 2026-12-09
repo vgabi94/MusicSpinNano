@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="264" height="170" viewBox="0 0 264 170">
+  <defs>
+    <linearGradient id="gBody" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#2a2d36"/>
+      <stop offset="14%" stop-color="#1e2028"/>
+      <stop offset="88%" stop-color="#15171d"/>
+      <stop offset="100%" stop-color="#101217"/>
+    </linearGradient>
+    <radialGradient id="gWell" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0a0b0e"/>
+      <stop offset="85%" stop-color="#050608"/>
+      <stop offset="100%" stop-color="#181b22"/>
+    </radialGradient>
+  </defs>
+  <rect x="48" y="8" width="168" height="160" rx="12" fill="#000000" fill-opacity="0.32"/>
+  <rect x="50" y="6" width="164" height="158" rx="10" fill="url(#gBody)" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.1"/>
+  <rect x="90" y="6" width="84" height="4.5" rx="2" fill="#12141a" stroke="#ffffff" stroke-opacity="0.08" stroke-width="0.8"/>
+  <rect x="56" y="14" width="152" height="142" rx="7" fill="none" stroke="#000000" stroke-opacity="0.48" stroke-width="1"/>
+  <rect x="57" y="15" width="150" height="1" fill="#ffffff" fill-opacity="0.09"/>
+  <circle cx="132" cy="85" r="64" fill="url(#gWell)" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1"/>
+</svg>

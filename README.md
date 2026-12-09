@@ -20,7 +20,7 @@ Every interface shares the same SQLite library, settings, queue, and live playba
 - **Volume levelling (ReplayGain / EBU R128):** Off by default. Supports `auto` (album gain for sequential albums, track gain for shuffle/radio), `track`, and `album` modes, reads embedded tags, and computes ITU-R BS.1770-4 / EBU R128 loudness in the background or on demand via `library analyze`.
 
 ### Desktop UI & OS Integration
-- **Turntable Now Playing view:** Animated spinning vinyl with dynamic WCAG-contrast-checked accent colors extracted from album cover art, selectable RPM (`16⅔`, `33⅓`, `45`), dark & light themes, and full-bleed or center-label disc art modes.
+- **Rotating disc & portable SVG CD player skins:** Full-disc album cover mode plus a portable folder-based SVG skin system (`skins/`) shipping with 6 CD player skins (`Graphite Square`, `CNC Aluminium`, `Matte Wall-Mount`, `Rounded Clamshell`, `Frosted Ice`, `Titanium & Brass`), dynamic WCAG-contrast-checked accent colors from cover art, selectable RPM (`16⅔`, `33⅓`, `45`), and dark & light themes.
 - **Library, Playlists & Endless Radio:** Read-only local folder indexing with optional live folder watching, album drill-down tracklists, favorites, persistent playlists with `M3U`/`M3U8`/`PLS` import & export, persistent queue (`queue.json`) with Play Next / reorder / remove, and filterable Endless Radio with saved stations.
 - **OS Media Keys & Tray:** Native Windows SMTC, macOS Now Playing, and Linux MPRIS media controls (`souvlaki`), plus a lightweight software-rendered system tray icon (`musicspin-nano --tray`).
 
@@ -64,16 +64,15 @@ Release binaries are written to:
 
 ---
 
-## Portable Mode & Data Directory
+## Portable Mode, Data Directory & Skins
 
-Data (`library.db`, `settings.json`, `stations.json`, `queue.json`, `covers/`, `ipc.json`) is resolved in the following priority order:
+MusicSpinNano is **portable by default** and never writes to OS application data folders (`%APPDATA%`, `%LOCALAPPDATA%`, `~/.config`, or `~/Library`). All state (`library.db`, `settings.json`, `stations.json`, `queue.json`, `covers/`, `ipc.json`) lives beside the executable:
 
-1. `--data-dir <path>` CLI flag
-2. `MUSICSPIN_NANO_DATA_DIR` environment variable
-3. **Portable mode:** `<exe_dir>/.usrdata` if a `.usrdata` folder (or an empty `portable` marker file) exists next to the executable
-4. Platform local application data directory (`%LOCALAPPDATA%\MusicSpin\MusicSpinNano\data` on Windows, `~/Library/Application Support/com.MusicSpin.MusicSpinNano` on macOS, `~/.local/share/musicspin-nano` on Linux)
+1. `--data-dir <path>` CLI flag (optional override)
+2. `MUSICSPIN_NANO_DATA_DIR` environment variable (optional override)
+3. **Default portable directory:** `<exe_dir>/.usrdata` alongside `musicspin-nano` and `music-spin-nano`
 
-To run MusicSpinNano completely portably from a folder or USB drive, place `musicspin-nano` and `music-spin-nano` in the same directory and create an empty `.usrdata/` directory (or empty `portable` file) alongside them.
+Custom SVG CD player skins live in `<exe_dir>/skins/<skin-id>/` (`skin.json` + `base.svg`, optional `sheen.svg` and `lid.svg`). See [skins/README.md](skins/README.md) for the manifest format and live reload workflow.
 
 ---
 

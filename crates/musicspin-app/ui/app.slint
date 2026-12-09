@@ -84,6 +84,12 @@ export struct NoticeItem {
     license: string,
 }
 
+export struct SkinOptionItem {
+    id: string,
+    label: string,
+    selected: bool,
+}
+
 component ToggleSwitch inherits Rectangle {
     in-out property <bool> checked: false;
     in property <color> accent: #e86a3c;
@@ -218,7 +224,19 @@ export component MainWindow inherits Window {
     background: transparent;
 
     in-out property <bool> dark-theme: true;
-    in-out property <bool> full-disc-art: false;
+    in-out property <bool> full-disc-art: true;
+    in-out property <bool> skin-active: false;
+    in-out property <image> skin-base-image;
+    in-out property <image> skin-sheen-image;
+    in-out property <bool> skin-has-sheen: false;
+    in-out property <image> skin-lid-image;
+    in-out property <bool> skin-has-lid: false;
+    in-out property <length> skin-disc-x: 71px;
+    in-out property <length> skin-disc-y: 24px;
+    in-out property <length> skin-disc-size: 122px;
+    in-out property <string> skin-selected-label: "Full disc";
+    in-out property <bool> skin-dropdown-open: false;
+    in-out property <[SkinOptionItem]> skin-options: [];
     in-out property <bool> spin-enabled: true;
     in-out property <bool> queue-open: true;
     in-out property <bool> exclusive-mode: false;
@@ -393,6 +411,9 @@ export component MainWindow inherits Window {
     callback rescan-library();
     callback open-about(int);
     callback open-external-url(string);
+    callback select-disc-skin(string);
+    callback reload-skins();
+    callback open-skins-folder();
 
     changed dark-theme => {
         Palette.dark = root.dark-theme;
@@ -401,6 +422,7 @@ export component MainWindow inherits Window {
     changed settings-tab => {
         root.output-dropdown-open = false;
         root.eq-preset-dropdown-open = false;
+        root.skin-dropdown-open = false;
     }
 
     changed settings-open => {
@@ -409,6 +431,7 @@ export component MainWindow inherits Window {
         } else {
             root.output-dropdown-open = false;
             root.eq-preset-dropdown-open = false;
+            root.skin-dropdown-open = false;
         }
     }
 
@@ -470,6 +493,10 @@ export component MainWindow inherits Window {
                 }
                 if (root.eq-preset-dropdown-open) {
                     root.eq-preset-dropdown-open = false;
+                    return accept;
+                }
+                if (root.skin-dropdown-open) {
+                    root.skin-dropdown-open = false;
                     return accept;
                 }
                 if (root.settings-open) {
@@ -736,67 +763,114 @@ export component MainWindow inherits Window {
             width: 264px;
             height: 296px;
 
-            // Recessed disc well
-            Rectangle {
-                x: 50px;
-                y: 6px;
-                width: 164px;
-                height: 164px;
-                border-radius: 82px;
-                background: #090a0d;
-                border-width: 1px;
-                border-color: #ffffff0c;
-            }
+            // ── DISC STAGE (264 × 170): FULL DISC OR PORTABLE SVG CD PLAYER SKIN ──
+            if !root.skin-active : Rectangle {
+                x: 0;
+                y: 0;
+                width: 264px;
+                height: 170px;
 
-            // Smooth grooveless vinyl disc (Label mode or Full-disc cover art mode)
-            Rectangle {
-                x: 55px;
-                y: 11px;
-                width: 154px;
-                height: 154px;
-                border-radius: 77px;
-                clip: true;
-                background: @radial-gradient(circle, #232630 0%, #13151b 65%, #0a0b0e 100%);
-                border-width: 1px;
-                border-color: root.full-disc-art ? #ffffff24 : #ffffff18;
-
-                if root.full-disc-art : Image {
-                    x: 0;
-                    y: 0;
-                    width: 154px;
-                    height: 154px;
-                    source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
-                    transform-rotation: root.disc-angle;
-                    image-fit: cover;
+                // Recessed disc well
+                Rectangle {
+                    x: 50px;
+                    y: 6px;
+                    width: 164px;
+                    height: 164px;
+                    border-radius: 82px;
+                    background: #090a0d;
+                    border-width: 1px;
+                    border-color: #ffffff0c;
                 }
 
-                if !root.full-disc-art : Rectangle {
-                    x: 32px;
-                    y: 32px;
-                    width: 90px;
-                    height: 90px;
-                    border-radius: 45px;
+                // Full-disc rotating cover art
+                Rectangle {
+                    x: 55px;
+                    y: 11px;
+                    width: 154px;
+                    height: 154px;
+                    border-radius: 77px;
                     clip: true;
-                    border-width: 2px;
-                    border-color: #00000080;
+                    background: @radial-gradient(circle, #232630 0%, #13151b 65%, #0a0b0e 100%);
+                    border-width: 1px;
+                    border-color: #ffffff24;
 
                     Image {
-                        width: 90px;
-                        height: 90px;
+                        x: 0;
+                        y: 0;
+                        width: 154px;
+                        height: 154px;
+                        source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
+                        transform-rotation: root.disc-angle;
+                        image-fit: cover;
+                    }
+
+                    Rectangle {
+                        x: 69px; y: 69px; width: 16px; height: 16px; border-radius: 8px;
+                        background: @linear-gradient(135deg, #3d414c 0%, #1c1e24 100%);
+                        border-width: 1px; border-color: #ffffff38;
+                    }
+                    Rectangle {
+                        x: 74px; y: 74px; width: 6px; height: 6px; border-radius: 3px;
+                        background: #07080a;
+                    }
+                }
+            }
+
+            if root.skin-active : Rectangle {
+                x: 0;
+                y: 0;
+                width: 264px;
+                height: 170px;
+
+                // 1. Static CD player case & platter well (base.svg)
+                Image {
+                    x: 0;
+                    y: 0;
+                    width: 264px;
+                    height: 170px;
+                    source: root.skin-base-image;
+                    image-fit: contain;
+                }
+
+                // 2. Rotating circular album cover positioned & sized by skin.json
+                Rectangle {
+                    x: root.skin-disc-x;
+                    y: root.skin-disc-y;
+                    width: root.skin-disc-size;
+                    height: root.skin-disc-size;
+                    border-radius: root.skin-disc-size / 2;
+                    clip: true;
+                    background: #14171f;
+
+                    Image {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
                         source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
                         transform-rotation: root.disc-angle;
                         image-fit: cover;
                     }
                 }
 
-                Rectangle {
-                    x: 69px; y: 69px; width: 16px; height: 16px; border-radius: 8px;
-                    background: @linear-gradient(135deg, #3d414c 0%, #1c1e24 100%);
-                    border-width: 1px; border-color: #ffffff38;
+                // 3. Optional CD iridescent sheen, mirror band & polycarbonate ring (sheen.svg)
+                if root.skin-has-sheen : Image {
+                    x: 0;
+                    y: 0;
+                    width: 264px;
+                    height: 170px;
+                    source: root.skin-sheen-image;
+                    image-fit: contain;
                 }
-                Rectangle {
-                    x: 74px; y: 74px; width: 6px; height: 6px; border-radius: 3px;
-                    background: #07080a;
+
+                // 4. Optional Perspex glass window glare & center spindle chuck (lid.svg)
+                if root.skin-has-lid : Image {
+                    x: 0;
+                    y: 0;
+                    width: 264px;
+                    height: 170px;
+                    source: root.skin-lid-image;
+                    image-fit: contain;
                 }
             }
 
@@ -2706,23 +2780,75 @@ export component MainWindow inherits Window {
 
                         Rectangle { x: 0; y: 37px; width: parent.width; height: 1px; background: Palette.hairline; }
 
-                        Text { x: 0; y: 52px; text: "Disc art"; color: Palette.fg-secondary; font-size: 12px; }
-                        Rectangle {
-                            x: parent.width - 134px; y: 46px; width: 134px; height: 28px;
-                            border-radius: 7px; background: Palette.control-well;
-                            border-width: 1px; border-color: Palette.hairline;
+                        Text { x: 0; y: 52px; text: "Disc skin"; color: Palette.fg-secondary; font-size: 12px; }
 
-                            Rectangle {
-                                x: 3px; y: 3px; width: 58px; height: 22px; border-radius: 5px;
-                                background: !root.full-disc-art ? Palette.row-active : transparent;
-                                Text { text: "Label"; color: !root.full-disc-art ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
-                                TouchArea { clicked => { root.full-disc-art = false; root.settings-changed(); } }
+                        // Skin dropdown trigger (Full disc or any portable SVG CD skin in skins/)
+                        Rectangle {
+                            x: parent.width - 196px; y: 47px; width: 140px; height: 26px;
+                            border-radius: 6px;
+                            background: root.skin-dropdown-open ? Palette.row-active : (sk-dd-ta.has-hover ? Palette.control-hover : Palette.control-well);
+                            border-width: 1px;
+                            border-color: root.skin-dropdown-open ? root.accent.transparentize(0.35) : Palette.hairline;
+
+                            Text {
+                                x: 9px; y: 6px; width: 108px;
+                                text: root.skin-selected-label;
+                                color: Palette.fg-primary;
+                                font-size: 10.5px;
+                                overflow: elide;
                             }
-                            Rectangle {
-                                x: 63px; y: 3px; width: 68px; height: 22px; border-radius: 5px;
-                                background: root.full-disc-art ? Palette.row-active : transparent;
-                                Text { text: "Full disc"; color: root.full-disc-art ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
-                                TouchArea { clicked => { root.full-disc-art = true; root.settings-changed(); } }
+                            IconChevronDown {
+                                x: 121px; y: 7px;
+                                tint: root.skin-dropdown-open ? root.accent : Palette.fg-muted;
+                                transform-rotation: root.skin-dropdown-open ? 180deg : 0deg;
+                            }
+                            sk-dd-ta := TouchArea {
+                                clicked => {
+                                    root.skin-dropdown-open = !root.skin-dropdown-open;
+                                    if (root.skin-dropdown-open) {
+                                        root.reload-skins();
+                                    }
+                                }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? ("Disc skin: " + root.skin-selected-label) : "";
+                                }
+                            }
+                        }
+
+                        // Open portable skins/ folder button
+                        Rectangle {
+                            x: parent.width - 52px; y: 47px; width: 24px; height: 26px;
+                            border-radius: 6px;
+                            background: sk-dir-ta.has-hover ? Palette.control-hover : Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+                            IconFolder { x: 4.5px; y: 5.5px; tint: sk-dir-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                            sk-dir-ta := TouchArea {
+                                clicked => { root.open-skins-folder(); }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? "Open portable skins folder" : "";
+                                }
+                            }
+                        }
+
+                        // Reload skins from disk button
+                        Rectangle {
+                            x: parent.width - 24px; y: 47px; width: 24px; height: 26px;
+                            border-radius: 6px;
+                            background: sk-rld-ta.has-hover ? Palette.control-hover : Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+                            Text {
+                                text: "↻";
+                                color: sk-rld-ta.has-hover ? Palette.fg-primary : Palette.icon-default;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%; height: 100%;
+                            }
+                            sk-rld-ta := TouchArea {
+                                clicked => { root.reload-skins(); }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover ? "Reload skins from skins/ folder" : "";
+                                }
                             }
                         }
 
@@ -2814,6 +2940,77 @@ export component MainWindow inherits Window {
                                         root.settings-changed();
                                     }
                                 }
+                            }
+                        }
+
+                        // Click-outside catcher while Disc Skin dropdown is open
+                        if root.skin-dropdown-open : TouchArea {
+                            x: -16px; y: -46px;
+                            width: parent.width + 32px;
+                            height: parent.height + 56px;
+                            clicked => { root.skin-dropdown-open = false; }
+                        }
+
+                        // Disc Skin dropdown popover
+                        if root.skin-dropdown-open : Rectangle {
+                            property <length> list-h: min(140px, max(28px, root.skin-options.length * 24px + 8px));
+                            x: parent.width - 196px;
+                            y: 76px;
+                            width: 196px;
+                            height: self.list-h;
+                            border-radius: 8px;
+                            background: Palette.surface-elevated;
+                            border-width: 1px;
+                            border-color: Palette.chassis-border;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-color: #00000080;
+
+                            sk-flick := Flickable {
+                                x: 4px;
+                                y: 4px;
+                                width: 182px;
+                                height: parent.list-h - 8px;
+                                content-height: root.skin-options.length * 24px;
+
+                                for opt[idx] in root.skin-options : Rectangle {
+                                    x: 0;
+                                    y: idx * 24px;
+                                    width: 180px;
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    background: opt.selected ? Palette.row-active : (sko-ta.has-hover ? Palette.control-hover : transparent);
+
+                                    if opt.selected : Rectangle {
+                                        x: 6px; y: 8px; width: 6px; height: 6px;
+                                        border-radius: 3px;
+                                        background: root.accent;
+                                    }
+                                    Text {
+                                        x: 18px; y: 4px; width: 156px;
+                                        text: opt.label;
+                                        color: opt.selected ? Palette.fg-primary : Palette.fg-secondary;
+                                        font-size: 10.5px;
+                                        font-weight: opt.selected ? 600 : 400;
+                                        overflow: elide;
+                                    }
+                                    sko-ta := TouchArea {
+                                        clicked => {
+                                            root.skin-dropdown-open = false;
+                                            root.select-disc-skin(opt.id);
+                                        }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover ? opt.label : "";
+                                        }
+                                    }
+                                }
+                            }
+
+                            ListScrollBar {
+                                x: 188px;
+                                y: 4px;
+                                scroll-y <=> sk-flick.content-y;
+                                content-height: sk-flick.content-height;
+                                view-height: sk-flick.height;
                             }
                         }
                     }

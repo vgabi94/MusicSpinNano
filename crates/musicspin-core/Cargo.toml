@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 cpal.workspace = true
-directories.workspace = true
 image.workspace = true
 lofty.workspace = true
 notify.workspace = true

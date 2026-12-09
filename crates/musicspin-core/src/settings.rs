@@ -27,6 +27,7 @@ pub struct AppSettings {
     pub normalization_preamp_db: f64,
     pub theme: String,
     pub disc_art_mode: String,
+    pub disc_skin: Option<String>,
     pub volume_in_decibels: bool,
     pub record_speed_rpm: f64,
     pub spin_enabled: bool,
@@ -58,7 +59,8 @@ impl Default for AppSettings {
             normalization_target_lufs: -18.0,
             normalization_preamp_db: 0.0,
             theme: "dark".to_string(),
-            disc_art_mode: "label".to_string(),
+            disc_art_mode: "full".to_string(),
+            disc_skin: None,
             volume_in_decibels: false,
             record_speed_rpm: DEFAULT_RECORD_SPEED_RPM,
             spin_enabled: true,
@@ -149,28 +151,30 @@ mod tests {
     }
 
     #[test]
-    fn disc_art_mode_defaults_to_label_and_persists_full() {
+    fn disc_skin_and_spin_settings_default_and_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("settings.json");
 
         let mut s = AppSettings::default();
-        assert_eq!(s.disc_art_mode, "label");
-        assert!(!s.is_full_disc_art());
-
-        s.disc_art_mode = "full".to_string();
+        assert_eq!(s.disc_art_mode, "full");
         assert!(s.is_full_disc_art());
+        assert_eq!(s.disc_skin, None);
+
+        s.disc_skin = Some("cd-graphite-square".to_string());
         s.save(&file).unwrap();
 
         let reloaded = AppSettings::load(&file).unwrap();
         assert!(reloaded.is_full_disc_art());
-        assert_eq!(reloaded.disc_art_mode, "full");
+        assert_eq!(reloaded.disc_skin.as_deref(), Some("cd-graphite-square"));
         assert!(reloaded.spin_enabled);
 
         let mut no_spin = reloaded;
         no_spin.spin_enabled = false;
+        no_spin.disc_skin = None;
         no_spin.save(&file).unwrap();
         let reloaded2 = AppSettings::load(&file).unwrap();
         assert!(!reloaded2.spin_enabled);
+        assert_eq!(reloaded2.disc_skin, None);
     }
 
     #[test]
@@ -210,7 +214,8 @@ mod tests {
         assert!((l.volume - 0.8).abs() < 1e-9);
         assert!(!l.muted);
         assert!(l.spin_enabled);
-        assert_eq!(l.disc_art_mode, "label");
+        assert_eq!(l.disc_art_mode, "full");
+        assert_eq!(l.disc_skin, None);
         assert_eq!(l.normalization, "off");
         assert!(!l.equalizer_enabled);
         assert!(!l.watch_library);

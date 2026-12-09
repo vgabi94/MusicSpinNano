@@ -1,11 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use directories::ProjectDirs;
-
-/// Directory name checked alongside the executable for portable mode.
+/// Portable data directory stored alongside the executable (`<exe_dir>/.usrdata`).
 pub const PORTABLE_DATA_DIR_NAME: &str = ".usrdata";
-/// Optional empty marker file checked alongside the executable to force portable `.usrdata`.
-pub const PORTABLE_MARKER_FILE_NAME: &str = "portable";
+/// Portable skins directory stored alongside the executable (`<exe_dir>/skins`).
+pub const SKINS_DIR_NAME: &str = "skins";
 
 #[derive(Debug, Clone)]
 pub struct DataDirectory {
@@ -17,13 +15,11 @@ impl DataDirectory {
         Self { root: root.into() }
     }
 
-    /// Resolves the active data directory using the standard priority order:
+    /// Resolves the active data directory (strictly portable — never writes to OS AppData):
     /// 1. Explicit `--data-dir` override
     /// 2. `MUSICSPIN_NANO_DATA_DIR` environment variable (if non-empty)
-    /// 3. Portable `<exe_dir>/.usrdata` when `<exe_dir>/.usrdata` exists as a directory
-    ///    or a `<exe_dir>/portable` marker file is present
-    /// 4. Platform-standard local app data directory (`ProjectDirs`)
-    /// 5. Fallback `.musicspin-nano` in the current working directory
+    /// 3. Portable `<exe_dir>/.usrdata` alongside the executable
+    /// 4. Fallback `.usrdata` in the current working directory if `current_exe()` is unavailable
     pub fn resolve(override_path: Option<PathBuf>) -> Self {
         let env_dir = std::env::var("MUSICSPIN_NANO_DATA_DIR").ok();
         let exe_dir = std::env::current_exe()
@@ -47,23 +43,10 @@ impl DataDirectory {
                 return Self::new(PathBuf::from(trimmed));
             }
         }
-        if let Some(portable_root) = exe_dir.and_then(Self::detect_portable_root) {
-            return Self::new(portable_root);
+        if let Some(dir) = exe_dir {
+            return Self::new(dir.join(PORTABLE_DATA_DIR_NAME));
         }
-        if let Some(dirs) = ProjectDirs::from("com", "MusicSpin", "MusicSpinNano") {
-            return Self::new(dirs.data_local_dir().to_path_buf());
-        }
-        Self::new(PathBuf::from(".musicspin-nano"))
-    }
-
-    /// Returns `<exe_dir>/.usrdata` when portable mode is enabled next to the executable.
-    pub fn detect_portable_root(exe_dir: &Path) -> Option<PathBuf> {
-        let usrdata = exe_dir.join(PORTABLE_DATA_DIR_NAME);
-        if usrdata.is_dir() || exe_dir.join(PORTABLE_MARKER_FILE_NAME).is_file() {
-            Some(usrdata)
-        } else {
-            None
-        }
+        Self::new(PathBuf::from(PORTABLE_DATA_DIR_NAME))
     }
 
     pub fn root(&self) -> &Path {
@@ -102,6 +85,21 @@ impl DataDirectory {
     pub fn queue_file(&self) -> PathBuf {
         self.root.join("queue.json")
     }
+
+    /// Skins folder for portable CD player skins.
+    /// When running from the default `<exe_dir>/.usrdata`, skins live right next to the
+    /// executable at `<exe_dir>/skins`. When using an explicit `--data-dir`, skins live inside
+    /// `<data_dir>/skins`.
+    pub fn skins_dir(&self) -> PathBuf {
+        if self.root.file_name().and_then(|n| n.to_str()) == Some(PORTABLE_DATA_DIR_NAME) {
+            if let Some(parent) = self.root.parent() {
+                if !parent.as_os_str().is_empty() {
+                    return parent.join(SKINS_DIR_NAME);
+                }
+            }
+        }
+        self.root.join(SKINS_DIR_NAME)
+    }
 }
 
 #[cfg(test)]
@@ -109,24 +107,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_honors_override_env_portable_and_default_priorities() {
+    fn resolve_is_strictly_portable_and_honors_override_env_and_exe_dir() {
         let tmp = tempfile::tempdir().unwrap();
-        let exe_dir = tmp.path().join("bin");
-        let portable_dir = exe_dir.join(PORTABLE_DATA_DIR_NAME);
-        std::fs::create_dir_all(&portable_dir).unwrap();
-
+        let exe_dir = tmp.path().join("app");
         let explicit = tmp.path().join("explicit-override");
         let env_custom = tmp.path().join("from-env");
 
-        // 1. Explicit override wins over env and portable
+        // 1. Explicit override wins over env and exe_dir
         let d1 = DataDirectory::resolve_with_inputs(
             Some(explicit.clone()),
             Some(env_custom.to_str().unwrap()),
             Some(&exe_dir),
         );
         assert_eq!(d1.root(), explicit.as_path());
+        assert_eq!(d1.skins_dir(), explicit.join("skins"));
 
-        // 2. Non-empty env var wins over portable
+        // 2. Non-empty env var wins over exe_dir
         let d2 = DataDirectory::resolve_with_inputs(
             None,
             Some(&format!("  {}  ", env_custom.display())),
@@ -134,32 +130,19 @@ mod tests {
         );
         assert_eq!(d2.root(), env_custom.as_path());
 
-        // 3. Whitespace-only env falls through to portable .usrdata directory
+        // 3. Whitespace-only env falls through directly to <exe_dir>/.usrdata (never OS AppData!)
         let d3 = DataDirectory::resolve_with_inputs(None, Some("   "), Some(&exe_dir));
-        assert_eq!(d3.root(), portable_dir.as_path());
+        assert_eq!(d3.root(), exe_dir.join(PORTABLE_DATA_DIR_NAME).as_path());
+        assert_eq!(d3.skins_dir(), exe_dir.join(SKINS_DIR_NAME));
 
-        // 4. `portable` marker file activates `.usrdata` even before the folder is created
-        let marker_exe_dir = tmp.path().join("marker-bin");
-        std::fs::create_dir_all(&marker_exe_dir).unwrap();
-        std::fs::write(marker_exe_dir.join(PORTABLE_MARKER_FILE_NAME), b"").unwrap();
-        let d4 = DataDirectory::resolve_with_inputs(None, None, Some(&marker_exe_dir));
-        assert_eq!(
-            d4.root(),
-            marker_exe_dir.join(PORTABLE_DATA_DIR_NAME).as_path()
-        );
+        // 4. Plain default with no env/override uses <exe_dir>/.usrdata even before folder exists
+        let d4 = DataDirectory::resolve_with_inputs(None, None, Some(&exe_dir));
+        assert_eq!(d4.root(), exe_dir.join(PORTABLE_DATA_DIR_NAME).as_path());
+        assert_eq!(d4.skins_dir(), exe_dir.join(SKINS_DIR_NAME));
 
-        // 5. Plain exe dir (no .usrdata dir, no portable marker) falls back to OS ProjectDirs
-        let plain_exe_dir = tmp.path().join("plain-bin");
-        std::fs::create_dir_all(&plain_exe_dir).unwrap();
-        // A regular file named `.usrdata` (not a directory) must NOT activate portable mode
-        std::fs::write(plain_exe_dir.join(PORTABLE_DATA_DIR_NAME), b"not-a-dir").unwrap();
-        assert!(DataDirectory::detect_portable_root(&plain_exe_dir).is_none());
-        let d5 = DataDirectory::resolve_with_inputs(None, None, Some(&plain_exe_dir));
-        assert_ne!(
-            d5.root(),
-            plain_exe_dir.join(PORTABLE_DATA_DIR_NAME).as_path()
-        );
-        assert!(d5.root().to_string_lossy().contains("MusicSpinNano")
-            || d5.root() == Path::new(".musicspin-nano"));
+        // 5. Fallback when exe_dir is unavailable is relative .usrdata
+        let d5 = DataDirectory::resolve_with_inputs(None, None, None);
+        assert_eq!(d5.root(), Path::new(PORTABLE_DATA_DIR_NAME));
+        assert_eq!(d5.skins_dir(), PathBuf::from(PORTABLE_DATA_DIR_NAME).join(SKINS_DIR_NAME));
     }
 }

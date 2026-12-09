@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="264" height="170" viewBox="0 0 264 170">
+  <defs>
+    <linearGradient id="aluBody" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e6eaf0"/>
+      <stop offset="30%" stop-color="#d1d7e0"/>
+      <stop offset="72%" stop-color="#b5bdc9"/>
+      <stop offset="100%" stop-color="#919aa9"/>
+    </linearGradient>
+    <radialGradient id="aluBay" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#151820"/>
+      <stop offset="85%" stop-color="#0c0e13"/>
+      <stop offset="100%" stop-color="#1e222c"/>
+    </radialGradient>
+  </defs>
+  <rect x="50" y="8" width="164" height="160" rx="14" fill="#000000" fill-opacity="0.34"/>
+  <rect x="52" y="6" width="160" height="158" rx="12" fill="url(#aluBody)" stroke="#ffffff" stroke-opacity="0.68" stroke-width="1.2"/>
+  <rect x="63" y="16" width="138" height="138" rx="10" fill="url(#aluBay)" stroke="#000000" stroke-opacity="0.34" stroke-width="1"/>
+</svg>

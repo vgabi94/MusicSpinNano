@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "cd-rounded-clamshell",
+  "name": "CD \u00b7 Rounded Clamshell",
+  "author": "MusicSpin",
+  "version": "1.0.0",
+  "theme_hint": "dark",
+  "stage": {
+    "width": 264,
+    "height": 170
+  },
+  "disc": {
+    "center_x": 132,
+    "center_y": 85,
+    "diameter": 116,
+    "rotate_sheen": false
+  },
+  "layers": {
+    "base": "base.svg",
+    "sheen": "sheen.svg",
+    "lid": "lid.svg"
+  }
+}

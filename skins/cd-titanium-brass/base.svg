@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="264" height="170" viewBox="0 0 264 170">
+  <defs>
+    <linearGradient id="tiBody" x1="0%" y1="20%" x2="100%" y2="80%">
+      <stop offset="0%" stop-color="#424752"/>
+      <stop offset="35%" stop-color="#2f343e"/>
+      <stop offset="75%" stop-color="#252932"/>
+      <stop offset="100%" stop-color="#1a1d24"/>
+    </linearGradient>
+    <radialGradient id="tiWell" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0a0c10"/>
+      <stop offset="85%" stop-color="#06070a"/>
+      <stop offset="100%" stop-color="#1c2028"/>
+    </radialGradient>
+  </defs>
+  <rect x="48" y="8" width="168" height="160" rx="13" fill="#000000" fill-opacity="0.34"/>
+  <rect x="50" y="6" width="164" height="158" rx="11" fill="url(#tiBody)" stroke="#ffffff" stroke-opacity="0.24" stroke-width="1.1"/>
+  <rect x="52" y="7" width="160" height="1" fill="#ffffff" fill-opacity="0.16"/>
+  <circle cx="132" cy="85" r="66" fill="url(#tiWell)" stroke="#d9b468" stroke-opacity="0.54" stroke-width="1.5"/>
+</svg>

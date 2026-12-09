@@ -31,6 +31,7 @@ use musicspin_core::playlist_io::{export_playlist_file, import_playlist_file};
 use musicspin_core::queue::PersistedQueue;
 use musicspin_core::radio::{RadioFilter, StationsFile};
 use musicspin_core::settings::AppSettings;
+use musicspin_core::skins::{discover_skins_from_dirs, find_skin_by_id, DiscSkin};
 use musicspin_core::tray::{format_tray_tooltip, is_no_tray_env, TrayLock, APP_TRAY_NAME, TRAY_ARG};
 use musicspin_core::watcher::{LibraryWatcher, DEFAULT_WATCH_DEBOUNCE};
 use slint::winit_030::WinitWindowAccessor;
@@ -141,6 +142,8 @@ struct UiState {
     cached_fav_rows: Vec<SongListItem>,
     favs_window: (usize, usize),
     favs_scroll_y: f32,
+    skins_dir: PathBuf,
+    available_skins: Vec<DiscSkin>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -435,6 +438,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cached_fav_rows: Vec::new(),
         favs_window: (0, 0),
         favs_scroll_y: 0.0,
+        skins_dir: data_dir.skins_dir(),
+        available_skins: discover_skins_from_dirs(&skin_search_dirs(&data_dir)),
     }));
 
     let window = MainWindow::new()?;
@@ -442,6 +447,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     apply_volume_to_ui(&window, &ui_state.borrow());
     {
         let mut st = ui_state.borrow_mut();
+        apply_disc_skin_to_ui(&window, &st, settings.borrow().disc_skin.as_deref());
         sync_eq_to_ui(&window, &st.eq_settings);
         sync_output_devices_to_ui(&window, &st);
         start_output_devices_refresh(&mut st);
@@ -1408,6 +1414,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.on_open_external_url(|url| {
         open_external_url(url.as_str());
     });
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(&settings);
+        let ui_state = Rc::clone(&ui_state);
+        let path = settings_path.clone();
+        window.on_select_disc_skin(move |skin_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let chosen = {
+                let t = skin_id.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            };
+            {
+                let mut s = settings.borrow_mut();
+                s.disc_skin = chosen.clone();
+                s.disc_art_mode = "full".to_string();
+                let _ = s.save(&path);
+            }
+            apply_disc_skin_to_ui(&win, &ui_state.borrow(), chosen.as_deref());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(&settings);
+        let ui_state = Rc::clone(&ui_state);
+        let dir = data_dir.clone();
+        window.on_reload_skins(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.available_skins = discover_skins_from_dirs(&skin_search_dirs(&dir));
+            apply_disc_skin_to_ui(&win, &st, settings.borrow().disc_skin.as_deref());
+        });
+    }
+    {
+        let ui_state = Rc::clone(&ui_state);
+        window.on_open_skins_folder(move || {
+            let skins_dir = ui_state.borrow().skins_dir.clone();
+            open_folder_in_file_manager(&skins_dir);
+        });
+    }
 
     // Settings & library callbacks
     {
@@ -1488,7 +1537,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(win) = weak.upgrade() else { return };
             let mut s = settings.borrow_mut();
             s.theme = if win.get_dark_theme() { "dark" } else { "light" }.to_string();
-            s.disc_art_mode = if win.get_full_disc_art() { "full" } else { "label" }.to_string();
+            s.disc_art_mode = "full".to_string();
             s.spin_enabled = win.get_spin_enabled();
             if !s.spin_enabled {
                 win.set_disc_angle(0.0);
@@ -1799,7 +1848,7 @@ fn pick_and_scan_folder(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
 
 fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
     win.set_dark_theme(s.is_dark());
-    win.set_full_disc_art(s.is_full_disc_art());
+    win.set_full_disc_art(true);
     win.set_spin_enabled(s.spin_enabled);
     if !s.spin_enabled {
         win.set_disc_angle(0.0);
@@ -3057,6 +3106,91 @@ fn format_duration_long(seconds: f64) -> String {
     }
 }
 
+fn skin_search_dirs(data_dir: &DataDirectory) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let portable_skins = data_dir.skins_dir();
+    #[cfg(debug_assertions)]
+    {
+        let repo_skins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skins");
+        if repo_skins.is_dir() && repo_skins != portable_skins {
+            dirs.push(repo_skins);
+        }
+    }
+    dirs.push(portable_skins);
+    dirs
+}
+
+fn load_svg_image(path: &Path) -> Option<Image> {
+    let bytes = std::fs::read(path).ok()?;
+    Image::load_from_svg_data(&bytes).ok()
+}
+
+fn apply_disc_skin_to_ui(win: &MainWindow, state: &UiState, selected_id: Option<&str>) {
+    let resolved = selected_id.and_then(|id| find_skin_by_id(&state.available_skins, id));
+    let active_id = resolved.map(|s| s.id());
+
+    let mut options = Vec::with_capacity(state.available_skins.len() + 1);
+    options.push(SkinOptionItem {
+        id: SharedString::new(),
+        label: SharedString::from("Full disc"),
+        selected: active_id.is_none(),
+    });
+    for skin in &state.available_skins {
+        options.push(SkinOptionItem {
+            id: SharedString::from(skin.id()),
+            label: SharedString::from(skin.name()),
+            selected: active_id == Some(skin.id()),
+        });
+    }
+    win.set_skin_options(ModelRc::new(VecModel::from(options)));
+
+    if let Some(skin) = resolved {
+        if let Some(base_img) = load_svg_image(&skin.base_path) {
+            win.set_skin_base_image(base_img);
+            if let Some(sheen_img) = skin.sheen_path.as_deref().and_then(load_svg_image) {
+                win.set_skin_sheen_image(sheen_img);
+                win.set_skin_has_sheen(true);
+            } else {
+                win.set_skin_has_sheen(false);
+            }
+            if let Some(lid_img) = skin.lid_path.as_deref().and_then(load_svg_image) {
+                win.set_skin_lid_image(lid_img);
+                win.set_skin_has_lid(true);
+            } else {
+                win.set_skin_has_lid(false);
+            }
+            let d = skin.manifest.disc.diameter;
+            win.set_skin_disc_size(d);
+            win.set_skin_disc_x(skin.manifest.disc.center_x - d / 2.0);
+            win.set_skin_disc_y(skin.manifest.disc.center_y - d / 2.0);
+            win.set_skin_selected_label(SharedString::from(skin.name()));
+            win.set_skin_active(true);
+            return;
+        }
+    }
+
+    win.set_skin_active(false);
+    win.set_skin_has_sheen(false);
+    win.set_skin_has_lid(false);
+    win.set_skin_selected_label(SharedString::from("Full disc"));
+}
+
+fn open_folder_in_file_manager(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
 const LICENSE_HEADER: &str = "MusicSpinNano\nCopyright (C) 2026 Gabriel-Eugen Vaduva\n\nThis program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.\n\n";
 const EMBEDDED_LICENSE: &str = include_str!("../../../LICENSE");
 const EMBEDDED_NOTICES_MD: &str = include_str!("../../../THIRD-PARTY-NOTICES.md");
@@ -3553,5 +3687,39 @@ mod tests {
         assert!(!is_safe_external_url("javascript:alert(1)"));
         assert!(!is_safe_external_url("https://example.com/?a=1&b=2"));
         assert!(!is_safe_external_url("https://example.com/foo bar"));
+    }
+
+    #[test]
+    fn bundled_svg_cd_skins_validate_cleanly() {
+        let skins_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skins");
+        let skins = musicspin_core::skins::discover_skins_in_dir(&skins_root);
+        assert_eq!(skins.len(), 6, "expected 6 bundled SVG CD skins");
+        for expected_id in [
+            "cd-graphite-square",
+            "cd-cnc-aluminium",
+            "cd-matte-wall-mount",
+            "cd-rounded-clamshell",
+            "cd-frosted-ice",
+            "cd-titanium-brass",
+        ] {
+            let skin = find_skin_by_id(&skins, expected_id)
+                .unwrap_or_else(|| panic!("missing bundled skin {expected_id}"));
+            assert!(skin.base_path.is_file());
+            assert!(
+                load_svg_image(&skin.base_path).is_some(),
+                "failed to parse base.svg for {expected_id}"
+            );
+            let sheen = skin.sheen_path.as_deref().expect("missing sheen.svg");
+            assert!(
+                load_svg_image(sheen).is_some(),
+                "failed to parse sheen.svg for {expected_id}"
+            );
+            let lid = skin.lid_path.as_deref().expect("missing lid.svg");
+            assert!(
+                load_svg_image(lid).is_some(),
+                "failed to parse lid.svg for {expected_id}"
+            );
+            assert!((110.0..=140.0).contains(&skin.manifest.disc.diameter));
+        }
     }
 }

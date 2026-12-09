@@ -18,7 +18,7 @@ MusicSpinNano itself is licensed under the GNU GPL, version 3 or later (see `LIC
 | [rfd](https://github.com/PolyMeilex/rfd) 0.15 | MIT | Compiled into `musicspin-nano` (native file and folder dialogs) |
 | [clap](https://github.com/clap-rs/clap) 4 | MIT OR Apache-2.0 | Compiled into `music-spin-nano` (command-line parser) |
 | [serde](https://serde.rs) / [serde_json](https://github.com/serde-rs/json) 1 | MIT OR Apache-2.0 | Compiled into `musicspin-nano` and `music-spin-nano` (settings, IPC, MCP) |
-| [chrono](https://github.com/chronotope/chrono) 0.4, [directories](https://github.com/dirs-dev/directories-rs) 6, [rand](https://github.com/rust-random/rand) 0.9, [thiserror](https://github.com/dtolnay/thiserror) 2, [uuid](https://github.com/uuid-rs/uuid) 1, [walkdir](https://github.com/BurntSushi/walkdir) 2 | MIT OR Apache-2.0 (walkdir: Unlicense/MIT) | Compiled into `musicspin-nano` and `music-spin-nano` |
+| [chrono](https://github.com/chronotope/chrono) 0.4, [rand](https://github.com/rust-random/rand) 0.9, [thiserror](https://github.com/dtolnay/thiserror) 2, [uuid](https://github.com/uuid-rs/uuid) 1, [walkdir](https://github.com/BurntSushi/walkdir) 2 | MIT OR Apache-2.0 (walkdir: Unlicense/MIT) | Compiled into `musicspin-nano` and `music-spin-nano` |
 
 ## Licensing notes
 

@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "cd-matte-wall-mount",
+  "name": "CD \u00b7 Matte Wall-Mount",
+  "author": "MusicSpin",
+  "version": "1.0.0",
+  "theme_hint": "light",
+  "stage": {
+    "width": 264,
+    "height": 170
+  },
+  "disc": {
+    "center_x": 132,
+    "center_y": 85,
+    "diameter": 130,
+    "rotate_sheen": false
+  },
+  "layers": {
+    "base": "base.svg",
+    "sheen": "sheen.svg",
+    "lid": "lid.svg"
+  }
+}
