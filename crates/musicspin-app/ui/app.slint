@@ -1014,7 +1014,7 @@ export component MainWindow inherits Window {
 
                 Rectangle {
                     x: 0; y: 3px; width: 220px; height: 3px; border-radius: 1.5px;
-                    background: #ffffff18;
+                    background: Palette.slider-track;
                 }
                 Rectangle {
                     x: 0; y: 3px; width: 220px * parent.display-progress; height: 3px; border-radius: 1.5px;
@@ -1235,7 +1235,7 @@ export component MainWindow inherits Window {
 
                     Rectangle {
                         x: 0; y: 9.5px; width: 136px; height: 3px; border-radius: 1.5px;
-                        background: #ffffff18;
+                        background: Palette.slider-track;
                     }
                     Rectangle {
                         x: 0; y: 9.5px;
@@ -1319,11 +1319,9 @@ export component MainWindow inherits Window {
                         }
                         changed has-hover => {
                             root.hover-info-text = self.has-hover
-                                ? (root.volume-is-bit-perfect && root.volume-icon-state != 0
-                                    ? "Bit-perfect: the samples are left untouched"
-                                    : (root.volume-in-db
-                                        ? "Type a volume: -12, -12.5 dB, +3 dB, 40%"
-                                        : "Type a volume: 37, 37.5, +5, -10%"))
+                                ? (root.volume-in-db
+                                    ? "Type a volume: -12, -12.5 dB, +3 dB, 40%"
+                                    : "Type a volume: 37, 37.5, +5, -10%")
                                 : "";
                         }
                     }
@@ -3020,7 +3018,7 @@ export component MainWindow inherits Window {
 
                             Rectangle {
                                 x: 0; y: 7.5px; width: parent.width; height: 3px; border-radius: 1.5px;
-                                background: #ffffff18;
+                                background: Palette.slider-track;
                             }
                             Rectangle {
                                 x: 0; y: 7.5px;
@@ -3439,7 +3437,7 @@ export component MainWindow inherits Window {
                             // 0 dB center reference hairline
                             Rectangle {
                                 x: 8px; y: 61px; width: parent.width - 16px; height: 1px;
-                                background: #ffffff18;
+                                background: Palette.slider-track;
                             }
 
                             HorizontalLayout {
@@ -3464,7 +3462,7 @@ export component MainWindow inherits Window {
                                         width: 3px;
                                         height: parent.track-h;
                                         border-radius: 1.5px;
-                                        background: #ffffff14;
+                                        background: Palette.slider-track;
                                     }
 
                                     // Bipolar accent bar from 0 dB center
