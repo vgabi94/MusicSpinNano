@@ -1121,7 +1121,7 @@ fn map_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
     })
 }
 
-fn matches_radio_filter(
+pub fn matches_radio_filter(
     track: &TrackRecord,
     filter: &RadioFilter,
     favorites: &HashSet<String>,
@@ -1218,14 +1218,17 @@ fn matches_radio_filter(
     true
 }
 
+pub fn split_track_genres(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split([';', '/', ',', '|'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn matches_any_genre(track_genre: Option<&str>, targets: &[String]) -> bool {
     let Some(raw) = track_genre else {
         return false;
     };
-    raw.split([';', '/', ',', '|'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .any(|g| targets.iter().any(|t| t.eq_ignore_ascii_case(g)))
+    split_track_genres(raw).any(|g| targets.iter().any(|t| t.eq_ignore_ascii_case(g)))
 }
 
 fn matches_any_search(track: &TrackRecord, queries: &[String]) -> bool {

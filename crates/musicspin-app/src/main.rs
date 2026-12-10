@@ -29,7 +29,10 @@ use musicspin_core::playback::engine::PlaybackEngine;
 use musicspin_core::playback::{PlaybackState, RepeatMode};
 use musicspin_core::playlist_io::{export_playlist_file, import_playlist_file};
 use musicspin_core::queue::PersistedQueue;
-use musicspin_core::radio::{RadioFilter, StationsFile};
+use musicspin_core::radio::{
+    build_radio_preview, count_radio_matches, suggest_radio_filters, RadioBuildPreview,
+    RadioFilter, RadioSuggestion, RadioToken, RadioTokenKind, RecentStation, StationsFile,
+};
 use musicspin_core::settings::{AppSettings, MAX_SPIN_SPEED_RPM, MIN_SPIN_SPEED_RPM};
 use musicspin_core::skins::{
     discover_skins_from_dirs, find_skin_by_id, DiscSkin, JEWEL_CASE_SKIN_ID,
@@ -158,6 +161,184 @@ struct UiState {
     favs_scroll_y: f32,
     skins_dir: PathBuf,
     available_skins: Vec<DiscSkin>,
+    radio_builder: RadioBuilderState,
+    recent_stations_cache: Vec<RecentStation>,
+}
+
+const RADIO_SUGGESTION_LIMIT: usize = 16;
+
+#[derive(Debug, Clone, Default)]
+struct RadioBuilderState {
+    tokens: Vec<RadioToken>,
+    draft: String,
+    hi_res: bool,
+    favorites: bool,
+    prefer_favorites: bool,
+    active_facet: Option<RadioTokenKind>,
+    suggestions: Vec<RadioSuggestion>,
+    suggestions_dismissed: bool,
+}
+
+impl RadioBuilderState {
+    fn facet_from_id(id: i32) -> Option<RadioTokenKind> {
+        match id {
+            1 => Some(RadioTokenKind::Genre),
+            2 => Some(RadioTokenKind::Artist),
+            3 => Some(RadioTokenKind::Year),
+            4 => Some(RadioTokenKind::Format),
+            _ => None,
+        }
+    }
+
+    fn facet_to_id(kind: Option<RadioTokenKind>) -> i32 {
+        match kind {
+            Some(RadioTokenKind::Genre) => 1,
+            Some(RadioTokenKind::Artist) => 2,
+            Some(RadioTokenKind::Year) => 3,
+            Some(RadioTokenKind::Format) => 4,
+            _ => 0,
+        }
+    }
+
+    fn has_filters(&self) -> bool {
+        !self.tokens.is_empty()
+            || !self.draft.trim().is_empty()
+            || self.hi_res
+            || self.favorites
+            || self.prefer_favorites
+    }
+
+    fn add_or_update_token(&mut self, token: RadioToken) {
+        if let Some(existing) = self.tokens.iter_mut().find(|t| t.matches_identity(&token)) {
+            existing.excluded = token.excluded;
+            existing.value = token.value;
+        } else {
+            self.tokens.push(token);
+        }
+    }
+
+    fn set_draft(&mut self, text: String) {
+        self.draft = text;
+        self.suggestions_dismissed = false;
+    }
+
+    fn commit_draft(&mut self) -> Result<bool, String> {
+        match RadioToken::parse_input(&self.draft) {
+            Ok(Some(tok)) => {
+                self.add_or_update_token(tok);
+                self.draft.clear();
+                self.active_facet = None;
+                self.suggestions_dismissed = false;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(musicspin_core::Error::InvalidArgument(msg)) => Err(msg),
+            Err(other) => Err(other.to_string()),
+        }
+    }
+
+    fn pick_suggestion(&mut self, index: usize, force_exclude: bool) -> bool {
+        let Some(sug) = self.suggestions.get(index).cloned() else {
+            return false;
+        };
+        let tok = sug.to_token(if force_exclude { Some(true) } else { None });
+        self.add_or_update_token(tok);
+        self.draft.clear();
+        self.active_facet = None;
+        self.suggestions_dismissed = false;
+        true
+    }
+
+    fn toggle_chip(&mut self, index: usize) {
+        if let Some(tok) = self.tokens.get_mut(index) {
+            tok.excluded = !tok.excluded;
+        }
+    }
+
+    fn remove_chip(&mut self, index: usize) {
+        if index < self.tokens.len() {
+            self.tokens.remove(index);
+        }
+    }
+
+    fn toggle_facet(&mut self, facet_id: i32) {
+        let target = Self::facet_from_id(facet_id);
+        if self.active_facet == target {
+            self.active_facet = None;
+        } else {
+            self.active_facet = target;
+            self.suggestions_dismissed = false;
+        }
+    }
+
+    fn dismiss_suggestions(&mut self) {
+        self.active_facet = None;
+        self.suggestions_dismissed = true;
+    }
+
+    fn toggle_flag(&mut self, flag_id: i32) {
+        match flag_id {
+            0 => self.hi_res = !self.hi_res,
+            1 => {
+                self.favorites = !self.favorites;
+                if self.favorites {
+                    self.prefer_favorites = false;
+                }
+            }
+            2 => {
+                self.prefer_favorites = !self.prefer_favorites;
+                if self.prefer_favorites {
+                    self.favorites = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tokens.clear();
+        self.draft.clear();
+        self.hi_res = false;
+        self.favorites = false;
+        self.prefer_favorites = false;
+        self.active_facet = None;
+        self.suggestions.clear();
+        self.suggestions_dismissed = false;
+    }
+
+    fn load_filter(&mut self, filter: &RadioFilter) {
+        self.tokens = filter.to_tokens();
+        self.draft.clear();
+        self.hi_res = filter.hi_res;
+        self.favorites = filter.favorites;
+        self.prefer_favorites = filter.prefer_favorites;
+        self.active_facet = None;
+        self.suggestions_dismissed = false;
+    }
+
+    fn preview(&self) -> RadioBuildPreview {
+        build_radio_preview(
+            &self.tokens,
+            &self.draft,
+            self.hi_res,
+            self.favorites,
+            self.prefer_favorites,
+        )
+    }
+
+    fn recompute_suggestions(&mut self, tracks: &[TrackRecord]) {
+        if self.suggestions_dismissed && self.active_facet.is_none() {
+            self.suggestions.clear();
+            return;
+        }
+        self.suggestions = suggest_radio_filters(
+            tracks,
+            self.active_facet,
+            &self.draft,
+            &self.tokens,
+            RADIO_SUGGESTION_LIMIT,
+        );
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -464,6 +645,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         favs_scroll_y: 0.0,
         skins_dir: data_dir.skins_dir(),
         available_skins: discover_skins_from_dirs(&skin_search_dirs(&data_dir)),
+        radio_builder: RadioBuilderState::default(),
+        recent_stations_cache: Vec::new(),
     }));
 
     let window = MainWindow::new()?;
@@ -1390,9 +1573,123 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut st = ui_state.borrow_mut();
             st.engine.end_radio();
             save_persisted_queue(&mut st);
-            sync_saved_stations_to_ui(&win, &st.stations_path);
+            sync_stations_to_ui(&win, &mut st);
+            sync_radio_builder_to_ui(&win, &mut st);
             sync_playback_to_ui(&win, &mut st);
             refresh_active_view(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_radio_query_edited(move |query| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.radio_builder.set_draft(query.to_string());
+            sync_radio_builder_to_ui(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_commit_radio_query(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            match st.radio_builder.commit_draft() {
+                Ok(true) => {
+                    win.set_radio_filter_query(SharedString::new());
+                    sync_radio_builder_to_ui(&win, &mut st);
+                }
+                Ok(false) => {
+                    // Empty input: pressing Enter starts radio if pool is non-empty
+                    let preview = st.radio_builder.preview();
+                    if preview.draft_error.is_none() {
+                        start_radio_with_filter(&win, &db.borrow(), &mut st, preview.filter);
+                    }
+                }
+                Err(_) => {
+                    sync_radio_builder_to_ui(&win, &mut st);
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_pick_radio_suggestion(move |idx, force_exclude| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if idx >= 0 && st.radio_builder.pick_suggestion(idx as usize, force_exclude) {
+                win.set_radio_filter_query(SharedString::new());
+                sync_radio_builder_to_ui(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_dismiss_radio_suggestions(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.radio_builder.dismiss_suggestions();
+            sync_radio_builder_to_ui(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_toggle_radio_facet(move |facet_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.radio_builder.toggle_facet(facet_id);
+            sync_radio_builder_to_ui(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_toggle_radio_chip(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if idx >= 0 {
+                st.radio_builder.toggle_chip(idx as usize);
+                sync_radio_builder_to_ui(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_remove_radio_chip(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if idx >= 0 {
+                st.radio_builder.remove_chip(idx as usize);
+                sync_radio_builder_to_ui(&win, &mut st);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_clear_radio_filters(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.radio_builder.clear();
+            win.set_radio_filter_query(SharedString::new());
+            win.set_radio_save_open(false);
+            sync_radio_builder_to_ui(&win, &mut st);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_toggle_radio_flag(move |flag_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.radio_builder.toggle_flag(flag_id);
+            sync_radio_builder_to_ui(&win, &mut st);
         });
     }
     {
@@ -1401,44 +1698,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_state = Rc::clone(&ui_state);
         window.on_start_custom_radio(move || {
             let Some(win) = weak.upgrade() else { return };
-            let filter = build_radio_filter_from_ui(&win);
-            let pool = db.borrow().radio_pool(&filter).unwrap_or_default();
-            if pool.is_empty() {
+            let mut st = ui_state.borrow_mut();
+            let preview = st.radio_builder.preview();
+            if preview.draft_error.is_some() {
+                sync_radio_builder_to_ui(&win, &mut st);
                 return;
             }
-            let favs = db.borrow().list_favorite_ids().unwrap_or_default();
-            let mut st = ui_state.borrow_mut();
-            if st.engine.start_radio(pool, filter.clone(), favs, true).is_ok() {
-                if let Ok(mut stations) = StationsFile::load(&st.stations_path) {
-                    stations.record_recent(filter);
-                    let _ = stations.save(&st.stations_path);
-                }
-                st.last_track_id = None;
-                sync_playback_to_ui(&win, &mut st);
-                refresh_active_view(&win, &mut st);
+            if preview.draft_token.is_some() {
+                let _ = st.radio_builder.commit_draft();
+                win.set_radio_filter_query(SharedString::new());
             }
+            st.radio_builder.dismiss_suggestions();
+            sync_radio_builder_to_ui(&win, &mut st);
+            start_radio_with_filter(&win, &db.borrow(), &mut st, preview.filter);
         });
     }
     {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
-        window.on_save_custom_station(move || {
+        window.on_prepare_save_station(move || {
             let Some(win) = weak.upgrade() else { return };
-            let filter = build_radio_filter_from_ui(&win);
+            let mut st = ui_state.borrow_mut();
+            let preview = st.radio_builder.preview();
+            if preview.draft_error.is_some() {
+                return;
+            }
+            st.radio_builder.dismiss_suggestions();
+            sync_radio_builder_to_ui(&win, &mut st);
+            win.set_radio_save_name(SharedString::from(preview.filter.describe()));
+            win.set_radio_save_open(true);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_save_custom_station(move |station_name| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let preview = st.radio_builder.preview();
+            if preview.draft_error.is_some() {
+                return;
+            }
             let name = {
-                let raw = win.get_radio_filter_query().to_string();
-                let trimmed = raw.trim();
+                let trimmed = station_name.trim();
                 if !trimmed.is_empty() {
                     trimmed.to_string()
                 } else {
-                    filter.describe()
+                    preview.filter.describe()
                 }
             };
-            let st = ui_state.borrow();
             if let Ok(mut stations) = StationsFile::load(&st.stations_path) {
-                if stations.save_station(name, filter, true).is_ok() {
+                if stations.save_station(name.clone(), preview.filter, true).is_ok() {
                     let _ = stations.save(&st.stations_path);
-                    sync_saved_stations_to_ui(&win, &st.stations_path);
+                    sync_stations_to_ui(&win, &mut st);
+                    win.set_radio_stations_tab(0);
+                    set_status_notice(
+                        &win,
+                        &mut st,
+                        &format!("Saved station \"{name}\""),
+                        Some(Duration::from_secs(3)),
+                    );
                 }
             }
         });
@@ -1460,16 +1779,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             else {
                 return;
             };
-            let pool = db.borrow().radio_pool(&found.filter).unwrap_or_default();
-            if pool.is_empty() {
+            start_radio_with_filter(&win, &db.borrow(), &mut st, found.filter);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_load_saved_station(move |station_name| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let Ok(stations) = StationsFile::load(&st.stations_path) else {
                 return;
-            }
-            let favs = db.borrow().list_favorite_ids().unwrap_or_default();
-            if st.engine.start_radio(pool, found.filter, favs, true).is_ok() {
-                st.last_track_id = None;
-                sync_playback_to_ui(&win, &mut st);
-                refresh_active_view(&win, &mut st);
-            }
+            };
+            let Some(found) = stations
+                .saved
+                .into_iter()
+                .find(|s| s.name.eq_ignore_ascii_case(station_name.as_str()))
+            else {
+                return;
+            };
+            st.radio_builder.load_filter(&found.filter);
+            win.set_radio_filter_query(SharedString::new());
+            win.set_radio_save_open(false);
+            sync_radio_builder_to_ui(&win, &mut st);
         });
     }
     {
@@ -1477,13 +1809,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_state = Rc::clone(&ui_state);
         window.on_delete_saved_station(move |station_name| {
             let Some(win) = weak.upgrade() else { return };
-            let st = ui_state.borrow();
+            let mut st = ui_state.borrow_mut();
             if let Ok(mut stations) = StationsFile::load(&st.stations_path) {
                 if stations.delete_station(station_name.as_str()) {
                     let _ = stations.save(&st.stations_path);
-                    sync_saved_stations_to_ui(&win, &st.stations_path);
+                    sync_stations_to_ui(&win, &mut st);
                 }
             }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_start_recent_station(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if idx < 0 {
+                return;
+            }
+            let Some(recent) = st.recent_stations_cache.get(idx as usize).cloned() else {
+                return;
+            };
+            start_radio_with_filter(&win, &db.borrow(), &mut st, recent.filter);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        window.on_load_recent_station(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            if idx < 0 {
+                return;
+            }
+            let Some(recent) = st.recent_stations_cache.get(idx as usize).cloned() else {
+                return;
+            };
+            st.radio_builder.load_filter(&recent.filter);
+            win.set_radio_filter_query(SharedString::new());
+            win.set_radio_save_open(false);
+            sync_radio_builder_to_ui(&win, &mut st);
         });
     }
 
@@ -1922,29 +2288,90 @@ fn switch_view_mode(win: &MainWindow, _db: &LibraryDb, state: &mut UiState, mode
         win.set_selected_album_id(SharedString::new());
     }
     if mode == 5 {
-        sync_saved_stations_to_ui(win, &state.stations_path);
+        sync_stations_to_ui(win, state);
+        sync_radio_builder_to_ui(win, state);
+    } else {
+        state.radio_builder.dismiss_suggestions();
+        win.set_radio_save_open(false);
     }
     refresh_active_view(win, state);
 }
 
-fn build_radio_filter_from_ui(win: &MainWindow) -> RadioFilter {
-    let raw = win.get_radio_filter_query().to_string();
-    let trimmed = raw.trim();
-    RadioFilter {
-        searches: if trimmed.is_empty() {
-            None
-        } else {
-            Some(vec![trimmed.to_string()])
-        },
-        hi_res: win.get_radio_hires_only(),
-        favorites: win.get_radio_favorites_only(),
-        ..Default::default()
+fn start_radio_with_filter(
+    win: &MainWindow,
+    db: &LibraryDb,
+    state: &mut UiState,
+    filter: RadioFilter,
+) {
+    let pool = db.radio_pool(&filter).unwrap_or_default();
+    if pool.is_empty() {
+        set_status_notice(
+            win,
+            state,
+            "No tracks match this radio station",
+            Some(Duration::from_secs(3)),
+        );
+        return;
+    }
+    let favs = db.list_favorite_ids().unwrap_or_default();
+    if state.engine.start_radio(pool, filter.clone(), favs, true).is_ok() {
+        if let Ok(mut stations) = StationsFile::load(&state.stations_path) {
+            stations.record_recent(filter);
+            let _ = stations.save(&state.stations_path);
+        }
+        sync_stations_to_ui(win, state);
+        state.last_track_id = None;
+        sync_playback_to_ui(win, state);
+        refresh_active_view(win, state);
     }
 }
 
-fn sync_saved_stations_to_ui(win: &MainWindow, stations_path: &Path) {
-    let items: Vec<SavedStationItem> = StationsFile::load(stations_path)
-        .unwrap_or_default()
+fn sync_radio_builder_to_ui(win: &MainWindow, state: &mut UiState) {
+    state.radio_builder.recompute_suggestions(&state.all_tracks);
+    let preview = state.radio_builder.preview();
+    let match_count = count_radio_matches(&state.all_tracks, &preview.filter, &state.favorite_ids);
+
+    let chips: Vec<RadioChipItem> = state
+        .radio_builder
+        .tokens
+        .iter()
+        .map(|tok| RadioChipItem {
+            kind_label: SharedString::from(tok.kind.short_label()),
+            label: SharedString::from(tok.display_label()),
+            excluded: tok.excluded,
+        })
+        .collect();
+    win.set_radio_chips(ModelRc::new(VecModel::from(chips)));
+
+    let suggestions: Vec<RadioSuggestionItem> = state
+        .radio_builder
+        .suggestions
+        .iter()
+        .map(|sug| RadioSuggestionItem {
+            kind_label: SharedString::from(sug.kind.short_label()),
+            value: SharedString::from(sug.value.as_str()),
+            count: sug.track_count as i32,
+            excluded: sug.excluded,
+        })
+        .collect();
+    win.set_radio_suggestions(ModelRc::new(VecModel::from(suggestions)));
+
+    win.set_radio_active_facet(RadioBuilderState::facet_to_id(
+        state.radio_builder.active_facet,
+    ));
+    win.set_radio_hires_only(state.radio_builder.hi_res);
+    win.set_radio_favorites_only(state.radio_builder.favorites);
+    win.set_radio_prefer_favorites(state.radio_builder.prefer_favorites);
+    win.set_radio_has_filters(state.radio_builder.has_filters());
+    win.set_radio_match_count(match_count as i32);
+    win.set_radio_draft_error(SharedString::from(
+        preview.draft_error.as_deref().unwrap_or(""),
+    ));
+}
+
+fn sync_stations_to_ui(win: &MainWindow, state: &mut UiState) {
+    let stations = StationsFile::load(&state.stations_path).unwrap_or_default();
+    let saved_items: Vec<SavedStationItem> = stations
         .saved
         .into_iter()
         .map(|s| SavedStationItem {
@@ -1952,7 +2379,19 @@ fn sync_saved_stations_to_ui(win: &MainWindow, stations_path: &Path) {
             description: SharedString::from(s.filter.describe()),
         })
         .collect();
-    win.set_saved_stations(ModelRc::new(VecModel::from(items)));
+    win.set_saved_stations(ModelRc::new(VecModel::from(saved_items)));
+
+    let recent_items: Vec<RecentStationItem> = stations
+        .recent
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| RecentStationItem {
+            index: idx as i32,
+            description: SharedString::from(r.filter.describe()),
+        })
+        .collect();
+    state.recent_stations_cache = stations.recent;
+    win.set_recent_stations(ModelRc::new(VecModel::from(recent_items)));
 }
 
 fn set_status_notice(win: &MainWindow, state: &mut UiState, text: &str, ttl: Option<Duration>) {
@@ -2369,7 +2808,7 @@ fn refresh_library_cache(win: &MainWindow, db: &LibraryDb, state: &mut UiState) 
         })
         .collect();
     win.set_library_folders(ModelRc::new(VecModel::from(folder_items)));
-    sync_saved_stations_to_ui(win, &state.stations_path);
+    sync_stations_to_ui(win, state);
 
     state.all_tracks = db.list_tracks(50_000).unwrap_or_default();
     state.all_albums = db.list_albums().unwrap_or_default();
@@ -2393,6 +2832,7 @@ fn refresh_favorites_cache(win: &MainWindow, db: &LibraryDb, state: &mut UiState
         .map(|t| t.album_id.clone())
         .collect();
     win.set_favorites_count_text(SharedString::from(state.favorite_tracks.len().to_string()));
+    sync_radio_builder_to_ui(win, state);
 }
 
 fn apply_handover_to_ui(
@@ -4259,5 +4699,125 @@ mod tests {
             );
             assert!((110.0..=140.0).contains(&skin.manifest.disc.diameter));
         }
+    }
+
+    #[test]
+    fn radio_builder_state_workflow_chips_facets_flags_and_errors() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str, year: i32, fmt: &str, hi_res: bool| {
+            let path = format!("/music/{id}.{fmt}");
+            TrackRecord {
+                id: id.into(),
+                path_key: path.to_lowercase(),
+                path,
+                folder_id: "f1".into(),
+                title: title.into(),
+                artist: artist.into(),
+                album_artist: artist.into(),
+                album: format!("{artist} Album"),
+                album_id: format!("alb-{artist}"),
+                track_number: Some(1),
+                disc_number: Some(1),
+                year: Some(year),
+                genre: Some(genre.into()),
+                duration_seconds: 210.0,
+                format: fmt.into(),
+                sample_rate: if hi_res { 96_000 } else { 44_100 },
+                bits_per_sample: Some(if hi_res { 24 } else { 16 }),
+                bitrate_kbps: Some(900),
+                channels: 2,
+                is_lossless: fmt == "FLAC",
+                is_hi_res: hi_res,
+                has_embedded_cover: false,
+                replaygain_track_gain: None,
+                replaygain_track_peak: None,
+                replaygain_album_gain: None,
+                replaygain_album_peak: None,
+                size_bytes: 1_000_000,
+                modified_utc: 0,
+            }
+        };
+        let tracks = vec![
+            mk("1", "So What", "Miles Davis", "Jazz", 1959, "FLAC", true),
+            mk("2", "Blue in Green", "Miles Davis", "Jazz", 1959, "FLAC", true),
+            mk("3", "Enter Sandman", "Metallica", "Metal", 1991, "MP3", false),
+            mk("4", "Come As You Are", "Nirvana", "Rock; Grunge", 1991, "FLAC", false),
+        ];
+        let favs: HashSet<String> = ["1".to_string(), "4".to_string()].into_iter().collect();
+
+        let mut b = RadioBuilderState::default();
+        assert!(!b.has_filters());
+        assert_eq!(count_radio_matches(&tracks, &b.preview().filter, &favs), 4);
+
+        // Open Genre facet -> lists Jazz, Metal, Rock, Grunge
+        b.toggle_facet(1);
+        assert_eq!(b.active_facet, Some(RadioTokenKind::Genre));
+        b.recompute_suggestions(&tracks);
+        assert!(b.suggestions.iter().any(|s| s.value == "Jazz" && s.track_count == 2));
+
+        // Pick Jazz (include) -> creates chip, clears facet, updates live count to 2
+        let jazz_idx = b.suggestions.iter().position(|s| s.value == "Jazz").unwrap();
+        assert!(b.pick_suggestion(jazz_idx, false));
+        assert!(b.active_facet.is_none());
+        assert_eq!(b.tokens.len(), 1);
+        assert_eq!(b.tokens[0].display_label(), "Jazz");
+        assert_eq!(count_radio_matches(&tracks, &b.preview().filter, &favs), 2);
+
+        // Toggle Jazz chip to Exclude -> matches the 2 non-Jazz tracks
+        b.toggle_chip(0);
+        assert!(b.tokens[0].excluded);
+        assert_eq!(b.tokens[0].display_label(), "−Jazz");
+        assert_eq!(count_radio_matches(&tracks, &b.preview().filter, &favs), 2);
+
+        // Typing invalid syntax surfaces draft_error and commit_draft rejects without clearing
+        b.set_draft("bpm:120".into());
+        assert!(b.preview().draft_error.is_some());
+        assert!(b.commit_draft().is_err());
+        assert_eq!(b.draft, "bpm:120");
+
+        // Typing "-metal" previews 1 matching track (Nirvana) and commits cleanly
+        b.set_draft("-genre:Metal".into());
+        assert!(b.preview().draft_error.is_none());
+        assert_eq!(count_radio_matches(&tracks, &b.preview().filter, &favs), 1);
+        assert_eq!(b.commit_draft(), Ok(true));
+        assert!(b.draft.is_empty());
+        assert_eq!(b.tokens.len(), 2);
+
+        // Empty commit returns Ok(false) (ready to start radio)
+        assert_eq!(b.commit_draft(), Ok(false));
+
+        // Force-excluding a suggestion from Format facet
+        b.toggle_facet(4);
+        b.recompute_suggestions(&tracks);
+        let mp3_idx = b.suggestions.iter().position(|s| s.value == "MP3").unwrap();
+        assert!(b.pick_suggestion(mp3_idx, true));
+        assert!(b.tokens.iter().any(|t| t.kind == RadioTokenKind::Format && t.value == "MP3" && t.excluded));
+
+        // Flags: favorites and prefer_favorites are mutually exclusive
+        b.toggle_flag(0); // hi_res on
+        b.toggle_flag(1); // favorites on
+        assert!(b.hi_res && b.favorites && !b.prefer_favorites);
+        b.toggle_flag(2); // prefer_favorites on -> turns favorites off
+        assert!(b.hi_res && !b.favorites && b.prefer_favorites);
+
+        // Save/load roundtrip preserves chips & flags
+        let saved_filter = b.preview().filter;
+        b.clear();
+        assert!(!b.has_filters());
+        b.load_filter(&saved_filter);
+        assert_eq!(b.preview().filter, saved_filter);
+        assert!(b.hi_res && b.prefer_favorites && !b.favorites);
+        assert_eq!(b.tokens.len(), 3);
+
+        // Remove chip shrinks token list
+        b.remove_chip(0);
+        assert_eq!(b.tokens.len(), 2);
+
+        // Dismiss suggestions clears active facet & list
+        b.toggle_facet(2);
+        b.recompute_suggestions(&tracks);
+        assert!(!b.suggestions.is_empty());
+        b.dismiss_suggestions();
+        b.recompute_suggestions(&tracks);
+        assert!(b.suggestions.is_empty());
     }
 }

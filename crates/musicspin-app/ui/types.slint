@@ -49,6 +49,24 @@ export struct SavedStationItem {
     description: string,
 }
 
+export struct RecentStationItem {
+    index: int,
+    description: string,
+}
+
+export struct RadioChipItem {
+    kind-label: string,
+    label: string,
+    excluded: bool,
+}
+
+export struct RadioSuggestionItem {
+    kind-label: string,
+    value: string,
+    count: int,
+    excluded: bool,
+}
+
 export struct OutputDeviceItem {
     label: string,
     selected: bool,

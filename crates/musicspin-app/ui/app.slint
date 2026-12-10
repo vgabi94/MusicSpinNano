@@ -5,12 +5,14 @@ import "../../../assets/fonts/Inter-Bold.ttf";
 import { Palette } from "theme.slint";
 import {
     QueueTrackItem, AlbumListItem, SongListItem, PlaylistListItem,
-    FolderListItem, SavedStationItem, OutputDeviceItem, EqPresetItem,
+    FolderListItem, SavedStationItem, RecentStationItem, RadioChipItem,
+    RadioSuggestionItem, OutputDeviceItem, EqPresetItem,
     EqBandItem, NoticeItem, SkinOptionItem
 } from "types.slint";
 export {
     QueueTrackItem, AlbumListItem, SongListItem, PlaylistListItem,
-    FolderListItem, SavedStationItem, OutputDeviceItem, EqPresetItem,
+    FolderListItem, SavedStationItem, RecentStationItem, RadioChipItem,
+    RadioSuggestionItem, OutputDeviceItem, EqPresetItem,
     EqBandItem, NoticeItem, SkinOptionItem
 }
 import {
@@ -162,8 +164,19 @@ export component MainWindow inherits Window {
     in-out property <[FolderListItem]> library-folders: [];
     in-out property <bool> radio-hires-only: false;
     in-out property <bool> radio-favorites-only: false;
+    in-out property <bool> radio-prefer-favorites: false;
     in-out property <string> radio-filter-query: "";
+    in-out property <[RadioChipItem]> radio-chips: [];
+    in-out property <[RadioSuggestionItem]> radio-suggestions: [];
+    in-out property <int> radio-active-facet: 0;
+    in-out property <int> radio-match-count: 0;
+    in-out property <string> radio-draft-error: "";
+    in-out property <bool> radio-has-filters: false;
+    in-out property <bool> radio-save-open: false;
+    in-out property <string> radio-save-name: "";
+    in-out property <int> radio-stations-tab: 0;
     in-out property <[SavedStationItem]> saved-stations: [];
+    in-out property <[RecentStationItem]> recent-stations: [];
     in-out property <bool> eq-enabled: false;
     in-out property <string> eq-preset-label: "Flat";
     in-out property <string> eq-headroom-text: "";
@@ -217,9 +230,22 @@ export component MainWindow inherits Window {
     callback viewport-scrolled(int, float);
     callback end-radio();
     callback start-custom-radio();
-    callback save-custom-station();
+    callback save-custom-station(string);
+    callback prepare-save-station();
     callback start-saved-station(string);
+    callback load-saved-station(string);
     callback delete-saved-station(string);
+    callback start-recent-station(int);
+    callback load-recent-station(int);
+    callback radio-query-edited(string);
+    callback commit-radio-query();
+    callback pick-radio-suggestion(int, bool);
+    callback dismiss-radio-suggestions();
+    callback toggle-radio-facet(int);
+    callback toggle-radio-chip(int);
+    callback remove-radio-chip(int);
+    callback clear-radio-filters();
+    callback toggle-radio-flag(int);
     callback select-menu-item(string);
     callback settings-changed();
     callback select-eq-preset(string);
@@ -687,8 +713,19 @@ export component MainWindow inherits Window {
                     radio-pool-text: root.radio-pool-text;
                     radio-hires-only <=> root.radio-hires-only;
                     radio-favorites-only <=> root.radio-favorites-only;
+                    radio-prefer-favorites <=> root.radio-prefer-favorites;
                     radio-filter-query <=> root.radio-filter-query;
+                    radio-chips: root.radio-chips;
+                    radio-suggestions: root.radio-suggestions;
+                    radio-active-facet: root.radio-active-facet;
+                    radio-match-count: root.radio-match-count;
+                    radio-draft-error: root.radio-draft-error;
+                    radio-has-filters: root.radio-has-filters;
+                    radio-save-open <=> root.radio-save-open;
+                    radio-save-name <=> root.radio-save-name;
+                    radio-stations-tab <=> root.radio-stations-tab;
                     saved-stations: root.saved-stations;
+                    recent-stations: root.recent-stations;
                     albums-list: root.albums-list;
                     albums-total-rows: root.albums-total-rows;
                     albums-scroll-y <=> root.albums-scroll-y;
@@ -712,9 +749,22 @@ export component MainWindow inherits Window {
                     save-queue-as-playlist(n) => { root.save-queue-as-playlist(n); }
                     end-radio => { root.end-radio(); }
                     start-custom-radio => { root.start-custom-radio(); }
-                    save-custom-station => { root.save-custom-station(); }
+                    save-custom-station(n) => { root.save-custom-station(n); }
+                    prepare-save-station => { root.prepare-save-station(); }
                     start-saved-station(n) => { root.start-saved-station(n); }
+                    load-saved-station(n) => { root.load-saved-station(n); }
                     delete-saved-station(n) => { root.delete-saved-station(n); }
+                    start-recent-station(i) => { root.start-recent-station(i); }
+                    load-recent-station(i) => { root.load-recent-station(i); }
+                    radio-query-edited(q) => { root.radio-query-edited(q); }
+                    commit-radio-query => { root.commit-radio-query(); }
+                    pick-radio-suggestion(i, ex) => { root.pick-radio-suggestion(i, ex); }
+                    dismiss-radio-suggestions => { root.dismiss-radio-suggestions(); }
+                    toggle-radio-facet(f) => { root.toggle-radio-facet(f); }
+                    toggle-radio-chip(i) => { root.toggle-radio-chip(i); }
+                    remove-radio-chip(i) => { root.remove-radio-chip(i); }
+                    clear-radio-filters => { root.clear-radio-filters(); }
+                    toggle-radio-flag(f) => { root.toggle-radio-flag(f); }
                     open-album(id) => { root.open-album(id); }
                     close-album => { root.close-album(); }
                     play-album(id) => { root.play-album(id); }
