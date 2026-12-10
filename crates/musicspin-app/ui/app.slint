@@ -17,6 +17,7 @@ import {
     Hairline, ToggleSwitch, IconButton, FilterChip, ListScrollBar,
     SettingRow, HorizontalSlider
 } from "components.slint";
+import { PlayerDeck } from "deck.slint";
 import {
     IconHamburger, IconSettings, IconQueue, IconPlaylist, IconAlbum, IconRadio,
     IconPlay, IconPause, IconPrev, IconNext, IconShuffle, IconRepeat, IconRepeatOne,
@@ -358,826 +359,322 @@ export component MainWindow inherits Window {
         clip: true;
         background: @linear-gradient(180deg, Palette.chassis-top 0%, Palette.chassis-bottom 100%);
 
-        // ───────── TOP BAR (38px) ─────────
-        Rectangle {
-            x: 0;
-            y: 0;
-            width: parent.width;
-            height: 38px;
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
 
-            // Drag handle covering top bar behind controls (wide unobstructed drag area at x:94..198)
-            TouchArea {
-                width: parent.width;
-                height: parent.height;
-                pointer-event(event) => {
-                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                        key-scope.focus();
-                        root.window-drag();
-                    }
-                }
-            }
-
+            // ───────── TOP BAR (38px) ─────────
             Rectangle {
-                x: 0; y: 37px; width: parent.width; height: 1px;
-                background: Palette.hairline;
-            }
+                height: 38px;
+                vertical-stretch: 0;
 
-            // Left cluster: App icon + Hamburger + Settings cog
-            Image {
-                x: 12px;
-                y: 9px;
-                width: 20px;
-                height: 20px;
-                source: @image-url("../../../assets/app-icon.png");
-            }
-
-            IconButton {
-                x: 38px;
-                y: 6px;
-                active: root.menu-open;
-                clicked => {
-                    root.settings-open = false;
-                    root.filter-open = false;
-                    root.menu-open = !root.menu-open;
-                }
-                hovered(h) => { root.hover-info-text = h ? "Menu" : ""; }
-                IconHamburger { x: 5px; y: 5px; tint: root.menu-open ? Palette.fg-primary : Palette.icon-default; }
-            }
-
-            IconButton {
-                x: 66px;
-                y: 6px;
-                active: root.settings-open;
-                clicked => {
-                    root.menu-open = false;
-                    root.filter-open = false;
-                    root.settings-open = !root.settings-open;
-                }
-                hovered(h) => { root.hover-info-text = h ? "Settings" : ""; }
-                IconSettings { x: 5.5px; y: 5.5px; tint: root.settings-open ? Palette.fg-primary : Palette.icon-default; }
-            }
-
-            // Right-aligned Search bar near Exclusive + Filter/Sort/Group button right beside it
-            if root.queue-open : Rectangle {
-                x: 202px;
-                y: 7px;
-                width: 196px;
-                height: 24px;
-                border-radius: 7px;
-                background: Palette.search-bg;
-                border-width: 1px;
-                border-color: search-input.has-focus ? root.accent.transparentize(0.4) : Palette.search-border;
-
-                IconSearch {
-                    x: 7px;
-                    y: 5px;
-                    tint: search-input.has-focus ? root.accent : Palette.fg-muted;
-                }
-
-                if root.search-query == "" : Text {
-                    x: 25px;
-                    y: 4px;
-                    width: 162px;
-                    text: root.view-mode == 1 ? "Search albums…"
-                        : root.view-mode == 2 ? "Search songs…"
-                        : root.view-mode == 3 ? "Search playlists…"
-                        : root.view-mode == 4 ? "Search favorites…"
-                        : root.view-mode == 5 ? "Search radio…"
-                        : "Search queue…";
-                    color: Palette.fg-dim;
-                    font-size: 11px;
-                    overflow: elide;
-                }
-
-                search-input := TextInput {
-                    x: 25px;
-                    y: 4px;
-                    width: root.search-query != "" ? 145px : 164px;
-                    height: 16px;
-                    text <=> root.search-query;
-                    color: Palette.fg-primary;
-                    font-size: 11px;
-                    single-line: true;
-                    vertical-alignment: center;
-                    selection-background-color: root.accent.transparentize(0.6);
-                    edited => {
-                        root.search-changed(self.text);
-                    }
-                    key-pressed(ev) => {
-                        if (ev.text == Key.Escape) {
-                            root.search-query = "";
-                            root.search-changed("");
-                            key-scope.focus();
-                            return accept;
-                        }
-                        return reject;
-                    }
-                }
-
-                if root.search-query != "" : Rectangle {
-                    x: 174px;
-                    y: 3px;
-                    width: 18px;
-                    height: 18px;
-                    border-radius: 4px;
-                    background: clear-s-ta.has-hover ? Palette.control-hover : Palette.control-active;
-
-                    IconClose { x: 4px; y: 4px; tint: Palette.fg-secondary; }
-                    clear-s-ta := TouchArea {
-                        clicked => {
-                            root.search-query = "";
-                            root.search-changed("");
-                            key-scope.focus();
-                        }
-                    }
-                }
-            }
-
-            // Filter / Sort / Group button right of search bar, next to Exclusive button
-            if root.queue-open : IconButton {
-                x: 402px;
-                y: 6px;
-                active: root.filter-open || root.has-active-filter;
-                active-bg: root.has-active-filter ? root.accent.transparentize(0.84) : Palette.control-active;
-                clicked => {
-                    root.menu-open = false;
-                    root.settings-open = false;
-                    root.filter-open = !root.filter-open;
-                }
-                hovered(h) => { root.hover-info-text = h ? "Filter, sort & group" : ""; }
-                IconFilter {
-                    x: 6px; y: 6px;
-                    tint: root.has-active-filter ? root.accent : (root.filter-open ? Palette.fg-primary : Palette.icon-default);
-                }
-            }
-
-            // Right cluster: E (Exclusive; amber "E!" when refused and fell back to shared) + Queue toggle | Minimize + Close
-            IconButton {
-                x: parent.width - 126px;
-                y: 6px;
-                active: root.exclusive-mode;
-                active-bg: root.exclusive-refused ? Palette.hires-bg : root.accent.transparentize(0.84);
-                clicked => { root.toggle-exclusive(); }
-                hovered(h) => {
-                    root.hover-info-text = h
-                        ? (root.exclusive-mode && root.exclusive-refused
-                            ? "Exclusive mode refused — playing in shared mode"
-                            : (root.exclusive-mode ? "Exclusive mode active" : "Toggle WASAPI Exclusive mode"))
-                        : "";
-                }
-                Text {
-                    text: (root.exclusive-mode && root.exclusive-refused) ? "E!" : "E";
-                    color: root.exclusive-mode
-                        ? (root.exclusive-refused ? Palette.hires-fg : root.accent)
-                        : Palette.icon-default;
-                    font-size: 11px;
-                    font-weight: root.exclusive-mode ? 700 : 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                // Drag handle covering top bar behind controls
+                TouchArea {
                     width: 100%;
                     height: 100%;
-                }
-            }
-
-            IconButton {
-                x: parent.width - 96px;
-                y: 6px;
-                active: root.queue-open;
-                clicked => { root.toggle-queue(); }
-                hovered(h) => { root.hover-info-text = h ? (root.queue-open ? "Compact mode" : "Show library & queue") : ""; }
-                IconQueue { x: 5px; y: 5px; tint: root.queue-open ? Palette.fg-primary : Palette.icon-default; }
-            }
-
-            Rectangle {
-                x: parent.width - 63px;
-                y: 13px;
-                width: 1px;
-                height: 12px;
-                background: Palette.hairline;
-            }
-
-            IconButton {
-                x: parent.width - 56px;
-                y: 7px;
-                width: 22px;
-                height: 24px;
-                clicked => { root.window-minimize(); }
-                IconMin { x: 6px; y: 7px; tint: Palette.fg-muted; }
-            }
-
-            IconButton {
-                x: parent.width - 32px;
-                y: 7px;
-                width: 22px;
-                height: 24px;
-                clicked => { root.window-close(); }
-                IconClose { x: 6px; y: 7px; tint: Palette.fg-muted; }
-            }
-        }
-
-        // ───────── LEFT DECK (264 × 296) ─────────
-        Rectangle {
-            x: 0;
-            y: 38px;
-            width: 264px;
-            height: 296px;
-
-            // ── DISC STAGE (264 × 170): FULL DISC, JEWEL CASE, OR PORTABLE SVG CD PLAYER SKIN ──
-            if !root.skin-active && !root.jewel-case-active : Rectangle {
-                x: 0;
-                y: 0;
-                width: 264px;
-                height: 170px;
-
-                // Recessed disc well
-                Rectangle {
-                    x: 50px;
-                    y: 6px;
-                    width: 164px;
-                    height: 164px;
-                    border-radius: 82px;
-                    background: #090a0d;
-                    border-width: 1px;
-                    border-color: #ffffff0c;
-                }
-
-                // Full-disc rotating cover art
-                Rectangle {
-                    x: 55px;
-                    y: 11px;
-                    width: 154px;
-                    height: 154px;
-                    border-radius: 77px;
-                    clip: true;
-                    background: @radial-gradient(circle, #232630 0%, #13151b 65%, #0a0b0e 100%);
-                    border-width: 1px;
-                    border-color: #ffffff24;
-
-                    Image {
-                        x: 0;
-                        y: 0;
-                        width: 154px;
-                        height: 154px;
-                        source: root.use-disc-blur ? root.disc-blur-image : (root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png"));
-                        transform-rotation: root.disc-angle;
-                        image-fit: cover;
-                    }
-
-                    Rectangle {
-                        x: 69px; y: 69px; width: 16px; height: 16px; border-radius: 8px;
-                        background: @linear-gradient(135deg, #3d414c 0%, #1c1e24 100%);
-                        border-width: 1px; border-color: #ffffff38;
-                    }
-                    Rectangle {
-                        x: 74px; y: 74px; width: 6px; height: 6px; border-radius: 3px;
-                        background: #07080a;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            key-scope.focus();
+                            root.window-drag();
+                        }
                     }
                 }
-            }
 
-            // Static CD Jewel Case visual (never rotates even when Spin disc is enabled)
-            if root.jewel-case-active : Rectangle {
-                x: 0;
-                y: 0;
-                width: 264px;
-                height: 170px;
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
 
-                // Outer clear polycarbonate shell (174 × 154, authentic 142:125 CD jewel case ratio)
-                Rectangle {
-                    x: 45px;
-                    y: 8px;
-                    width: 174px;
-                    height: 154px;
-                    border-radius: 4px;
-                    background: root.dark-theme
-                        ? @linear-gradient(155deg, #272b35 0%, #171a21 55%, #111319 100%)
-                        : @linear-gradient(155deg, #f3f5f9 0%, #e1e5ee 55%, #d4d9e4 100%);
-                    border-width: 1px;
-                    border-color: root.dark-theme ? #ffffff2c : #00000024;
-                    drop-shadow-blur: 14px;
-                    drop-shadow-offset-y: 4px;
-                    drop-shadow-color: root.dark-theme ? #00000078 : #00000028;
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 4px;
+                        alignment: stretch;
 
-                    // Left translucent ribbed plastic spine tray
-                    Rectangle {
-                        x: 3px;
-                        y: 3px;
-                        width: 17px;
-                        height: 148px;
-                        border-radius: 2px;
-                        background: root.dark-theme ? #13151b : #cfd4df;
-                        border-width: 1px;
-                        border-color: root.dark-theme ? #ffffff16 : #00000018;
-
-                        // Vertical fluted spine ridges
-                        Rectangle { x: 2px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff18 : #ffffff88; }
-                        Rectangle { x: 3px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #00000050 : #00000018; }
-                        Rectangle { x: 5px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff18 : #ffffff88; }
-                        Rectangle { x: 6px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #00000050 : #00000018; }
-                        Rectangle { x: 8px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff18 : #ffffff88; }
-                        Rectangle { x: 9px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #00000050 : #00000018; }
-                        Rectangle { x: 11px; y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff18 : #ffffff88; }
-                        Rectangle { x: 12px; y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #00000050 : #00000018; }
-                        Rectangle { x: 14px; y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff16 : #ffffff78; }
-
-                        // Top & bottom molded clear hinge tabs
-                        Rectangle { x: 13px; y: 7px;   width: 4px; height: 11px; border-radius: 1px; background: root.dark-theme ? #ffffff22 : #0000001c; }
-                        Rectangle { x: 13px; y: 130px; width: 4px; height: 11px; border-radius: 1px; background: root.dark-theme ? #ffffff22 : #0000001c; }
-                    }
-
-                    // Front-door hinge seam
-                    Rectangle { x: 20px; y: 1px; width: 1px; height: 152px; background: root.dark-theme ? #00000060 : #00000022; }
-                    Rectangle { x: 21px; y: 1px; width: 1px; height: 152px; background: root.dark-theme ? #ffffff22 : #ffffffaa; }
-
-                    // Square album cover booklet (stationary — no transform-rotation)
-                    Rectangle {
-                        x: 23px;
-                        y: 3px;
-                        width: 148px;
-                        height: 148px;
-                        border-radius: 1.5px;
-                        clip: true;
-                        background: #14171f;
-
-                        Image {
-                            x: 0;
-                            y: 0;
-                            width: 148px;
-                            height: 148px;
-                            source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
-                            image-fit: cover;
+                        // Left cluster: App icon + Hamburger + Settings cog
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                width: 20px;
+                                height: 20px;
+                                source: @image-url("../../../assets/app-icon.png");
+                            }
                         }
 
-                        // Clear acrylic lid booklet-retention nibs (top & bottom edges)
-                        Rectangle { x: 28px; y: 0px;   width: 13px; height: 3px; border-radius: 1px; background: #ffffff34; border-width: 0.5px; border-color: #00000038; }
-                        Rectangle { x: 107px; y: 0px;  width: 13px; height: 3px; border-radius: 1px; background: #ffffff34; border-width: 0.5px; border-color: #00000038; }
-                        Rectangle { x: 28px; y: 145px; width: 13px; height: 3px; border-radius: 1px; background: #ffffff34; border-width: 0.5px; border-color: #00000038; }
-                        Rectangle { x: 107px; y: 145px; width: 13px; height: 3px; border-radius: 1px; background: #ffffff34; border-width: 0.5px; border-color: #00000038; }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                active: root.menu-open;
+                                clicked => {
+                                    root.settings-open = false;
+                                    root.filter-open = false;
+                                    root.menu-open = !root.menu-open;
+                                }
+                                hovered(h) => { root.hover-info-text = h ? "Menu" : ""; }
+                                IconHamburger { x: 5px; y: 5px; tint: root.menu-open ? Palette.fg-primary : Palette.icon-default; }
+                            }
+                        }
 
-                        // Glossy polycarbonate cover reflection & inner bevel highlight
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                active: root.settings-open;
+                                clicked => {
+                                    root.menu-open = false;
+                                    root.filter-open = false;
+                                    root.settings-open = !root.settings-open;
+                                }
+                                hovered(h) => { root.hover-info-text = h ? "Settings" : ""; }
+                                IconSettings { x: 5.5px; y: 5.5px; tint: root.settings-open ? Palette.fg-primary : Palette.icon-default; }
+                            }
+                        }
+
+                        // Open drag handle space between left cluster and search/right cluster
                         Rectangle {
-                            x: 0; y: 0; width: 148px; height: 148px;
-                            background: @linear-gradient(135deg, #ffffff22 0%, #ffffff09 30%, #ffffff00 46%, #00000000 78%, #ffffff0c 100%);
-                            border-width: 1px;
-                            border-color: #ffffff1c;
+                            horizontal-stretch: 1;
+                            min-width: root.queue-open ? 64px : 8px;
+                        }
+
+                        // Search bar + Filter/Sort/Group button (visible when library panel is open)
+                        if root.queue-open : VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 196px;
+                                height: 24px;
+                                border-radius: 7px;
+                                background: Palette.search-bg;
+                                border-width: 1px;
+                                border-color: search-input.has-focus ? root.accent.transparentize(0.4) : Palette.search-border;
+
+                                HorizontalLayout {
+                                    padding-left: 7px;
+                                    padding-right: 4px;
+                                    spacing: 5px;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        IconSearch {
+                                            tint: search-input.has-focus ? root.accent : Palette.fg-muted;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        if root.search-query == "" : Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: root.view-mode == 1 ? "Search albums…"
+                                                : root.view-mode == 2 ? "Search songs…"
+                                                : root.view-mode == 3 ? "Search playlists…"
+                                                : root.view-mode == 4 ? "Search favorites…"
+                                                : root.view-mode == 5 ? "Search radio…"
+                                                : "Search queue…";
+                                            color: Palette.fg-dim;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        search-input := TextInput {
+                                            width: 100%;
+                                            height: 100%;
+                                            text <=> root.search-query;
+                                            color: Palette.fg-primary;
+                                            font-size: 11px;
+                                            single-line: true;
+                                            vertical-alignment: center;
+                                            selection-background-color: root.accent.transparentize(0.6);
+                                            edited => { root.search-changed(self.text); }
+                                            key-pressed(ev) => {
+                                                if (ev.text == Key.Escape) {
+                                                    root.search-query = "";
+                                                    root.search-changed("");
+                                                    key-scope.focus();
+                                                    return accept;
+                                                }
+                                                return reject;
+                                            }
+                                        }
+                                    }
+
+                                    if root.search-query != "" : VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            border-radius: 4px;
+                                            background: clear-s-ta.has-hover ? Palette.control-hover : Palette.control-active;
+
+                                            IconClose { x: 4px; y: 4px; tint: Palette.fg-secondary; }
+                                            clear-s-ta := TouchArea {
+                                                clicked => {
+                                                    root.search-query = "";
+                                                    root.search-changed("");
+                                                    key-scope.focus();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.queue-open : VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                active: root.filter-open || root.has-active-filter;
+                                active-bg: root.has-active-filter ? root.accent.transparentize(0.84) : Palette.control-active;
+                                clicked => {
+                                    root.menu-open = false;
+                                    root.settings-open = false;
+                                    root.filter-open = !root.filter-open;
+                                }
+                                hovered(h) => { root.hover-info-text = h ? "Filter, sort & group" : ""; }
+                                IconFilter {
+                                    x: 6px; y: 6px;
+                                    tint: root.has-active-filter ? root.accent : (root.filter-open ? Palette.fg-primary : Palette.icon-default);
+                                }
+                            }
+                        }
+
+                        // Right cluster: E (Exclusive) + Queue toggle | Minimize + Close
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                active: root.exclusive-mode;
+                                active-bg: root.exclusive-refused ? Palette.hires-bg : root.accent.transparentize(0.84);
+                                clicked => { root.toggle-exclusive(); }
+                                hovered(h) => {
+                                    root.hover-info-text = h
+                                        ? (root.exclusive-mode && root.exclusive-refused
+                                            ? "Exclusive mode refused — playing in shared mode"
+                                            : (root.exclusive-mode ? "Exclusive mode active" : "Toggle WASAPI Exclusive mode"))
+                                        : "";
+                                }
+                                Text {
+                                    text: (root.exclusive-mode && root.exclusive-refused) ? "E!" : "E";
+                                    color: root.exclusive-mode
+                                        ? (root.exclusive-refused ? Palette.hires-fg : root.accent)
+                                        : Palette.icon-default;
+                                    font-size: 11px;
+                                    font-weight: root.exclusive-mode ? 700 : 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: 100%;
+                                    height: 100%;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                active: root.queue-open;
+                                clicked => { root.toggle-queue(); }
+                                hovered(h) => { root.hover-info-text = h ? (root.queue-open ? "Compact mode" : "Show library & queue") : ""; }
+                                IconQueue { x: 5px; y: 5px; tint: root.queue-open ? Palette.fg-primary : Palette.icon-default; }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            padding-left: 2px;
+                            padding-right: 2px;
+                            Rectangle {
+                                width: 1px;
+                                height: 12px;
+                                background: Palette.hairline;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                width: 22px;
+                                height: 24px;
+                                clicked => { root.window-minimize(); }
+                                IconMin { x: 6px; y: 7px; tint: Palette.fg-muted; }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                width: 22px;
+                                height: 24px;
+                                clicked => { root.window-close(); }
+                                IconClose { x: 6px; y: 7px; tint: Palette.fg-muted; }
+                            }
                         }
                     }
+
+                    Hairline {}
                 }
             }
 
-            if root.skin-active : Rectangle {
-                x: 0;
-                y: 0;
-                width: 264px;
-                height: 170px;
+            // ───────── MAIN BODY: LEFT DECK + OPTIONAL RIGHT LIBRARY PANEL ─────────
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 0px;
 
-                // 1. Static CD player case & platter well (base.svg)
-                Image {
-                    x: 0;
-                    y: 0;
-                    width: 264px;
-                    height: 170px;
-                    source: root.skin-base-image;
-                    image-fit: contain;
+                PlayerDeck {
+                    dark-theme: root.dark-theme;
+                    accent: root.accent;
+                    skin-active: root.skin-active;
+                    jewel-case-active: root.jewel-case-active;
+                    skin-base-image: root.skin-base-image;
+                    skin-sheen-image: root.skin-sheen-image;
+                    skin-has-sheen: root.skin-has-sheen;
+                    skin-lid-image: root.skin-lid-image;
+                    skin-has-lid: root.skin-has-lid;
+                    skin-disc-x: root.skin-disc-x;
+                    skin-disc-y: root.skin-disc-y;
+                    skin-disc-size: root.skin-disc-size;
+                    disc-angle: root.disc-angle;
+                    has-cover: root.has-cover;
+                    cover-image: root.cover-image;
+                    disc-blur-image: root.disc-blur-image;
+                    use-disc-blur: root.use-disc-blur;
+                    track-title: root.track-title;
+                    track-artist: root.track-artist;
+                    progress <=> root.progress;
+                    duration-seconds: root.duration-seconds;
+                    elapsed-text: root.elapsed-text;
+                    total-text: root.total-text;
+                    editing-elapsed <=> root.editing-elapsed;
+                    elapsed-draft <=> root.elapsed-draft;
+                    playing: root.playing;
+                    shuffle: root.shuffle;
+                    repeat-mode: root.repeat-mode;
+                    prev-restarts: root.prev-restarts;
+                    radio-on-air: root.radio-on-air;
+                    volume-bar-fraction: root.volume-bar-fraction;
+                    volume-icon-state: root.volume-icon-state;
+                    volume-text: root.volume-text;
+                    volume-is-bit-perfect: root.volume-is-bit-perfect;
+                    volume-in-db: root.volume-in-db;
+                    editing-volume <=> root.editing-volume;
+                    volume-draft <=> root.volume-draft;
+                    hover-info-text <=> root.hover-info-text;
+                    seek-fraction(f) => { root.seek-fraction(f); }
+                    seek-typed(s) => { root.seek-typed(s); }
+                    toggle-shuffle => { root.toggle-shuffle(); }
+                    prev-track => { root.prev-track(); }
+                    toggle-play => { root.toggle-play(); }
+                    next-track => { root.next-track(); }
+                    cycle-repeat => { root.cycle-repeat(); }
+                    toggle-mute => { root.toggle-mute(); }
+                    set-volume-fraction(f) => { root.set-volume-fraction(f); }
+                    step-volume(d) => { root.step-volume(d); }
+                    set-volume-typed(s) => { root.set-volume-typed(s); }
+                    focus-main => { key-scope.focus(); }
                 }
 
-                // 2. Rotating circular album cover positioned & sized by skin.json
-                Rectangle {
-                    x: root.skin-disc-x;
-                    y: root.skin-disc-y;
-                    width: root.skin-disc-size;
-                    height: root.skin-disc-size;
-                    border-radius: root.skin-disc-size / 2;
-                    clip: true;
-                    background: #14171f;
-
-                    Image {
-                        x: 0;
-                        y: 0;
-                        width: parent.width;
-                        height: parent.height;
-                        source: root.use-disc-blur ? root.disc-blur-image : (root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png"));
-                        transform-rotation: root.disc-angle;
-                        image-fit: cover;
-                    }
-                }
-
-                // 3. Optional CD iridescent sheen, mirror band & polycarbonate ring (sheen.svg)
-                if root.skin-has-sheen : Image {
-                    x: 0;
-                    y: 0;
-                    width: 264px;
-                    height: 170px;
-                    source: root.skin-sheen-image;
-                    image-fit: contain;
-                }
-
-                // 4. Optional Perspex glass window glare & center spindle chuck (lid.svg)
-                if root.skin-has-lid : Image {
-                    x: 0;
-                    y: 0;
-                    width: 264px;
-                    height: 170px;
-                    source: root.skin-lid-image;
-                    image-fit: contain;
-                }
-            }
-
-            // Minimal track title + artist (elided; hovering displays full name in marquee bar below)
-            Rectangle {
-                x: 20px; y: 171px; width: 224px; height: 30px;
-
-                Text {
-                    x: 0; y: 0px; width: 224px;
-                    text: root.track-title;
-                    color: Palette.fg-primary;
-                    font-size: 12.5px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    overflow: elide;
-                }
-                Text {
-                    x: 0; y: 16px; width: 224px;
-                    text: root.track-artist;
-                    color: Palette.fg-muted;
-                    font-size: 10.5px;
-                    horizontal-alignment: center;
-                    overflow: elide;
-                }
-                deck-meta-ta := TouchArea {
-                    changed has-hover => {
-                        root.hover-info-text = self.has-hover
-                            ? (root.track-title + " — " + root.track-artist)
-                            : "";
-                    }
-                }
-            }
-
-            // Razor-thin progress scrubber + MusicSpin editable elapsed time & duration
-            progress-row := Rectangle {
-                x: 22px; y: 205px; width: 220px; height: 22px;
-                property <bool> scrubbing: false;
-                property <float> scrub-pos: 0.0;
-                property <float> display-progress: self.scrubbing ? self.scrub-pos : root.progress;
-                property <int> preview-secs: Math.round(self.scrub-pos * root.duration-seconds);
-                property <int> preview-mins: Math.floor(self.preview-secs / 60);
-                property <int> preview-rem: Math.mod(self.preview-secs, 60);
-
-                Rectangle {
-                    x: 0; y: 3px; width: 220px; height: 3px; border-radius: 1.5px;
-                    background: Palette.slider-track;
-                }
-                Rectangle {
-                    x: 0; y: 3px; width: 220px * parent.display-progress; height: 3px; border-radius: 1.5px;
-                    background: root.accent;
-                }
-                Rectangle {
-                    x: 220px * parent.display-progress - 4px; y: 0.5px; width: 8px; height: 8px; border-radius: 4px;
-                    background: Palette.fg-primary;
-                }
-                scrub-ta := TouchArea {
-                    x: 0; y: -4px; width: 220px; height: 14px;
-                    pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                            root.editing-elapsed = false;
-                            root.editing-volume = false;
-                            parent.scrubbing = true;
-                            parent.scrub-pos = clamp(self.mouse-x / 220px, 0.0, 1.0);
-                        } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
-                            if (parent.scrubbing) {
-                                parent.scrub-pos = clamp(self.mouse-x / 220px, 0.0, 1.0);
-                                parent.scrubbing = false;
-                                root.progress = parent.scrub-pos;
-                                root.seek-fraction(parent.scrub-pos);
-                            }
-                        } else if (ev.kind == PointerEventKind.cancel) {
-                            parent.scrubbing = false;
-                        }
-                    }
-                    moved => {
-                        if (parent.scrubbing) {
-                            parent.scrub-pos = clamp(self.mouse-x / 220px, 0.0, 1.0);
-                        }
-                    }
-                }
-
-                // Editable elapsed time (click to type seek syntax: 90, 1:30, +10, -0:30)
-                if !root.editing-elapsed : Rectangle {
-                    x: -3px; y: 8px; width: 56px; height: 14px;
-                    border-radius: 3px;
-                    background: elapsed-ta.has-hover ? Palette.control-hover : transparent;
-
-                    Text {
-                        x: 3px; y: 1px; width: 50px;
-                        text: progress-row.scrubbing
-                            ? (progress-row.preview-mins + ":" + (progress-row.preview-rem < 10 ? "0" : "") + progress-row.preview-rem)
-                            : root.elapsed-text;
-                        color: elapsed-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
-                        font-size: 9.5px;
-                    }
-                    elapsed-ta := TouchArea {
-                        clicked => {
-                            if (root.duration-seconds > 0.0) {
-                                root.editing-volume = false;
-                                root.elapsed-draft = root.elapsed-text;
-                                root.editing-elapsed = true;
-                            }
-                        }
-                        changed has-hover => {
-                            root.hover-info-text = self.has-hover ? "Type a time: 90, 1:30, +10, -0:30" : "";
-                        }
-                    }
-                }
-                if root.editing-elapsed : Rectangle {
-                    x: -3px; y: 7px; width: 64px; height: 16px;
-                    border-radius: 4px;
-                    background: Palette.search-bg;
-                    border-width: 1px;
-                    border-color: root.accent.transparentize(0.35);
-
-                    TextInput {
-                        x: 4px; y: 1px; width: 56px; height: 14px;
-                        text <=> root.elapsed-draft;
-                        color: Palette.fg-primary;
-                        font-size: 9.5px;
-                        single-line: true;
-                        vertical-alignment: center;
-                        selection-background-color: root.accent.transparentize(0.6);
-                        accepted => {
-                            root.seek-typed(root.elapsed-draft);
-                            root.editing-elapsed = false;
-                            key-scope.focus();
-                        }
-                        key-pressed(ev) => {
-                            if (ev.text == Key.Escape) {
-                                root.editing-elapsed = false;
-                                key-scope.focus();
-                                return accept;
-                            }
-                            return reject;
-                        }
-                    }
-                }
-
-                Text {
-                    x: 164px; y: 9px; width: 56px;
-                    text: root.total-text;
-                    color: Palette.fg-muted;
-                    font-size: 9.5px;
-                    horizontal-alignment: right;
-                }
-            }
-
-            // MusicSpin-parity 5-button centered transport row: Shuffle · Prev · Play/Pause · Next · Repeat
-            Rectangle {
-                x: 22px; y: 231px; width: 220px; height: 32px;
-
-                IconButton {
-                    x: 12px; y: 3px;
-                    opacity: root.radio-on-air ? 0.25 : 1.0;
-                    active: root.shuffle && !root.radio-on-air;
-                    clicked => {
-                        if (!root.radio-on-air) {
-                            root.toggle-shuffle();
-                        }
-                    }
-                    hovered(h) => {
-                        root.hover-info-text = h
-                            ? (root.radio-on-air ? "Radio is already random" : (root.shuffle ? "Shuffle: on" : "Shuffle: off"))
-                            : "";
-                    }
-                    IconShuffle {
-                        x: 5.5px; y: 5.5px;
-                        tint: (root.shuffle && !root.radio-on-air) ? root.accent : Palette.fg-muted;
-                    }
-                }
-
-                IconButton {
-                    x: 52px; y: 3px;
-                    clicked => { root.prev-track(); }
-                    hovered(h) => {
-                        root.hover-info-text = h
-                            ? (root.prev-restarts ? "Back to the start" : "Previous track")
-                            : "";
-                    }
-                    IconPrev { x: 5.5px; y: 5.5px; tint: Palette.fg-secondary; }
-                }
-
-                Rectangle {
-                    x: 94px; y: 0; width: 32px; height: 32px; border-radius: 16px;
-                    background: play-ta.has-hover ? Palette.fg-primary.darker(0.08) : Palette.fg-primary;
-
-                    if root.playing : IconPause { x: 9px; y: 9px; tint: Palette.chassis-bottom; }
-                    if !root.playing : IconPlay { x: 10px; y: 9px; tint: Palette.chassis-bottom; }
-
-                    play-ta := TouchArea {
-                        clicked => { root.toggle-play(); }
-                        changed has-hover => {
-                            root.hover-info-text = self.has-hover ? "Play/pause (Space)" : "";
-                        }
-                    }
-                }
-
-                IconButton {
-                    x: 142px; y: 3px;
-                    clicked => { root.next-track(); }
-                    hovered(h) => { root.hover-info-text = h ? "Next track" : ""; }
-                    IconNext { x: 5.5px; y: 5.5px; tint: Palette.fg-secondary; }
-                }
-
-                IconButton {
-                    x: 182px; y: 3px;
-                    active: root.repeat-mode != 0;
-                    clicked => { root.cycle-repeat(); }
-                    hovered(h) => {
-                        root.hover-info-text = h
-                            ? (root.repeat-mode == 1 ? "Repeat: all" : (root.repeat-mode == 2 ? "Repeat: one" : "Repeat: off"))
-                            : "";
-                    }
-                    if root.repeat-mode == 2 : IconRepeatOne {
-                        x: 5.5px; y: 5.5px;
-                        tint: root.accent;
-                    }
-                    if root.repeat-mode != 2 : IconRepeat {
-                        x: 5.5px; y: 5.5px;
-                        tint: root.repeat-mode == 1 ? root.accent : Palette.fg-muted;
-                    }
-                }
-            }
-
-            // MusicSpin-parity Volume strip: 3-state Speaker mute · Volume slider · Editable %/dB box
-            Rectangle {
-                x: 22px; y: 269px; width: 220px; height: 22px;
-
-                // Dynamic 3-state speaker mute toggle
-                Rectangle {
-                    x: 0; y: 0; width: 22px; height: 22px;
-                    border-radius: 6px;
-                    background: mute-ta.has-hover ? Palette.control-hover : transparent;
-
-                    if root.volume-icon-state == 0 : IconVolumeMuted { x: 3.5px; y: 3.5px; tint: Palette.fg-dim; }
-                    if root.volume-icon-state == 1 : IconVolumeLow { x: 3.5px; y: 3.5px; tint: Palette.icon-default; }
-                    if root.volume-icon-state == 2 : IconVolume { x: 3.5px; y: 3.5px; tint: Palette.icon-default; }
-
-                    mute-ta := TouchArea {
-                        clicked => { root.toggle-mute(); }
-                        scroll-event(ev) => {
-                            if (ev.delta-y > 0px) {
-                                root.step-volume(1.0);
-                                return accept;
-                            } else if (ev.delta-y < 0px) {
-                                root.step-volume(-1.0);
-                                return accept;
-                            }
-                            return reject;
-                        }
-                        changed has-hover => {
-                            root.hover-info-text = self.has-hover
-                                ? (root.volume-icon-state == 0 ? "Unmute" : "Mute")
-                                : "";
-                        }
-                    }
-                }
-
-                // Volume scrub bar (linear % or even -60..0 dB loudness scale)
-                Rectangle {
-                    x: 28px; y: 0; width: 136px; height: 22px;
-                    opacity: root.volume-icon-state == 0 ? 0.35 : 1.0;
-
-                    Rectangle {
-                        x: 0; y: 9.5px; width: 136px; height: 3px; border-radius: 1.5px;
-                        background: Palette.slider-track;
-                    }
-                    Rectangle {
-                        x: 0; y: 9.5px;
-                        width: 136px * root.volume-bar-fraction;
-                        height: 3px; border-radius: 1.5px;
-                        background: root.volume-icon-state == 0 ? Palette.fg-dim : root.accent;
-                    }
-                    Rectangle {
-                        x: 136px * root.volume-bar-fraction - 4px;
-                        y: 7px; width: 8px; height: 8px; border-radius: 4px;
-                        background: Palette.fg-primary;
-                    }
-
-                    vol-ta := TouchArea {
-                        width: 100%; height: 100%;
-                        pointer-event(ev) => {
-                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                                root.editing-volume = false;
-                                root.editing-elapsed = false;
-                                root.set-volume-fraction(clamp(self.mouse-x / 136px, 0.0, 1.0));
-                            }
-                        }
-                        moved => {
-                            if (self.pressed) {
-                                root.set-volume-fraction(clamp(self.mouse-x / 136px, 0.0, 1.0));
-                            }
-                        }
-                        scroll-event(ev) => {
-                            if (ev.delta-y > 0px) {
-                                root.step-volume(1.0);
-                                return accept;
-                            } else if (ev.delta-y < 0px) {
-                                root.step-volume(-1.0);
-                                return accept;
-                            }
-                            return reject;
-                        }
-                        changed has-hover => {
-                            root.hover-info-text = self.has-hover
-                                ? (root.volume-icon-state == 0
-                                    ? "Volume: Muted"
-                                    : (root.volume-is-bit-perfect
-                                        ? ("Volume: " + root.volume-text + " · Bit-perfect")
-                                        : ("Volume: " + root.volume-text)))
-                                : "";
-                        }
-                    }
-                }
-
-                // Editable volume readout (% or dB)
-                if !root.editing-volume : Rectangle {
-                    x: 168px; y: 2px; width: 52px; height: 18px;
-                    border-radius: 4px;
-                    background: vol-box-ta.has-hover ? Palette.control-hover : transparent;
-
-                    Text {
-                        x: 2px; y: 3px; width: 48px;
-                        text: root.volume-text;
-                        color: root.volume-icon-state == 0
-                            ? Palette.fg-dim
-                            : (vol-box-ta.has-hover ? Palette.fg-primary : Palette.fg-muted);
-                        font-size: 9.5px;
-                        font-weight: root.volume-is-bit-perfect && root.volume-icon-state != 0 ? 500 : 400;
-                        horizontal-alignment: right;
-                    }
-                    vol-box-ta := TouchArea {
-                        clicked => {
-                            root.editing-elapsed = false;
-                            root.volume-draft = root.volume-text;
-                            root.editing-volume = true;
-                        }
-                        scroll-event(ev) => {
-                            if (ev.delta-y > 0px) {
-                                root.step-volume(1.0);
-                                return accept;
-                            } else if (ev.delta-y < 0px) {
-                                root.step-volume(-1.0);
-                                return accept;
-                            }
-                            return reject;
-                        }
-                        changed has-hover => {
-                            root.hover-info-text = self.has-hover
-                                ? (root.volume-in-db
-                                    ? "Type a volume: -12, -12.5 dB, +3 dB, 40%"
-                                    : "Type a volume: 37, 37.5, +5, -10%")
-                                : "";
-                        }
-                    }
-                }
-                if root.editing-volume : Rectangle {
-                    x: 164px; y: 2px; width: 56px; height: 18px;
-                    border-radius: 4px;
-                    background: Palette.search-bg;
-                    border-width: 1px;
-                    border-color: root.accent.transparentize(0.35);
-
-                    TextInput {
-                        x: 4px; y: 2px; width: 48px; height: 14px;
-                        text <=> root.volume-draft;
-                        color: Palette.fg-primary;
-                        font-size: 9.5px;
-                        single-line: true;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                        selection-background-color: root.accent.transparentize(0.6);
-                        accepted => {
-                            root.set-volume-typed(root.volume-draft);
-                            root.editing-volume = false;
-                            key-scope.focus();
-                        }
-                        key-pressed(ev) => {
-                            if (ev.text == Key.Escape) {
-                                root.editing-volume = false;
-                                key-scope.focus();
-                                return accept;
-                            }
-                            return reject;
-                        }
-                    }
-                }
-            }
-        }
-
-        // ───────── RIGHT PANEL (296 × 296) ─────────
-        if root.queue-open : Rectangle {
-            x: 264px;
-            y: 38px;
-            width: 296px;
-            height: 296px;
-            background: Palette.panel-bg;
+                // ───────── RIGHT PANEL (296 × 296) ─────────
+                if root.queue-open : Rectangle {
+                    horizontal-stretch: 1;
+                    background: Palette.panel-bg;
 
             Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.hairline; }
 
@@ -2309,104 +1806,117 @@ export component MainWindow inherits Window {
             }
         }
 
-        // ───────── BOTTOM STATUS BAR 1 (26px · TrackFormat + Device + Queue Runtime) ─────────
-        Rectangle {
-            x: 0;
-            y: 334px;
-            width: parent.width;
-            height: 26px;
-            background: Palette.status-bar-bg;
+            }
 
-            Rectangle { x: 0; y: 0; width: parent.width; height: 1px; background: Palette.hairline; }
+            // ───────── BOTTOM STATUS BAR 1 (26px · TrackFormat + Device + Queue Runtime) ─────────
+            Rectangle {
+                height: 26px;
+                vertical-stretch: 0;
+                background: Palette.status-bar-bg;
 
-            HorizontalLayout {
-                x: 10px;
-                y: 1px;
-                width: parent.width - 20px;
-                height: 25px;
-                spacing: 6px;
-                alignment: space-between;
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
 
-                HorizontalLayout {
-                    spacing: 5px;
-                    horizontal-stretch: 1;
+                    Hairline {}
 
-                    if root.is-hi-res : VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 38px;
-                            height: 15px;
-                            border-radius: 4px;
-                            background: Palette.hires-bg;
-                            border-width: 1px;
-                            border-color: Palette.hires-border;
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 6px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 5px;
+                            horizontal-stretch: 1;
+
+                            if root.is-hi-res : VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 38px;
+                                    height: 15px;
+                                    border-radius: 4px;
+                                    background: Palette.hires-bg;
+                                    border-width: 1px;
+                                    border-color: Palette.hires-border;
+                                    Text {
+                                        text: "HI-RES";
+                                        color: Palette.hires-fg;
+                                        font-size: 8px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        width: 100%;
+                                        height: 100%;
+                                    }
+                                }
+                            }
+
                             Text {
-                                text: "HI-RES";
-                                color: Palette.hires-fg;
-                                font-size: 8px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
+                                text: root.format-name;
+                                color: Palette.fg-primary;
+                                font-size: 9.5px;
+                                font-weight: 600;
                                 vertical-alignment: center;
-                                width: 100%;
-                                height: 100%;
+                            }
+
+                            Text {
+                                text: root.format-details-and-device;
+                                color: Palette.fg-muted;
+                                font-size: 9.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        Text {
+                            text: root.queue-open ? root.queue-runtime-text : root.queue-runtime-compact;
+                            color: Palette.fg-muted;
+                            font-size: 9.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                }
+            }
+
+            // ───────── BOTTOM STATUS BAR 2 (22px · Hovered Item Full Name + Ping-Pong Marquee) ─────────
+            Rectangle {
+                height: 22px;
+                vertical-stretch: 0;
+                background: Palette.chassis-bottom;
+
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
+
+                    Hairline {}
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        padding-left: 10px;
+                        padding-right: 10px;
+
+                        hover-clip := Rectangle {
+                            horizontal-stretch: 1;
+                            clip: true;
+
+                            hover-txt := Text {
+                                x: -root.hover-marquee-offset;
+                                y: 0;
+                                height: parent.height;
+                                text: root.hover-info-text != "" ? root.hover-info-text : root.status-notice-text;
+                                color: root.hover-info-text != "" ? Palette.fg-secondary : root.accent;
+                                font-size: 9.5px;
+                                vertical-alignment: center;
                             }
                         }
                     }
-
-                    Text {
-                        text: root.format-name;
-                        color: Palette.fg-primary;
-                        font-size: 9.5px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-
-                    Text {
-                        text: root.format-details-and-device;
-                        color: Palette.fg-muted;
-                        font-size: 9.5px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                    }
-                }
-
-                Text {
-                    text: root.queue-open ? root.queue-runtime-text : root.queue-runtime-compact;
-                    color: Palette.fg-muted;
-                    font-size: 9.5px;
-                    font-weight: 500;
-                    vertical-alignment: center;
-                    horizontal-alignment: right;
-                }
-            }
-        }
-
-        // ───────── BOTTOM STATUS BAR 2 (22px · Hovered Item Full Name + Ping-Pong Marquee) ─────────
-        Rectangle {
-            x: 0;
-            y: 360px;
-            width: parent.width;
-            height: 22px;
-            background: Palette.chassis-bottom;
-
-            Rectangle { x: 0; y: 0; width: parent.width; height: 1px; background: Palette.hairline; }
-
-            hover-clip := Rectangle {
-                x: 10px;
-                y: 1px;
-                width: parent.width - 20px;
-                height: 21px;
-                clip: true;
-
-                hover-txt := Text {
-                    x: -root.hover-marquee-offset;
-                    y: 0;
-                    height: 21px;
-                    text: root.hover-info-text != "" ? root.hover-info-text : root.status-notice-text;
-                    color: root.hover-info-text != "" ? Palette.fg-secondary : root.accent;
-                    font-size: 9.5px;
-                    vertical-alignment: center;
                 }
             }
         }

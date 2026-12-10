@@ -1,0 +1,649 @@
+import { Palette } from "theme.slint";
+import { IconButton, HorizontalSlider } from "components.slint";
+import {
+    IconPlay, IconPause, IconPrev, IconNext, IconShuffle, IconRepeat, IconRepeatOne,
+    IconVolume, IconVolumeLow, IconVolumeMuted
+} from "icons.slint";
+
+export component PlayerDeck inherits Rectangle {
+    in property <bool> dark-theme: true;
+    in property <color> accent: #e86a3c;
+    in property <bool> skin-active: false;
+    in property <bool> jewel-case-active: false;
+    in property <image> skin-base-image;
+    in property <image> skin-sheen-image;
+    in property <bool> skin-has-sheen: false;
+    in property <image> skin-lid-image;
+    in property <bool> skin-has-lid: false;
+    in property <length> skin-disc-x: 71px;
+    in property <length> skin-disc-y: 24px;
+    in property <length> skin-disc-size: 122px;
+
+    in property <angle> disc-angle: 0deg;
+    in property <bool> has-cover: false;
+    in property <image> cover-image;
+    in property <image> disc-blur-image;
+    in property <bool> use-disc-blur: false;
+
+    in property <string> track-title: "No track loaded";
+    in property <string> track-artist: "Add a music folder to begin";
+    in-out property <float> progress: 0.0;
+    in property <float> duration-seconds: 0.0;
+    in property <string> elapsed-text: "0:00";
+    in property <string> total-text: "0:00";
+    in-out property <bool> editing-elapsed: false;
+    in-out property <string> elapsed-draft: "";
+
+    in property <bool> playing: false;
+    in property <bool> shuffle: false;
+    in property <int> repeat-mode: 0;
+    in property <bool> prev-restarts: false;
+    in property <bool> radio-on-air: false;
+
+    in property <float> volume-bar-fraction: 1.0;
+    in property <int> volume-icon-state: 2;
+    in property <string> volume-text: "100%";
+    in property <bool> volume-is-bit-perfect: true;
+    in property <bool> volume-in-db: false;
+    in-out property <bool> editing-volume: false;
+    in-out property <string> volume-draft: "";
+
+    in-out property <string> hover-info-text: "";
+
+    callback seek-fraction(float);
+    callback seek-typed(string);
+    callback toggle-shuffle();
+    callback prev-track();
+    callback toggle-play();
+    callback next-track();
+    callback cycle-repeat();
+    callback toggle-mute();
+    callback set-volume-fraction(float);
+    callback step-volume(float);
+    callback set-volume-typed(string);
+    callback focus-main();
+
+    width: 264px;
+    horizontal-stretch: 0;
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        // ── DISC STAGE (264 × 170): FULL DISC, JEWEL CASE, OR PORTABLE SVG CD PLAYER SKIN ──
+        Rectangle {
+            height: 170px;
+            vertical-stretch: 0;
+
+            if !root.skin-active && !root.jewel-case-active : Rectangle {
+                width: 100%;
+                height: 100%;
+
+                // Recessed disc well
+                Rectangle {
+                    x: (parent.width - 164px) / 2;
+                    y: 6px;
+                    width: 164px;
+                    height: 164px;
+                    border-radius: 82px;
+                    background: #090a0d;
+                    border-width: 1px;
+                    border-color: #ffffff0c;
+                }
+
+                // Full-disc rotating cover art
+                Rectangle {
+                    x: (parent.width - 154px) / 2;
+                    y: 11px;
+                    width: 154px;
+                    height: 154px;
+                    border-radius: 77px;
+                    clip: true;
+                    background: @radial-gradient(circle, #232630 0%, #13151b 65%, #0a0b0e 100%);
+                    border-width: 1px;
+                    border-color: #ffffff24;
+
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.use-disc-blur ? root.disc-blur-image : (root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png"));
+                        transform-rotation: root.disc-angle;
+                        image-fit: cover;
+                    }
+
+                    Rectangle {
+                        x: (parent.width - 16px) / 2;
+                        y: (parent.height - 16px) / 2;
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 8px;
+                        background: @linear-gradient(135deg, #3d414c 0%, #1c1e24 100%);
+                        border-width: 1px;
+                        border-color: #ffffff38;
+                    }
+                    Rectangle {
+                        x: (parent.width - 6px) / 2;
+                        y: (parent.height - 6px) / 2;
+                        width: 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: #07080a;
+                    }
+                }
+            }
+
+            // Static CD Jewel Case visual (never rotates even when Spin disc is enabled)
+            if root.jewel-case-active : Rectangle {
+                width: 100%;
+                height: 100%;
+
+                Rectangle {
+                    x: (parent.width - 174px) / 2;
+                    y: (parent.height - 154px) / 2;
+                    width: 174px;
+                    height: 154px;
+                    border-radius: 4px;
+                    background: root.dark-theme
+                        ? @linear-gradient(155deg, #272b35 0%, #171a21 55%, #111319 100%)
+                        : @linear-gradient(155deg, #f3f5f9 0%, #e1e5ee 55%, #d4d9e4 100%);
+                    border-width: 1px;
+                    border-color: root.dark-theme ? #ffffff2c : #00000024;
+                    drop-shadow-blur: 14px;
+                    drop-shadow-offset-y: 4px;
+                    drop-shadow-color: root.dark-theme ? #00000078 : #00000028;
+
+                    // Left translucent ribbed plastic spine tray
+                    Rectangle {
+                        x: 3px;
+                        y: 3px;
+                        width: 17px;
+                        height: 148px;
+                        border-radius: 2px;
+                        background: root.dark-theme ? #13151b : #cfd4df;
+                        border-width: 1px;
+                        border-color: root.dark-theme ? #ffffff16 : #00000018;
+
+                        Rectangle { x: 2px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff18 : #ffffff88; }
+                        Rectangle { x: 3px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #00000050 : #00000018; }
+                        Rectangle { x: 5px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff18 : #ffffff88; }
+                        Rectangle { x: 6px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #00000050 : #00000018; }
+                        Rectangle { x: 8px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff18 : #ffffff88; }
+                        Rectangle { x: 9px;  y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #00000050 : #00000018; }
+                        Rectangle { x: 11px; y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff18 : #ffffff88; }
+                        Rectangle { x: 12px; y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #00000050 : #00000018; }
+                        Rectangle { x: 14px; y: 4px; width: 1px; height: 140px; background: root.dark-theme ? #ffffff16 : #ffffff78; }
+
+                        Rectangle { x: 13px; y: 7px;   width: 4px; height: 11px; border-radius: 1px; background: root.dark-theme ? #ffffff22 : #0000001c; }
+                        Rectangle { x: 13px; y: 130px; width: 4px; height: 11px; border-radius: 1px; background: root.dark-theme ? #ffffff22 : #0000001c; }
+                    }
+
+                    // Front-door hinge seam
+                    Rectangle { x: 20px; y: 1px; width: 1px; height: 152px; background: root.dark-theme ? #00000060 : #00000022; }
+                    Rectangle { x: 21px; y: 1px; width: 1px; height: 152px; background: root.dark-theme ? #ffffff22 : #ffffffaa; }
+
+                    // Square album cover booklet (stationary)
+                    Rectangle {
+                        x: 23px;
+                        y: 3px;
+                        width: 148px;
+                        height: 148px;
+                        border-radius: 1.5px;
+                        clip: true;
+                        background: #14171f;
+
+                        Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
+                            image-fit: cover;
+                        }
+
+                        Rectangle { x: 28px;  y: 0px;   width: 13px; height: 3px; border-radius: 1px; background: #ffffff34; border-width: 0.5px; border-color: #00000038; }
+                        Rectangle { x: 107px; y: 0px;   width: 13px; height: 3px; border-radius: 1px; background: #ffffff34; border-width: 0.5px; border-color: #00000038; }
+                        Rectangle { x: 28px;  y: 145px; width: 13px; height: 3px; border-radius: 1px; background: #ffffff34; border-width: 0.5px; border-color: #00000038; }
+                        Rectangle { x: 107px; y: 145px; width: 13px; height: 3px; border-radius: 1px; background: #ffffff34; border-width: 0.5px; border-color: #00000038; }
+
+                        Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            background: @linear-gradient(135deg, #ffffff22 0%, #ffffff09 30%, #ffffff00 46%, #00000000 78%, #ffffff0c 100%);
+                            border-width: 1px;
+                            border-color: #ffffff1c;
+                        }
+                    }
+                }
+            }
+
+            if root.skin-active : Rectangle {
+                width: 100%;
+                height: 100%;
+
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.skin-base-image;
+                    image-fit: contain;
+                }
+
+                Rectangle {
+                    x: root.skin-disc-x;
+                    y: root.skin-disc-y;
+                    width: root.skin-disc-size;
+                    height: root.skin-disc-size;
+                    border-radius: root.skin-disc-size / 2;
+                    clip: true;
+                    background: #14171f;
+
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.use-disc-blur ? root.disc-blur-image : (root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png"));
+                        transform-rotation: root.disc-angle;
+                        image-fit: cover;
+                    }
+                }
+
+                if root.skin-has-sheen : Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.skin-sheen-image;
+                    image-fit: contain;
+                }
+
+                if root.skin-has-lid : Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.skin-lid-image;
+                    image-fit: contain;
+                }
+            }
+        }
+
+        // ── TRACK TITLE + ARTIST ──
+        Rectangle {
+            height: 32px;
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 1px;
+                spacing: 1px;
+
+                Text {
+                    text: root.track-title;
+                    color: Palette.fg-primary;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.track-artist;
+                    color: Palette.fg-muted;
+                    font-size: 10.5px;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+            deck-meta-ta := TouchArea {
+                changed has-hover => {
+                    root.hover-info-text = self.has-hover
+                        ? (root.track-title + " — " + root.track-artist)
+                        : "";
+                }
+            }
+        }
+
+        // ── PROGRESS SCRUBBER + EDITABLE ELAPSED / TOTAL TIME ──
+        progress-row := VerticalLayout {
+            padding-left: 22px;
+            padding-right: 22px;
+            padding-top: 2px;
+            spacing: 0px;
+
+            property <bool> scrubbing: false;
+            property <float> scrub-pos: 0.0;
+            property <float> display-progress: self.scrubbing ? self.scrub-pos : root.progress;
+            property <int> preview-secs: Math.round(self.scrub-pos * root.duration-seconds);
+            property <int> preview-mins: Math.floor(self.preview-secs / 60);
+            property <int> preview-rem: Math.mod(self.preview-secs, 60);
+
+            HorizontalSlider {
+                height: 12px;
+                value: progress-row.display-progress;
+                fill-color: root.accent;
+                thumb-size: 8px;
+                value-changed(v) => {
+                    root.editing-elapsed = false;
+                    root.editing-volume = false;
+                    progress-row.scrubbing = true;
+                    progress-row.scrub-pos = v;
+                }
+                value-committed(v) => {
+                    progress-row.scrub-pos = v;
+                    progress-row.scrubbing = false;
+                    root.progress = v;
+                    root.seek-fraction(v);
+                }
+            }
+
+            HorizontalLayout {
+                height: 16px;
+                alignment: space-between;
+
+                if !root.editing-elapsed : Rectangle {
+                    height: 15px;
+                    border-radius: 3px;
+                    background: elapsed-ta.has-hover ? Palette.control-hover : transparent;
+
+                    HorizontalLayout {
+                        padding-left: 3px;
+                        padding-right: 4px;
+                        Text {
+                            text: progress-row.scrubbing
+                                ? (progress-row.preview-mins + ":" + (progress-row.preview-rem < 10 ? "0" : "") + progress-row.preview-rem)
+                                : root.elapsed-text;
+                            color: elapsed-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
+                            font-size: 9.5px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    elapsed-ta := TouchArea {
+                        clicked => {
+                            if (root.duration-seconds > 0.0) {
+                                root.editing-volume = false;
+                                root.elapsed-draft = root.elapsed-text;
+                                root.editing-elapsed = true;
+                            }
+                        }
+                        changed has-hover => {
+                            root.hover-info-text = self.has-hover ? "Type a time: 90, 1:30, +10, -0:30" : "";
+                        }
+                    }
+                }
+                if root.editing-elapsed : Rectangle {
+                    width: 64px;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: Palette.search-bg;
+                    border-width: 1px;
+                    border-color: root.accent.transparentize(0.35);
+
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        TextInput {
+                            text <=> root.elapsed-draft;
+                            color: Palette.fg-primary;
+                            font-size: 9.5px;
+                            single-line: true;
+                            vertical-alignment: center;
+                            selection-background-color: root.accent.transparentize(0.6);
+                            accepted => {
+                                root.seek-typed(root.elapsed-draft);
+                                root.editing-elapsed = false;
+                                root.focus-main();
+                            }
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Escape) {
+                                    root.editing-elapsed = false;
+                                    root.focus-main();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.total-text;
+                    color: Palette.fg-muted;
+                    font-size: 9.5px;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+
+        // ── 5-BUTTON CENTERED TRANSPORT ROW ──
+        HorizontalLayout {
+            padding-top: 2px;
+            padding-bottom: 4px;
+            alignment: center;
+            spacing: 14px;
+
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    opacity: root.radio-on-air ? 0.25 : 1.0;
+                    active: root.shuffle && !root.radio-on-air;
+                    clicked => {
+                        if (!root.radio-on-air) {
+                            root.toggle-shuffle();
+                        }
+                    }
+                    hovered(h) => {
+                        root.hover-info-text = h
+                            ? (root.radio-on-air ? "Radio is already random" : (root.shuffle ? "Shuffle: on" : "Shuffle: off"))
+                            : "";
+                    }
+                    IconShuffle {
+                        x: 5.5px; y: 5.5px;
+                        tint: (root.shuffle && !root.radio-on-air) ? root.accent : Palette.fg-muted;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    clicked => { root.prev-track(); }
+                    hovered(h) => {
+                        root.hover-info-text = h
+                            ? (root.prev-restarts ? "Back to the start" : "Previous track")
+                            : "";
+                    }
+                    IconPrev { x: 5.5px; y: 5.5px; tint: Palette.fg-secondary; }
+                }
+            }
+
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                border-radius: 16px;
+                background: play-ta.has-hover ? Palette.fg-primary.darker(0.08) : Palette.fg-primary;
+
+                if root.playing : IconPause { x: 9px; y: 9px; tint: Palette.chassis-bottom; }
+                if !root.playing : IconPlay { x: 10px; y: 9px; tint: Palette.chassis-bottom; }
+
+                play-ta := TouchArea {
+                    clicked => { root.toggle-play(); }
+                    changed has-hover => {
+                        root.hover-info-text = self.has-hover ? "Play/pause (Space)" : "";
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    clicked => { root.next-track(); }
+                    hovered(h) => { root.hover-info-text = h ? "Next track" : ""; }
+                    IconNext { x: 5.5px; y: 5.5px; tint: Palette.fg-secondary; }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    active: root.repeat-mode != 0;
+                    clicked => { root.cycle-repeat(); }
+                    hovered(h) => {
+                        root.hover-info-text = h
+                            ? (root.repeat-mode == 1 ? "Repeat: all" : (root.repeat-mode == 2 ? "Repeat: one" : "Repeat: off"))
+                            : "";
+                    }
+                    if root.repeat-mode == 2 : IconRepeatOne { x: 5.5px; y: 5.5px; tint: root.accent; }
+                    if root.repeat-mode != 2 : IconRepeat {
+                        x: 5.5px; y: 5.5px;
+                        tint: root.repeat-mode == 1 ? root.accent : Palette.fg-muted;
+                    }
+                }
+            }
+        }
+
+        // ── VOLUME STRIP ──
+        HorizontalLayout {
+            padding-left: 22px;
+            padding-right: 22px;
+            padding-bottom: 4px;
+            spacing: 6px;
+            alignment: stretch;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 6px;
+                    background: mute-ta.has-hover ? Palette.control-hover : transparent;
+
+                    if root.volume-icon-state == 0 : IconVolumeMuted { x: 3.5px; y: 3.5px; tint: Palette.fg-dim; }
+                    if root.volume-icon-state == 1 : IconVolumeLow { x: 3.5px; y: 3.5px; tint: Palette.icon-default; }
+                    if root.volume-icon-state == 2 : IconVolume { x: 3.5px; y: 3.5px; tint: Palette.icon-default; }
+
+                    mute-ta := TouchArea {
+                        clicked => { root.toggle-mute(); }
+                        scroll-event(ev) => {
+                            if (ev.delta-y > 0px) {
+                                root.step-volume(1.0);
+                                return accept;
+                            } else if (ev.delta-y < 0px) {
+                                root.step-volume(-1.0);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        changed has-hover => {
+                            root.hover-info-text = self.has-hover
+                                ? (root.volume-icon-state == 0 ? "Unmute" : "Mute")
+                                : "";
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                HorizontalSlider {
+                    height: 22px;
+                    opacity: root.volume-icon-state == 0 ? 0.35 : 1.0;
+                    value: root.volume-bar-fraction;
+                    fill-color: root.volume-icon-state == 0 ? Palette.fg-dim : root.accent;
+                    thumb-size: 8px;
+                    value-changed(v) => {
+                        root.editing-volume = false;
+                        root.editing-elapsed = false;
+                        root.set-volume-fraction(v);
+                    }
+                    scrolled(dir) => { root.step-volume(dir); }
+                    hovered(h) => {
+                        root.hover-info-text = h
+                            ? (root.volume-icon-state == 0
+                                ? "Volume: Muted"
+                                : (root.volume-is-bit-perfect
+                                    ? ("Volume: " + root.volume-text + " · Bit-perfect")
+                                    : ("Volume: " + root.volume-text)))
+                            : "";
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                if !root.editing-volume : Rectangle {
+                    width: 50px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: vol-box-ta.has-hover ? Palette.control-hover : transparent;
+
+                    HorizontalLayout {
+                        padding-left: 2px;
+                        padding-right: 2px;
+                        Text {
+                            text: root.volume-text;
+                            color: root.volume-icon-state == 0
+                                ? Palette.fg-dim
+                                : (vol-box-ta.has-hover ? Palette.fg-primary : Palette.fg-muted);
+                            font-size: 9.5px;
+                            font-weight: root.volume-is-bit-perfect && root.volume-icon-state != 0 ? 500 : 400;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                    vol-box-ta := TouchArea {
+                        clicked => {
+                            root.editing-elapsed = false;
+                            root.volume-draft = root.volume-text;
+                            root.editing-volume = true;
+                        }
+                        scroll-event(ev) => {
+                            if (ev.delta-y > 0px) {
+                                root.step-volume(1.0);
+                                return accept;
+                            } else if (ev.delta-y < 0px) {
+                                root.step-volume(-1.0);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        changed has-hover => {
+                            root.hover-info-text = self.has-hover
+                                ? (root.volume-in-db
+                                    ? "Type a volume: -12, -12.5 dB, +3 dB, 40%"
+                                    : "Type a volume: 37, 37.5, +5, -10%")
+                                : "";
+                        }
+                    }
+                }
+                if root.editing-volume : Rectangle {
+                    width: 54px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Palette.search-bg;
+                    border-width: 1px;
+                    border-color: root.accent.transparentize(0.35);
+
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        TextInput {
+                            text <=> root.volume-draft;
+                            color: Palette.fg-primary;
+                            font-size: 9.5px;
+                            single-line: true;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            selection-background-color: root.accent.transparentize(0.6);
+                            accepted => {
+                                root.set-volume-typed(root.volume-draft);
+                                root.editing-volume = false;
+                                root.focus-main();
+                            }
+                            key-pressed(ev) => {
+                                if (ev.text == Key.Escape) {
+                                    root.editing-volume = false;
+                                    root.focus-main();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
