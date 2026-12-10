@@ -293,6 +293,9 @@ export component MainWindow inherits Window {
     in-out property <angle> disc-angle: 0deg;
     in-out property <bool> has-cover: false;
     in-out property <image> cover-image: @image-url("../../../assets/app-icon.png");
+    in-out property <image> disc-blur-image;
+    in-out property <bool> has-disc-blur: false;
+    property <bool> use-disc-blur: root.has-disc-blur && root.spin-enabled && root.playing && !root.jewel-case-active;
     in-out property <string> track-title: "No track loaded";
     in-out property <string> track-artist: "Add a music folder to begin";
     in-out property <float> progress: 0.0;
@@ -802,7 +805,7 @@ export component MainWindow inherits Window {
                         y: 0;
                         width: 154px;
                         height: 154px;
-                        source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
+                        source: root.use-disc-blur ? root.disc-blur-image : (root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png"));
                         transform-rotation: root.disc-angle;
                         image-fit: cover;
                     }
@@ -940,7 +943,7 @@ export component MainWindow inherits Window {
                         y: 0;
                         width: parent.width;
                         height: parent.height;
-                        source: root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png");
+                        source: root.use-disc-blur ? root.disc-blur-image : (root.has-cover ? root.cover-image : @image-url("../../../assets/app-icon.png"));
                         transform-rotation: root.disc-angle;
                         image-fit: cover;
                     }

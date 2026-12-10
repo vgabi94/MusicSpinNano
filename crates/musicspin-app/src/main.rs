@@ -115,6 +115,10 @@ struct UiState {
     media_controls: Option<OsMediaControls>,
     media_rx: Option<mpsc::Receiver<MediaCommand>>,
     current_cover_path: Option<PathBuf>,
+    fallback_cover_rgba: Option<(Vec<u8>, u32, u32)>,
+    current_cover_rgba: Option<(Vec<u8>, u32, u32)>,
+    cached_blur_key: Option<(Option<PathBuf>, u32)>,
+    spin_speed_rpm: f64,
     tray: Option<AppTrayIcon>,
     last_tray_tooltip: String,
     last_tray_playing: bool,
@@ -393,6 +397,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => (None, None),
     };
 
+    let initial_spin_speed_rpm = settings.borrow().effective_spin_speed_rpm();
+    let fallback_cover_rgba =
+        covers::decode_rgba_bytes(include_bytes!("../../../assets/app-icon.png"));
+
     let ui_state = Rc::new(RefCell::new(UiState {
         engine,
         current_accent: AccentPalette::default(),
@@ -413,6 +421,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         media_controls,
         media_rx,
         current_cover_path: None,
+        fallback_cover_rgba,
+        current_cover_rgba: None,
+        cached_blur_key: None,
+        spin_speed_rpm: initial_spin_speed_rpm,
         tray,
         last_tray_tooltip: APP_TRAY_NAME.to_string(),
         last_tray_playing: false,
@@ -1589,6 +1601,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.watch_enabled = s.watch_library;
                 sync_watcher_folders(&db.borrow(), &mut st);
             }
+            st.spin_speed_rpm = s.effective_spin_speed_rpm();
+            update_disc_blur_cache(&win, &mut st);
             let _ = st.engine.set_exclusive(s.exclusive_mode);
             let palette = st.current_accent;
             apply_accent_to_ui(&win, palette);
@@ -2475,13 +2489,16 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
                 win.set_has_cover(true);
                 state.current_accent = decoded.accent;
                 state.current_cover_path = Some(decoded.cache_path);
+                state.current_cover_rgba = Some((decoded.rgba, decoded.width, decoded.height));
             }
             _ => {
                 win.set_has_cover(false);
                 state.current_accent = AccentPalette::default();
                 state.current_cover_path = None;
+                state.current_cover_rgba = None;
             }
         }
+        update_disc_blur_cache(win, state);
         apply_accent_to_ui(win, state.current_accent);
     }
 
@@ -2882,6 +2899,42 @@ fn get_or_request_album_thumb(state: &mut UiState, album_id: &str, sample_path: 
 fn rgba_to_slint_image(rgba: &[u8], width: u32, height: u32) -> Image {
     let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba, width, height);
     Image::from_rgba8(buffer)
+}
+
+/// Precomputes and caches the rotationally motion-blurred disc image for the active cover
+/// and current 5 RPM speed bucket. Recomputed only when the cover or speed bucket changes,
+/// keeping 60 FPS playback at zero extra CPU cost.
+fn update_disc_blur_cache(win: &MainWindow, state: &mut UiState) {
+    let Some(bucket) = covers::blur_rpm_bucket(state.spin_speed_rpm) else {
+        if state.cached_blur_key.is_some() || win.get_has_disc_blur() {
+            state.cached_blur_key = None;
+            win.set_has_disc_blur(false);
+        }
+        return;
+    };
+
+    let key = (state.current_cover_path.clone(), bucket);
+    if state.cached_blur_key.as_ref() == Some(&key) {
+        return;
+    }
+
+    let src = state
+        .current_cover_rgba
+        .as_ref()
+        .or(state.fallback_cover_rgba.as_ref());
+    if let Some((rgba, w, h)) = src {
+        if let Some((blurred, bw, bh)) =
+            covers::build_rotational_blur_rgba(rgba, *w, *h, f64::from(bucket))
+        {
+            win.set_disc_blur_image(rgba_to_slint_image(&blurred, bw, bh));
+            win.set_has_disc_blur(true);
+            state.cached_blur_key = Some(key);
+            return;
+        }
+    }
+
+    state.cached_blur_key = None;
+    win.set_has_disc_blur(false);
 }
 
 /// MusicSpin-parity ping-pong marquee offset in pixels.
