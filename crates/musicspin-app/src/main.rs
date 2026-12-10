@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -152,6 +152,7 @@ struct UiState {
     favs_scroll_y: f32,
     skins_dir: PathBuf,
     available_skins: Vec<DiscSkin>,
+    disc_progress: Rc<Cell<f64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -391,6 +392,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => (None, None),
     };
 
+    let disc_progress = Rc::new(Cell::new(0.0_f64));
+
     let ui_state = Rc::new(RefCell::new(UiState {
         engine,
         current_accent: AccentPalette::default(),
@@ -450,6 +453,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         favs_scroll_y: 0.0,
         skins_dir: data_dir.skins_dir(),
         available_skins: discover_skins_from_dirs(&skin_search_dirs(&data_dir)),
+        disc_progress: Rc::clone(&disc_progress),
     }));
 
     let window = MainWindow::new()?;
@@ -488,7 +492,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = window.as_weak();
         let settings = Rc::clone(&settings);
-        let anim_state = RefCell::new((Instant::now(), String::new(), 0.0_f64));
+        let disc_progress = Rc::clone(&disc_progress);
+        let anim_state = RefCell::new((Instant::now(), String::new(), 0.0_f64, 0.0_f64));
         spin_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             let Some(win) = weak.upgrade() else { return };
 
@@ -497,15 +502,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let dt = now.duration_since(st.0).as_secs_f64().clamp(0.0, 0.1);
             st.0 = now;
 
-            // 1. Disc rotation (real Red Book CD-DA CLV 500→200 RPM scaled by Visual spin 1–100%)
+            // 1. Disc rotation: continuous queue-wide Red Book CD-DA CLV curve scaled to
+            // comfortable human-eye 60 FPS visual speed (~75 -> ~30 RPM at 100% Visual spin)
             if !win.get_spin_enabled() {
+                st.3 = 0.0;
                 if win.get_disc_angle() != 0.0 {
                     win.set_disc_angle(0.0);
                 }
             } else if win.get_playing() {
                 let s = settings.borrow();
-                let cd_rpm = cd_clv_rpm(f64::from(win.get_progress()));
-                let next = advance_disc_angle(win.get_disc_angle(), cd_rpm, s.spin_scale, dt);
+                let target_rpm = cd_visual_rpm(disc_progress.get());
+                st.3 = slew_rpm(st.3, target_rpm, dt);
+                let next = advance_disc_angle(win.get_disc_angle(), st.3, s.spin_scale, dt);
                 win.set_disc_angle(next);
             }
 
@@ -2403,6 +2411,7 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
     win.set_queue_runtime_compact(SharedString::from(runtime_compact));
 
     let Some(active) = status.current_track.clone() else {
+        state.disc_progress.set(0.0);
         win.set_playing(false);
         win.set_radio_on_air(status.is_radio);
         win.set_is_hi_res(false);
@@ -2428,6 +2437,7 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
         0.0
     };
     win.set_progress(prog);
+    state.disc_progress.set(state.engine.disc_progress());
 
     // Bottom status bar: MusicSpin TrackFormat + output device name
     let tf = TrackFormat::from_track(&active);
@@ -2517,7 +2527,6 @@ pub(crate) fn visible_window_range(
     (start.min(end), end)
 }
 
-/// Advances vinyl disc angle in degrees using actual wall-clock delta time (`dt_secs`).
 /// Real Red Book audio CD rotational speed under Constant Linear Velocity (CLV):
 /// starts at 500 RPM near the inner hub (`r = 23 mm`, `progress = 0.0`) and smoothly
 /// slows to ~200 RPM at the outer rim (`r = 58 mm`, `progress = 1.0`).
@@ -2533,6 +2542,29 @@ pub(crate) fn cd_clv_rpm(progress: f64) -> f64 {
     let r = (INNER_R_MM * INNER_R_MM + p * (OUTER_R_MM * OUTER_R_MM - INNER_R_MM * INNER_R_MM))
         .sqrt();
     INNER_RPM * (INNER_R_MM / r)
+}
+
+/// Perceptual 60 FPS scaling factor applied to raw Red Book 500 -> ~200 RPM mechanical speed.
+/// Without physical eye motion blur, raw 500 RPM jumps 50 deg/frame at 60 Hz; scaling by 0.15
+/// yields ~75 -> ~30 RPM (7.5 -> 3.0 deg/frame), matching the smooth, brisk motion a human
+/// perceives when watching a real CD player while preserving the exact CLV inner-to-outer ratio.
+pub(crate) const CD_VISUAL_SPEED_FACTOR: f64 = 0.15;
+
+pub(crate) fn cd_visual_rpm(progress: f64) -> f64 {
+    cd_clv_rpm(progress) * CD_VISUAL_SPEED_FACTOR
+}
+
+/// Smoothly slews rotational speed toward `target_rpm` (time constant ~0.25s) so track skips
+/// gently adjust spindle speed like a real CD transport without abrupt jumps.
+pub(crate) fn slew_rpm(current_rpm: f64, target_rpm: f64, dt_secs: f64) -> f64 {
+    if !target_rpm.is_finite() || target_rpm <= 0.0 {
+        return 0.0;
+    }
+    if !current_rpm.is_finite() || current_rpm <= 0.0 || !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return target_rpm;
+    }
+    let alpha = 1.0 - (-dt_secs * 4.0).exp();
+    current_rpm + (target_rpm - current_rpm) * alpha
 }
 
 pub(crate) fn advance_disc_angle(
@@ -3761,6 +3793,22 @@ mod tests {
         assert!((cd_clv_rpm(-2.0) - 500.0).abs() < 0.01);
         assert!((cd_clv_rpm(5.0) - cd_clv_rpm(1.0)).abs() < 0.01);
         assert!((cd_clv_rpm(f64::NAN) - 500.0).abs() < 0.01);
+
+        // Perceptual visual speed: ~75 RPM inner -> ~30 RPM outer (smooth 3.0-7.5 deg/frame at 60 FPS)
+        assert!((cd_visual_rpm(0.0) - 75.0).abs() < 0.01);
+        assert!((cd_visual_rpm(0.5) - 39.06).abs() < 0.5);
+        assert!((cd_visual_rpm(1.0) - 29.74).abs() < 0.5);
+        assert!(cd_visual_rpm(0.0) > cd_visual_rpm(0.5) && cd_visual_rpm(0.5) > cd_visual_rpm(1.0));
+
+        // Spindle RPM slewing snaps from 0 and glides smoothly toward target without overshoot
+        assert!((slew_rpm(0.0, 60.0, 0.016) - 60.0).abs() < 1e-6);
+        let stepped = slew_rpm(75.0, 30.0, 0.1);
+        assert!(stepped < 75.0 && stepped > 30.0);
+        let mut r = 75.0;
+        for _ in 0..120 {
+            r = slew_rpm(r, 30.0, 1.0 / 60.0);
+        }
+        assert!((r - 30.0).abs() < 0.1);
 
         let empty = ScanReport {
             folders_scanned: 1,

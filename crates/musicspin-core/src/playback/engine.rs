@@ -30,6 +30,79 @@ const CONSUMER_IDLE: usize = 2;
 const FADE_NONE: u8 = 0;
 const FADE_OUT_REQUESTED: u8 = 1;
 const FADE_OUT_DONE: u8 = 2;
+/// Standard 74-minute Red Book audio CD capacity used as the continuous virtual disc span in radio mode.
+pub const RADIO_VIRTUAL_DISC_SECS: f64 = 74.0 * 60.0;
+
+/// Computes continuous 0.0..=1.0 disc progress across the active playback queue in play order
+/// so the CD CLV speed curve glides seamlessly from inner hub to outer rim without resetting
+/// between tracks.
+pub fn compute_disc_progress(
+    queue: &[TrackRecord],
+    play_order: &[usize],
+    active_index: usize,
+    position_seconds: f64,
+    current_duration_seconds: f64,
+    is_radio: bool,
+) -> f64 {
+    if queue.is_empty() || active_index >= queue.len() {
+        return 0.0;
+    }
+
+    let order_pos = play_order.iter().position(|&idx| idx == active_index);
+    let prior_secs: f64 = if let Some(op) = order_pos {
+        play_order[..op]
+            .iter()
+            .filter_map(|&idx| queue.get(idx))
+            .map(|t| t.duration_seconds.max(0.0))
+            .sum()
+    } else {
+        queue
+            .iter()
+            .take(active_index)
+            .map(|t| t.duration_seconds.max(0.0))
+            .sum()
+    };
+
+    let active_dur = if current_duration_seconds.is_finite() && current_duration_seconds > 0.0 {
+        current_duration_seconds
+    } else {
+        queue[active_index].duration_seconds.max(0.0)
+    };
+    let pos = if position_seconds.is_finite() {
+        if active_dur > 0.0 {
+            position_seconds.clamp(0.0, active_dur)
+        } else {
+            position_seconds.max(0.0)
+        }
+    } else {
+        0.0
+    };
+    let elapsed = prior_secs + pos;
+
+    if is_radio {
+        return (elapsed / RADIO_VIRTUAL_DISC_SECS).clamp(0.0, 1.0);
+    }
+
+    let remaining_secs: f64 = if let Some(op) = order_pos {
+        play_order[op + 1..]
+            .iter()
+            .filter_map(|&idx| queue.get(idx))
+            .map(|t| t.duration_seconds.max(0.0))
+            .sum()
+    } else {
+        queue
+            .iter()
+            .skip(active_index + 1)
+            .map(|t| t.duration_seconds.max(0.0))
+            .sum()
+    };
+    let total_secs = prior_secs + active_dur + remaining_secs;
+    if total_secs <= 0.0 {
+        0.0
+    } else {
+        (elapsed / total_secs).clamp(0.0, 1.0)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkippedTrack {
@@ -1261,6 +1334,18 @@ impl PlaybackEngine {
             radio_description,
             radio_pool_count,
         }
+    }
+
+    /// Continuous 0.0..=1.0 playback progress across the whole queue (or virtual 74-minute CD in radio mode)
+    /// so disc rotation speed does not reset at every track boundary.
+    pub fn disc_progress(&self) -> f64 {
+        let Some(active_idx) = self.active_queue_index() else {
+            return 0.0;
+        };
+        let pos = self.current_position_seconds();
+        let dur = self.current_duration_seconds();
+        let nav = self.nav.lock().unwrap();
+        compute_disc_progress(&nav.queue, &nav.play_order, active_idx, pos, dur, nav.is_radio())
     }
 
     fn reopen_current_if_active(&mut self) -> Result<()> {
@@ -2986,5 +3071,50 @@ mod tests {
         engine.next().unwrap();
         assert_eq!(engine.status().current_index, Some(2));
         assert_eq!(engine.status().current_track.unwrap().id, "D");
+    }
+
+    #[test]
+    fn disc_progress_advances_continuously_across_tracks_shuffle_and_radio() {
+        let p = Path::new("dummy.wav");
+        let tracks = vec![
+            make_track_record("t1", p, 44100, 180.0),
+            make_track_record("t2", p, 44100, 240.0),
+            make_track_record("t3", p, 44100, 180.0),
+        ];
+        // Normal order: total = 600s
+        let order = [0, 1, 2];
+        let end_of_t1 = compute_disc_progress(&tracks, &order, 0, 180.0, 180.0, false);
+        let start_of_t2 = compute_disc_progress(&tracks, &order, 1, 0.0, 240.0, false);
+        assert!((end_of_t1 - 0.3).abs() < 1e-9);
+        assert!((end_of_t1 - start_of_t2).abs() < 1e-9, "must not reset between track 1 and 2");
+
+        let mid_t2 = compute_disc_progress(&tracks, &order, 1, 120.0, 240.0, false);
+        assert!((mid_t2 - 0.5).abs() < 1e-9);
+
+        let end_of_t2 = compute_disc_progress(&tracks, &order, 1, 240.0, 240.0, false);
+        let start_of_t3 = compute_disc_progress(&tracks, &order, 2, 0.0, 180.0, false);
+        assert!((end_of_t2 - 0.7).abs() < 1e-9);
+        assert!((end_of_t2 - start_of_t3).abs() < 1e-9, "must not reset between track 2 and 3");
+
+        let end_of_t3 = compute_disc_progress(&tracks, &order, 2, 180.0, 180.0, false);
+        assert!((end_of_t3 - 1.0).abs() < 1e-9);
+
+        // Shuffle order [2, 0, 1]: tracks advance smoothly in play_order without jumping back
+        let shuffled = [2, 0, 1];
+        let shuf_end_first = compute_disc_progress(&tracks, &shuffled, 2, 180.0, 180.0, false);
+        let shuf_start_second = compute_disc_progress(&tracks, &shuffled, 0, 0.0, 180.0, false);
+        assert!((shuf_end_first - 0.3).abs() < 1e-9);
+        assert!((shuf_end_first - shuf_start_second).abs() < 1e-9);
+
+        // Radio mode: appending a second track never drops progress backward
+        let radio_t1_end = compute_disc_progress(&tracks[..1], &[0], 0, 180.0, 180.0, true);
+        let radio_t2_start = compute_disc_progress(&tracks[..2], &[0, 1], 1, 0.0, 240.0, true);
+        assert!((radio_t1_end - (180.0 / RADIO_VIRTUAL_DISC_SECS)).abs() < 1e-9);
+        assert!((radio_t1_end - radio_t2_start).abs() < 1e-9);
+
+        // Edge cases
+        assert_eq!(compute_disc_progress(&[], &[], 0, 10.0, 100.0, false), 0.0);
+        assert_eq!(compute_disc_progress(&tracks, &order, 99, 10.0, 100.0, false), 0.0);
+        assert_eq!(compute_disc_progress(&tracks, &order, 0, f64::NAN, 180.0, false), 0.0);
     }
 }
