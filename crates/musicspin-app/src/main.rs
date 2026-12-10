@@ -497,14 +497,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 60fps animation timer: real wall-clock delta time for disc rotation + hover marquee
-    let spin_timer = Timer::default();
+    // 60fps animation timer: only runs while window is visible/unminimized AND either disc spin or marquee needs frames
+    let spin_timer = Rc::new(Timer::default());
+    let anim_state = Rc::new(RefCell::new((Instant::now(), String::new(), 0.0_f64)));
     {
         let weak = window.as_weak();
         let settings = Rc::clone(&settings);
-        let anim_state = RefCell::new((Instant::now(), String::new(), 0.0_f64));
+        let anim_state = Rc::clone(&anim_state);
+        let timer_ref = Rc::clone(&spin_timer);
         spin_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
-            let Some(win) = weak.upgrade() else { return };
+            let Some(win) = weak.upgrade() else {
+                timer_ref.stop();
+                return;
+            };
+
+            let window_active = is_window_active_for_animation(&win);
+            let spin_enabled = win.get_spin_enabled();
+            let jewel_case_active = win.get_jewel_case_active();
+            let playing = win.get_playing();
+
+            if !spin_enabled || jewel_case_active {
+                if win.get_disc_angle() != 0.0 {
+                    win.set_disc_angle(0.0);
+                }
+            }
+
+            let cur_hover = win.get_hover_info_text();
+            let cur_effective = if !cur_hover.is_empty() {
+                cur_hover
+            } else {
+                win.get_status_notice_text()
+            };
+            let overflow = if cur_effective.is_empty() {
+                0.0
+            } else {
+                win.get_hover_marquee_overflow()
+            };
+            let marquee_overflowing = !cur_effective.is_empty() && overflow > 0.5;
+            let spin_now = should_spin_disc(window_active, spin_enabled, jewel_case_active, playing);
+
+            if !should_run_animation_timer(
+                window_active,
+                spin_enabled,
+                jewel_case_active,
+                playing,
+                marquee_overflowing,
+            ) {
+                if !marquee_overflowing && win.get_hover_marquee_offset() != 0.0 {
+                    win.set_hover_marquee_offset(0.0);
+                }
+                timer_ref.stop();
+                return;
+            }
 
             let now = Instant::now();
             let mut st = anim_state.borrow_mut();
@@ -512,27 +556,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             st.0 = now;
 
             // 1. Disc rotation: direct user-configured RPM (1-500 RPM), stationary for Jewel case
-            if !win.get_spin_enabled() || win.get_jewel_case_active() {
-                if win.get_disc_angle() != 0.0 {
-                    win.set_disc_angle(0.0);
-                }
-            } else if should_spin_disc(
-                win.get_spin_enabled(),
-                win.get_jewel_case_active(),
-                win.get_playing(),
-            ) {
+            if spin_now {
                 let rpm = settings.borrow().effective_spin_speed_rpm();
                 let next = advance_disc_angle(win.get_disc_angle(), rpm, dt);
                 win.set_disc_angle(next);
             }
 
             // 2. Second bottom bar ping-pong marquee (hover tooltip or live background scan status)
-            let cur_hover = win.get_hover_info_text();
-            let cur_effective = if !cur_hover.is_empty() {
-                cur_hover
-            } else {
-                win.get_status_notice_text()
-            };
             if cur_effective.as_str() != st.1.as_str() {
                 st.1.clear();
                 st.1.push_str(cur_effective.as_str());
@@ -540,25 +570,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if win.get_hover_marquee_offset() != 0.0 {
                     win.set_hover_marquee_offset(0.0);
                 }
-            } else if !st.1.is_empty() {
-                let overflow = win.get_hover_marquee_overflow();
-                if overflow > 0.5 {
-                    st.2 += dt;
-                    let off = marquee_offset(
-                        st.2,
-                        overflow,
-                        MARQUEE_SPEED_PX_PER_SEC,
-                        MARQUEE_REST_SECS,
-                    );
-                    win.set_hover_marquee_offset(off);
-                } else {
-                    st.2 = 0.0;
-                    if win.get_hover_marquee_offset() != 0.0 {
-                        win.set_hover_marquee_offset(0.0);
-                    }
+            } else if marquee_overflowing {
+                st.2 += dt;
+                let off = marquee_offset(
+                    st.2,
+                    overflow,
+                    MARQUEE_SPEED_PX_PER_SEC,
+                    MARQUEE_REST_SECS,
+                );
+                win.set_hover_marquee_offset(off);
+            } else {
+                st.2 = 0.0;
+                if win.get_hover_marquee_offset() != 0.0 {
+                    win.set_hover_marquee_offset(0.0);
                 }
             }
         });
+        // Start stopped; sync_timer wakes it only when visible/unminimized and actively animating.
+        spin_timer.stop();
     }
 
     // Playback progress, gapless advance, watcher auto-rescan, live IPC, and async sync timer (50 ms)
@@ -569,6 +598,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let settings = Rc::clone(&settings);
         let settings_path = settings_path.clone();
         let ui_state = Rc::clone(&ui_state);
+        let spin_timer = Rc::clone(&spin_timer);
+        let anim_state = Rc::clone(&anim_state);
         sync_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
@@ -584,6 +615,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             drain_ready_output_devices(&win, &mut st);
             drain_ready_thumbs(&win, &mut st);
             sync_playback_to_ui(&win, &mut st);
+
+            let window_active = is_window_active_for_animation(&win);
+            let spin_enabled = win.get_spin_enabled();
+            let jewel_case_active = win.get_jewel_case_active();
+            let playing = win.get_playing();
+            if !spin_enabled || jewel_case_active {
+                if win.get_disc_angle() != 0.0 {
+                    win.set_disc_angle(0.0);
+                }
+            }
+            let has_marquee_text = !win.get_hover_info_text().is_empty()
+                || !win.get_status_notice_text().is_empty();
+            let marquee_overflowing = has_marquee_text && win.get_hover_marquee_overflow() > 0.5;
+            if !marquee_overflowing && win.get_hover_marquee_offset() != 0.0 {
+                win.set_hover_marquee_offset(0.0);
+            }
+            if should_run_animation_timer(
+                window_active,
+                spin_enabled,
+                jewel_case_active,
+                playing,
+                marquee_overflowing,
+            ) {
+                if !spin_timer.running() {
+                    anim_state.borrow_mut().0 = Instant::now();
+                    spin_timer.restart();
+                }
+            } else if spin_timer.running() {
+                spin_timer.stop();
+            }
         });
     }
 
@@ -688,7 +749,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let weak = window.as_weak();
+        let spin_timer = Rc::clone(&spin_timer);
         window.on_window_minimize(move || {
+            spin_timer.stop();
             if let Some(win) = weak.upgrade() {
                 win.window().set_minimized(true);
             }
@@ -2543,14 +2606,40 @@ pub(crate) fn visible_window_range(
     (start.min(end), end)
 }
 
+/// True only when the main window is actually visible on screen and not minimized.
+fn is_window_active_for_animation(win: &MainWindow) -> bool {
+    let w = win.window();
+    if !w.is_visible() || w.is_minimized() {
+        return false;
+    }
+    let winit_minimized = w
+        .with_winit_window(|ww| ww.is_minimized().unwrap_or(false))
+        .unwrap_or(false);
+    !winit_minimized
+}
+
 /// Returns whether the active disc visual should rotate on this animation tick.
-/// Jewel case is always stationary even when `spin_enabled` is true.
+/// Never runs when minimized/hidden, when `spin_enabled` is false, when Jewel case is active, or when paused.
 pub(crate) fn should_spin_disc(
+    window_active: bool,
     spin_enabled: bool,
     jewel_case_active: bool,
     playing: bool,
 ) -> bool {
-    spin_enabled && !jewel_case_active && playing
+    window_active && spin_enabled && !jewel_case_active && playing
+}
+
+/// Returns whether the 60 FPS animation timer should be running at all.
+pub(crate) fn should_run_animation_timer(
+    window_active: bool,
+    spin_enabled: bool,
+    jewel_case_active: bool,
+    playing: bool,
+    marquee_overflowing: bool,
+) -> bool {
+    window_active
+        && (should_spin_disc(window_active, spin_enabled, jewel_case_active, playing)
+            || marquee_overflowing)
 }
 
 /// Advances disc angle directly at the configured `rpm` (1–500 RPM) using actual wall-clock delta time.
@@ -3828,11 +3917,20 @@ mod tests {
         assert_eq!(advance_disc_angle(42.0, 0.0, 0.016), 42.0);
         assert_eq!(advance_disc_angle(42.0, f64::NAN, 0.016), 42.0);
 
-        // Jewel case never rotates even when spin_enabled and playing are true
-        assert!(should_spin_disc(true, false, true));
-        assert!(!should_spin_disc(true, true, true));
-        assert!(!should_spin_disc(false, false, true));
-        assert!(!should_spin_disc(true, false, false));
+        // Rotation must never run when minimized/hidden, spin off, Jewel case enabled, or paused
+        assert!(should_spin_disc(true, true, false, true));
+        assert!(!should_spin_disc(false, true, false, true)); // minimized / hidden
+        assert!(!should_spin_disc(true, false, false, true)); // spin off
+        assert!(!should_spin_disc(true, true, true, true));   // jewel case enabled
+        assert!(!should_spin_disc(true, true, false, false)); // paused
+
+        // 60 FPS timer stops completely when minimized, spin off, or jewel case active (unless marquee overflows)
+        assert!(should_run_animation_timer(true, true, false, true, false));
+        assert!(!should_run_animation_timer(false, true, false, true, true));  // minimized stops everything
+        assert!(!should_run_animation_timer(true, false, false, true, false)); // spin off stops timer
+        assert!(!should_run_animation_timer(true, true, true, true, false));   // jewel case stops timer
+        assert!(!should_run_animation_timer(true, true, false, false, false)); // paused stops timer
+        assert!(should_run_animation_timer(true, false, true, false, true));   // visible marquee still animates
     }
 
     #[test]
