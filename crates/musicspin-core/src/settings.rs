@@ -7,6 +7,9 @@ use serde_json::Value;
 use crate::Result;
 
 pub const DEFAULT_RECORD_SPEED_RPM: f64 = 16.667;
+pub const MIN_SPIN_SPEED_RPM: f64 = 1.0;
+pub const MAX_SPIN_SPEED_RPM: f64 = 500.0;
+pub const DEFAULT_SPIN_SPEED_RPM: f64 = 45.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
@@ -31,6 +34,7 @@ pub struct AppSettings {
     pub volume_in_decibels: bool,
     pub record_speed_rpm: f64,
     pub spin_enabled: bool,
+    pub spin_speed_rpm: f64,
     pub spin_scale: f64,
     pub equalizer_enabled: bool,
     pub equalizer_gains: Option<Vec<f64>>,
@@ -64,6 +68,7 @@ impl Default for AppSettings {
             volume_in_decibels: false,
             record_speed_rpm: DEFAULT_RECORD_SPEED_RPM,
             spin_enabled: true,
+            spin_speed_rpm: DEFAULT_SPIN_SPEED_RPM,
             spin_scale: 100.0,
             equalizer_enabled: false,
             equalizer_gains: None,
@@ -102,6 +107,14 @@ impl AppSettings {
 
     pub fn is_full_disc_art(&self) -> bool {
         self.disc_art_mode.eq_ignore_ascii_case("full")
+    }
+
+    pub fn effective_spin_speed_rpm(&self) -> f64 {
+        if self.spin_speed_rpm.is_finite() {
+            self.spin_speed_rpm.clamp(MIN_SPIN_SPEED_RPM, MAX_SPIN_SPEED_RPM)
+        } else {
+            DEFAULT_SPIN_SPEED_RPM
+        }
     }
 }
 
@@ -159,22 +172,34 @@ mod tests {
         assert_eq!(s.disc_art_mode, "full");
         assert!(s.is_full_disc_art());
         assert_eq!(s.disc_skin, None);
+        assert_eq!(s.spin_speed_rpm, DEFAULT_SPIN_SPEED_RPM);
+        assert_eq!(s.effective_spin_speed_rpm(), DEFAULT_SPIN_SPEED_RPM);
 
         s.disc_skin = Some("cd-graphite-square".to_string());
+        s.spin_speed_rpm = 180.0;
         s.save(&file).unwrap();
 
         let reloaded = AppSettings::load(&file).unwrap();
         assert!(reloaded.is_full_disc_art());
         assert_eq!(reloaded.disc_skin.as_deref(), Some("cd-graphite-square"));
+        assert_eq!(reloaded.spin_speed_rpm, 180.0);
         assert!(reloaded.spin_enabled);
 
         let mut no_spin = reloaded;
         no_spin.spin_enabled = false;
-        no_spin.disc_skin = None;
+        no_spin.disc_skin = Some("jewel-case".to_string());
+        no_spin.spin_speed_rpm = 999.0;
+        assert_eq!(no_spin.effective_spin_speed_rpm(), MAX_SPIN_SPEED_RPM);
+        no_spin.spin_speed_rpm = 0.0;
+        assert_eq!(no_spin.effective_spin_speed_rpm(), MIN_SPIN_SPEED_RPM);
+        no_spin.spin_speed_rpm = f64::NAN;
+        assert_eq!(no_spin.effective_spin_speed_rpm(), DEFAULT_SPIN_SPEED_RPM);
+        no_spin.spin_speed_rpm = 33.0;
         no_spin.save(&file).unwrap();
         let reloaded2 = AppSettings::load(&file).unwrap();
         assert!(!reloaded2.spin_enabled);
-        assert_eq!(reloaded2.disc_skin, None);
+        assert_eq!(reloaded2.disc_skin.as_deref(), Some("jewel-case"));
+        assert_eq!(reloaded2.spin_speed_rpm, 33.0);
     }
 
     #[test]

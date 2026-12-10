@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -30,8 +30,10 @@ use musicspin_core::playback::{PlaybackState, RepeatMode};
 use musicspin_core::playlist_io::{export_playlist_file, import_playlist_file};
 use musicspin_core::queue::PersistedQueue;
 use musicspin_core::radio::{RadioFilter, StationsFile};
-use musicspin_core::settings::AppSettings;
-use musicspin_core::skins::{discover_skins_from_dirs, find_skin_by_id, DiscSkin};
+use musicspin_core::settings::{AppSettings, MAX_SPIN_SPEED_RPM, MIN_SPIN_SPEED_RPM};
+use musicspin_core::skins::{
+    discover_skins_from_dirs, find_skin_by_id, DiscSkin, JEWEL_CASE_SKIN_ID,
+};
 use musicspin_core::tray::{format_tray_tooltip, is_no_tray_env, TrayLock, APP_TRAY_NAME, TRAY_ARG};
 use musicspin_core::watcher::{LibraryWatcher, DEFAULT_WATCH_DEBOUNCE};
 use slint::winit_030::WinitWindowAccessor;
@@ -152,7 +154,6 @@ struct UiState {
     favs_scroll_y: f32,
     skins_dir: PathBuf,
     available_skins: Vec<DiscSkin>,
-    disc_progress: Rc<Cell<f64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -392,8 +393,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => (None, None),
     };
 
-    let disc_progress = Rc::new(Cell::new(0.0_f64));
-
     let ui_state = Rc::new(RefCell::new(UiState {
         engine,
         current_accent: AccentPalette::default(),
@@ -453,7 +452,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         favs_scroll_y: 0.0,
         skins_dir: data_dir.skins_dir(),
         available_skins: discover_skins_from_dirs(&skin_search_dirs(&data_dir)),
-        disc_progress: Rc::clone(&disc_progress),
     }));
 
     let window = MainWindow::new()?;
@@ -492,8 +490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = window.as_weak();
         let settings = Rc::clone(&settings);
-        let disc_progress = Rc::clone(&disc_progress);
-        let anim_state = RefCell::new((Instant::now(), String::new(), 0.0_f64, 0.0_f64));
+        let anim_state = RefCell::new((Instant::now(), String::new(), 0.0_f64));
         spin_timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             let Some(win) = weak.upgrade() else { return };
 
@@ -502,18 +499,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let dt = now.duration_since(st.0).as_secs_f64().clamp(0.0, 0.1);
             st.0 = now;
 
-            // 1. Disc rotation: continuous queue-wide Red Book CD-DA CLV curve scaled to
-            // comfortable human-eye 60 FPS visual speed (~75 -> ~30 RPM at 100% Visual spin)
-            if !win.get_spin_enabled() {
-                st.3 = 0.0;
+            // 1. Disc rotation: direct user-configured RPM (1-500 RPM), stationary for Jewel case
+            if !win.get_spin_enabled() || win.get_jewel_case_active() {
                 if win.get_disc_angle() != 0.0 {
                     win.set_disc_angle(0.0);
                 }
-            } else if win.get_playing() {
-                let s = settings.borrow();
-                let target_rpm = cd_visual_rpm(disc_progress.get());
-                st.3 = slew_rpm(st.3, target_rpm, dt);
-                let next = advance_disc_angle(win.get_disc_angle(), st.3, s.spin_scale, dt);
+            } else if should_spin_disc(
+                win.get_spin_enabled(),
+                win.get_jewel_case_active(),
+                win.get_playing(),
+            ) {
+                let rpm = settings.borrow().effective_spin_speed_rpm();
+                let next = advance_disc_angle(win.get_disc_angle(), rpm, dt);
                 win.set_disc_angle(next);
             }
 
@@ -1554,7 +1551,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !s.spin_enabled {
                 win.set_disc_angle(0.0);
             }
-            s.spin_scale = f64::from(win.get_spin_scale()).clamp(1.0, 100.0);
+            s.spin_speed_rpm =
+                f64::from(win.get_spin_speed_rpm()).clamp(MIN_SPIN_SPEED_RPM, MAX_SPIN_SPEED_RPM);
             s.exclusive_mode = win.get_exclusive_mode();
             s.normalization = if win.get_volume_levelling() { "auto" } else { "off" }.to_string();
             s.volume_in_decibels = win.get_volume_in_db();
@@ -2001,7 +1999,10 @@ fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
     win.set_watch_library(s.watch_library);
     win.set_tray_icon_enabled(s.tray_icon);
     win.set_eq_enabled(s.equalizer_enabled);
-    win.set_spin_scale((s.spin_scale.round() as i32).clamp(1, 100));
+    win.set_spin_speed_rpm(
+        (s.effective_spin_speed_rpm().round() as i32)
+            .clamp(MIN_SPIN_SPEED_RPM as i32, MAX_SPIN_SPEED_RPM as i32),
+    );
     win.set_output_device_label(SharedString::from(
         s.output_device.as_deref().unwrap_or("System default"),
     ));
@@ -2411,7 +2412,6 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
     win.set_queue_runtime_compact(SharedString::from(runtime_compact));
 
     let Some(active) = status.current_track.clone() else {
-        state.disc_progress.set(0.0);
         win.set_playing(false);
         win.set_radio_on_air(status.is_radio);
         win.set_is_hi_res(false);
@@ -2437,7 +2437,6 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
         0.0
     };
     win.set_progress(prog);
-    state.disc_progress.set(state.engine.disc_progress());
 
     // Bottom status bar: MusicSpin TrackFormat + output device name
     let tf = TrackFormat::from_track(&active);
@@ -2527,56 +2526,22 @@ pub(crate) fn visible_window_range(
     (start.min(end), end)
 }
 
-/// Real Red Book audio CD rotational speed under Constant Linear Velocity (CLV):
-/// starts at 500 RPM near the inner hub (`r = 23 mm`, `progress = 0.0`) and smoothly
-/// slows to ~200 RPM at the outer rim (`r = 58 mm`, `progress = 1.0`).
-pub(crate) fn cd_clv_rpm(progress: f64) -> f64 {
-    const INNER_R_MM: f64 = 23.0;
-    const OUTER_R_MM: f64 = 58.0;
-    const INNER_RPM: f64 = 500.0;
-    let p = if progress.is_finite() {
-        progress.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let r = (INNER_R_MM * INNER_R_MM + p * (OUTER_R_MM * OUTER_R_MM - INNER_R_MM * INNER_R_MM))
-        .sqrt();
-    INNER_RPM * (INNER_R_MM / r)
+/// Returns whether the active disc visual should rotate on this animation tick.
+/// Jewel case is always stationary even when `spin_enabled` is true.
+pub(crate) fn should_spin_disc(
+    spin_enabled: bool,
+    jewel_case_active: bool,
+    playing: bool,
+) -> bool {
+    spin_enabled && !jewel_case_active && playing
 }
 
-/// Perceptual 60 FPS scaling factor applied to raw Red Book 500 -> ~200 RPM mechanical speed.
-/// Without physical eye motion blur, raw 500 RPM jumps 50 deg/frame at 60 Hz; scaling by 0.15
-/// yields ~75 -> ~30 RPM (7.5 -> 3.0 deg/frame), matching the smooth, brisk motion a human
-/// perceives when watching a real CD player while preserving the exact CLV inner-to-outer ratio.
-pub(crate) const CD_VISUAL_SPEED_FACTOR: f64 = 0.15;
-
-pub(crate) fn cd_visual_rpm(progress: f64) -> f64 {
-    cd_clv_rpm(progress) * CD_VISUAL_SPEED_FACTOR
-}
-
-/// Smoothly slews rotational speed toward `target_rpm` (time constant ~0.25s) so track skips
-/// gently adjust spindle speed like a real CD transport without abrupt jumps.
-pub(crate) fn slew_rpm(current_rpm: f64, target_rpm: f64, dt_secs: f64) -> f64 {
-    if !target_rpm.is_finite() || target_rpm <= 0.0 {
-        return 0.0;
-    }
-    if !current_rpm.is_finite() || current_rpm <= 0.0 || !dt_secs.is_finite() || dt_secs <= 0.0 {
-        return target_rpm;
-    }
-    let alpha = 1.0 - (-dt_secs * 4.0).exp();
-    current_rpm + (target_rpm - current_rpm) * alpha
-}
-
-pub(crate) fn advance_disc_angle(
-    current_deg: f32,
-    rpm: f64,
-    spin_scale_pct: f64,
-    dt_secs: f64,
-) -> f32 {
-    if dt_secs <= 0.0 || rpm <= 0.0 || spin_scale_pct <= 0.0 {
+/// Advances disc angle directly at the configured `rpm` (1–500 RPM) using actual wall-clock delta time.
+pub(crate) fn advance_disc_angle(current_deg: f32, rpm: f64, dt_secs: f64) -> f32 {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 || !rpm.is_finite() || rpm <= 0.0 {
         return current_deg;
     }
-    let deg_per_sec = (rpm / 60.0) * 360.0 * (spin_scale_pct / 100.0);
+    let deg_per_sec = (rpm / 60.0) * 360.0;
     (current_deg + (deg_per_sec * dt_secs) as f32).rem_euclid(360.0)
 }
 
@@ -3332,14 +3297,26 @@ fn load_svg_image(path: &Path) -> Option<Image> {
 }
 
 fn apply_disc_skin_to_ui(win: &MainWindow, state: &UiState, selected_id: Option<&str>) {
-    let resolved = selected_id.and_then(|id| find_skin_by_id(&state.available_skins, id));
+    let is_jewel_case = selected_id
+        .map(|id| id.eq_ignore_ascii_case(JEWEL_CASE_SKIN_ID))
+        .unwrap_or(false);
+    let resolved = if is_jewel_case {
+        None
+    } else {
+        selected_id.and_then(|id| find_skin_by_id(&state.available_skins, id))
+    };
     let active_id = resolved.map(|s| s.id());
 
-    let mut options = Vec::with_capacity(state.available_skins.len() + 1);
+    let mut options = Vec::with_capacity(state.available_skins.len() + 2);
     options.push(SkinOptionItem {
         id: SharedString::new(),
         label: SharedString::from("Full disc"),
-        selected: active_id.is_none(),
+        selected: !is_jewel_case && active_id.is_none(),
+    });
+    options.push(SkinOptionItem {
+        id: SharedString::from(JEWEL_CASE_SKIN_ID),
+        label: SharedString::from("Jewel case"),
+        selected: is_jewel_case,
     });
     for skin in &state.available_skins {
         options.push(SkinOptionItem {
@@ -3349,6 +3326,16 @@ fn apply_disc_skin_to_ui(win: &MainWindow, state: &UiState, selected_id: Option<
         });
     }
     win.set_skin_options(ModelRc::new(VecModel::from(options)));
+
+    if is_jewel_case {
+        win.set_skin_active(false);
+        win.set_jewel_case_active(true);
+        win.set_skin_has_sheen(false);
+        win.set_skin_has_lid(false);
+        win.set_disc_angle(0.0);
+        win.set_skin_selected_label(SharedString::from("Jewel case"));
+        return;
+    }
 
     if let Some(skin) = resolved {
         if let Some(base_img) = load_svg_image(&skin.base_path) {
@@ -3370,11 +3357,13 @@ fn apply_disc_skin_to_ui(win: &MainWindow, state: &UiState, selected_id: Option<
             win.set_skin_disc_x(skin.manifest.disc.center_x - d / 2.0);
             win.set_skin_disc_y(skin.manifest.disc.center_y - d / 2.0);
             win.set_skin_selected_label(SharedString::from(skin.name()));
+            win.set_jewel_case_active(false);
             win.set_skin_active(true);
             return;
         }
     }
 
+    win.set_jewel_case_active(false);
     win.set_skin_active(false);
     win.set_skin_has_sheen(false);
     win.set_skin_has_lid(false);
@@ -3760,56 +3749,41 @@ mod tests {
 
     #[test]
     fn advance_disc_angle_is_frame_rate_independent_and_wraps() {
-        // 33.333 RPM at 100% scale = 200 deg/sec
+        // Direct RPM (no scaling coefficient): 33.333 RPM = 200 deg/sec
         // 1 second at 60 FPS vs 1 second at 20 FPS must yield the exact same angle!
         let mut deg_60 = 0.0_f32;
         for _ in 0..60 {
-            deg_60 = advance_disc_angle(deg_60, 33.333, 100.0, 1.0 / 60.0);
+            deg_60 = advance_disc_angle(deg_60, 33.333, 1.0 / 60.0);
         }
         let mut deg_20 = 0.0_f32;
         for _ in 0..20 {
-            deg_20 = advance_disc_angle(deg_20, 33.333, 100.0, 1.0 / 20.0);
+            deg_20 = advance_disc_angle(deg_20, 33.333, 1.0 / 20.0);
         }
         assert!((deg_60 - deg_20).abs() < 0.05, "60fps={deg_60} vs 20fps={deg_20}");
         assert!((deg_60 - 199.998).abs() < 0.05);
 
+        // Exact 1 RPM = 6 deg/sec; 500 RPM = 3000 deg/sec (50 deg per 1/60s frame)
+        assert!((advance_disc_angle(0.0, 1.0, 1.0) - 6.0).abs() < 0.01);
+        assert!((advance_disc_angle(0.0, 500.0, 1.0 / 60.0) - 50.0).abs() < 0.01);
+
         // Wraparound past 360 deg
-        let wrapped = advance_disc_angle(350.0, 30.0, 100.0, 0.1); // 180 deg/s * 0.1s = 18 deg -> 8 deg
+        let wrapped = advance_disc_angle(350.0, 30.0, 0.1); // 180 deg/s * 0.1s = 18 deg -> 8 deg
         assert!((wrapped - 8.0).abs() < 0.01);
 
-        // Non-positive dt/rpm/scale leaves angle unchanged
-        assert_eq!(advance_disc_angle(42.0, 33.333, 100.0, 0.0), 42.0);
-        assert_eq!(advance_disc_angle(42.0, 33.333, 0.0, 0.016), 42.0);
+        // Non-positive or non-finite dt/rpm leaves angle unchanged
+        assert_eq!(advance_disc_angle(42.0, 33.333, 0.0), 42.0);
+        assert_eq!(advance_disc_angle(42.0, 0.0, 0.016), 42.0);
+        assert_eq!(advance_disc_angle(42.0, f64::NAN, 0.016), 42.0);
+
+        // Jewel case never rotates even when spin_enabled and playing are true
+        assert!(should_spin_disc(true, false, true));
+        assert!(!should_spin_disc(true, true, true));
+        assert!(!should_spin_disc(false, false, true));
+        assert!(!should_spin_disc(true, false, false));
     }
 
     #[test]
-    fn cd_clv_rpm_matches_real_cd_player_and_formats_scan_summaries() {
-        // Real Red Book CD-DA CLV: 500 RPM inner hub -> ~200 RPM outer rim
-        assert!((cd_clv_rpm(0.0) - 500.0).abs() < 0.01);
-        assert!((cd_clv_rpm(0.5) - 260.4).abs() < 1.0);
-        assert!((cd_clv_rpm(1.0) - 198.3).abs() < 1.0);
-        assert!(cd_clv_rpm(0.0) > cd_clv_rpm(0.25) && cd_clv_rpm(0.25) > cd_clv_rpm(1.0));
-        // Clamps out-of-range and NaN safely
-        assert!((cd_clv_rpm(-2.0) - 500.0).abs() < 0.01);
-        assert!((cd_clv_rpm(5.0) - cd_clv_rpm(1.0)).abs() < 0.01);
-        assert!((cd_clv_rpm(f64::NAN) - 500.0).abs() < 0.01);
-
-        // Perceptual visual speed: ~75 RPM inner -> ~30 RPM outer (smooth 3.0-7.5 deg/frame at 60 FPS)
-        assert!((cd_visual_rpm(0.0) - 75.0).abs() < 0.01);
-        assert!((cd_visual_rpm(0.5) - 39.06).abs() < 0.5);
-        assert!((cd_visual_rpm(1.0) - 29.74).abs() < 0.5);
-        assert!(cd_visual_rpm(0.0) > cd_visual_rpm(0.5) && cd_visual_rpm(0.5) > cd_visual_rpm(1.0));
-
-        // Spindle RPM slewing snaps from 0 and glides smoothly toward target without overshoot
-        assert!((slew_rpm(0.0, 60.0, 0.016) - 60.0).abs() < 1e-6);
-        let stepped = slew_rpm(75.0, 30.0, 0.1);
-        assert!(stepped < 75.0 && stepped > 30.0);
-        let mut r = 75.0;
-        for _ in 0..120 {
-            r = slew_rpm(r, 30.0, 1.0 / 60.0);
-        }
-        assert!((r - 30.0).abs() < 0.1);
-
+    fn format_scan_summaries_handles_empty_and_full_reports() {
         let empty = ScanReport {
             folders_scanned: 1,
             tracks_added: 0,
@@ -3949,11 +3923,14 @@ mod tests {
     fn bundled_svg_cd_skins_validate_cleanly() {
         let skins_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skins");
         let skins = musicspin_core::skins::discover_skins_in_dir(&skins_root);
-        assert_eq!(skins.len(), 6, "expected 6 bundled SVG CD skins");
+        assert_eq!(skins.len(), 5, "expected 5 bundled SVG CD skins");
+        assert!(
+            find_skin_by_id(&skins, "cd-matte-wall-mount").is_none(),
+            "cd-matte-wall-mount skin should be removed"
+        );
         for expected_id in [
             "cd-graphite-square",
             "cd-cnc-aluminium",
-            "cd-matte-wall-mount",
             "cd-rounded-clamshell",
             "cd-frosted-ice",
             "cd-titanium-brass",

@@ -9,6 +9,7 @@ pub const SKIN_STAGE_WIDTH: f32 = 264.0;
 pub const SKIN_STAGE_HEIGHT: f32 = 170.0;
 pub const SKIN_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SVG_BYTES: u64 = 2 * 1024 * 1024;
+pub const JEWEL_CASE_SKIN_ID: &str = "jewel-case";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkinStage {
@@ -217,7 +218,11 @@ pub fn load_skin_dir(skin_dir: &Path) -> Result<DiscSkin> {
     } else {
         manifest.id = normalize_skin_id(&manifest.id);
     }
-    if manifest.id.is_empty() || manifest.id == "full" || manifest.id == "full-disc" {
+    if manifest.id.is_empty()
+        || manifest.id == "full"
+        || manifest.id == "full-disc"
+        || manifest.id == JEWEL_CASE_SKIN_ID
+    {
         return Err(Error::InvalidArgument(format!(
             "invalid or reserved skin id '{}'",
             manifest.id
@@ -430,6 +435,13 @@ mod tests {
             &skins_root,
             "bad-size",
             r#"{ "schema_version": 1, "name": "Huge", "disc": { "diameter": 500 }, "layers": { "base": "base.svg" } }"#,
+            &[("base.svg", MINIMAL_SVG)],
+        );
+        // Reserved built-in visual ID ("jewel-case") rejected
+        write_skin(
+            &skins_root,
+            "jewel-case",
+            r#"{ "schema_version": 1, "id": "jewel-case", "name": "Spoof", "layers": { "base": "base.svg" } }"#,
             &[("base.svg", MINIMAL_SVG)],
         );
         // Corrupt JSON
