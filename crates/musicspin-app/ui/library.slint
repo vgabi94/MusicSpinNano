@@ -31,6 +31,7 @@ export component LibraryPanel inherits Rectangle {
     in-out property <string> radio-filter-query: "";
     in property <[RadioChipItem]> radio-chips: [];
     in property <[RadioSuggestionItem]> radio-suggestions: [];
+    in property <int> radio-suggestion-index: -1;
     in property <int> radio-active-facet: 0;
     in property <int> radio-match-count: 0;
     in property <string> radio-draft-error: "";
@@ -79,6 +80,7 @@ export component LibraryPanel inherits Rectangle {
     callback radio-query-edited(string);
     callback commit-radio-query();
     callback pick-radio-suggestion(int, bool);
+    callback step-radio-suggestion(int);
     callback dismiss-radio-suggestions();
     callback toggle-radio-facet(int);
     callback toggle-radio-chip(int);
@@ -431,9 +433,30 @@ export component LibraryPanel inherits Rectangle {
                                         edited => { root.radio-query-edited(self.text); }
                                         accepted => { root.commit-radio-query(); }
                                         key-pressed(ev) => {
+                                            if (!ev.modifiers.control && root.radio-suggestions.length > 0) {
+                                                if (ev.text == Key.DownArrow) {
+                                                    root.step-radio-suggestion(1);
+                                                    return accept;
+                                                }
+                                                if (ev.text == Key.UpArrow) {
+                                                    root.step-radio-suggestion(-1);
+                                                    return accept;
+                                                }
+                                                if (ev.text == Key.Tab) {
+                                                    root.pick-radio-suggestion(root.radio-suggestion-index >= 0 ? root.radio-suggestion-index : 0, ev.modifiers.shift);
+                                                    return accept;
+                                                }
+                                                if (ev.text == Key.Return && ev.modifiers.shift && root.radio-suggestion-index >= 0) {
+                                                    root.pick-radio-suggestion(root.radio-suggestion-index, true);
+                                                    return accept;
+                                                }
+                                            }
                                             if (ev.text == Key.Escape) {
-                                                root.dismiss-radio-suggestions();
-                                                root.focus-main();
+                                                if (root.radio-suggestions.length > 0) {
+                                                    root.dismiss-radio-suggestions();
+                                                } else {
+                                                    root.focus-main();
+                                                }
                                                 return accept;
                                             }
                                             return reject;
@@ -1037,6 +1060,17 @@ export component LibraryPanel inherits Rectangle {
                         }
 
                         Rectangle {
+                            property <int> sel-idx: root.radio-suggestion-index;
+                            changed sel-idx => {
+                                if (self.sel-idx >= 0) {
+                                    if (self.sel-idx * 24px < -sug-flick.content-y) {
+                                        sug-flick.content-y = -(self.sel-idx * 24px);
+                                    } else if ((self.sel-idx + 1) * 24px > -sug-flick.content-y + sug-flick.height) {
+                                        sug-flick.content-y = -((self.sel-idx + 1) * 24px - sug-flick.height);
+                                    }
+                                }
+                            }
+
                             x: 8px;
                             y: (root.radio-active-facet != 0
                                     ? (35px + (root.radio-draft-error != "" ? 15px : 0px) + (root.radio-chips.length > 0 ? 27px : 0px) + 26px)
@@ -1052,7 +1086,7 @@ export component LibraryPanel inherits Rectangle {
                             drop-shadow-offset-y: 4px;
                             clip: true;
 
-                            Flickable {
+                            sug-flick := Flickable {
                                 x: 4px; y: 4px;
                                 width: parent.width - 8px;
                                 height: parent.height - 8px;
@@ -1060,12 +1094,19 @@ export component LibraryPanel inherits Rectangle {
 
                                 for sug[idx] in root.radio-suggestions : sugrow := Rectangle {
                                     property <bool> ex-hovered: false;
+                                    property <bool> is-selected: idx == root.radio-suggestion-index;
                                     x: 0;
                                     y: idx * 24px;
                                     width: parent.width;
                                     height: 23px;
                                     border-radius: 5px;
-                                    background: (sug-ta.has-hover || self.ex-hovered) ? Palette.control-hover : transparent;
+                                    background: self.is-selected
+                                        ? Palette.control-active
+                                        : ((sug-ta.has-hover || self.ex-hovered) ? Palette.control-hover : transparent);
+                                    border-width: self.is-selected ? 1px : 0px;
+                                    border-color: self.is-selected
+                                        ? (sug.excluded ? Palette.radio-active-fg.transparentize(0.45) : root.accent.transparentize(0.45))
+                                        : transparent;
 
                                     sug-ta := TouchArea {
                                         clicked => { root.pick-radio-suggestion(idx, false); }

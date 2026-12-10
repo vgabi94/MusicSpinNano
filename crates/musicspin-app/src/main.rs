@@ -176,6 +176,7 @@ struct RadioBuilderState {
     prefer_favorites: bool,
     active_facet: Option<RadioTokenKind>,
     suggestions: Vec<RadioSuggestion>,
+    selected_suggestion: Option<usize>,
     suggestions_dismissed: bool,
 }
 
@@ -219,15 +220,36 @@ impl RadioBuilderState {
 
     fn set_draft(&mut self, text: String) {
         self.draft = text;
+        self.selected_suggestion = None;
         self.suggestions_dismissed = false;
     }
 
+    fn step_suggestion(&mut self, delta: i32) {
+        if self.suggestions.is_empty() {
+            self.selected_suggestion = None;
+            return;
+        }
+        let len = self.suggestions.len();
+        self.selected_suggestion = Some(match (self.selected_suggestion, delta >= 0) {
+            (None, true) => 0,
+            (None, false) => len - 1,
+            (Some(i), true) => (i + 1) % len,
+            (Some(i), false) => (i + len - 1) % len,
+        });
+    }
+
     fn commit_draft(&mut self) -> Result<bool, String> {
+        if let Some(idx) = self.selected_suggestion {
+            if self.pick_suggestion(idx, false) {
+                return Ok(true);
+            }
+        }
         match RadioToken::parse_input(&self.draft) {
             Ok(Some(tok)) => {
                 self.add_or_update_token(tok);
                 self.draft.clear();
                 self.active_facet = None;
+                self.selected_suggestion = None;
                 self.suggestions_dismissed = false;
                 Ok(true)
             }
@@ -245,6 +267,7 @@ impl RadioBuilderState {
         self.add_or_update_token(tok);
         self.draft.clear();
         self.active_facet = None;
+        self.selected_suggestion = None;
         self.suggestions_dismissed = false;
         true
     }
@@ -263,6 +286,7 @@ impl RadioBuilderState {
 
     fn toggle_facet(&mut self, facet_id: i32) {
         let target = Self::facet_from_id(facet_id);
+        self.selected_suggestion = None;
         if self.active_facet == target {
             self.active_facet = None;
         } else {
@@ -273,6 +297,7 @@ impl RadioBuilderState {
 
     fn dismiss_suggestions(&mut self) {
         self.active_facet = None;
+        self.selected_suggestion = None;
         self.suggestions_dismissed = true;
     }
 
@@ -303,6 +328,7 @@ impl RadioBuilderState {
         self.prefer_favorites = false;
         self.active_facet = None;
         self.suggestions.clear();
+        self.selected_suggestion = None;
         self.suggestions_dismissed = false;
     }
 
@@ -313,6 +339,7 @@ impl RadioBuilderState {
         self.favorites = filter.favorites;
         self.prefer_favorites = filter.prefer_favorites;
         self.active_facet = None;
+        self.selected_suggestion = None;
         self.suggestions_dismissed = false;
     }
 
@@ -329,6 +356,7 @@ impl RadioBuilderState {
     fn recompute_suggestions(&mut self, tracks: &[TrackRecord]) {
         if self.suggestions_dismissed && self.active_facet.is_none() {
             self.suggestions.clear();
+            self.selected_suggestion = None;
             return;
         }
         self.suggestions = suggest_radio_filters(
@@ -338,6 +366,12 @@ impl RadioBuilderState {
             &self.tokens,
             RADIO_SUGGESTION_LIMIT,
         );
+        if self
+            .selected_suggestion
+            .is_some_and(|i| i >= self.suggestions.len())
+        {
+            self.selected_suggestion = None;
+        }
     }
 }
 
@@ -1629,6 +1663,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = window.as_weak();
         let ui_state = Rc::clone(&ui_state);
+        window.on_step_radio_suggestion(move |delta| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            st.radio_builder.step_suggestion(delta);
+            win.set_radio_suggestion_index(
+                st.radio_builder
+                    .selected_suggestion
+                    .map(|i| i as i32)
+                    .unwrap_or(-1),
+            );
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
         window.on_dismiss_radio_suggestions(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
@@ -2355,6 +2404,13 @@ fn sync_radio_builder_to_ui(win: &MainWindow, state: &mut UiState) {
         })
         .collect();
     win.set_radio_suggestions(ModelRc::new(VecModel::from(suggestions)));
+    win.set_radio_suggestion_index(
+        state
+            .radio_builder
+            .selected_suggestion
+            .map(|i| i as i32)
+            .unwrap_or(-1),
+    );
 
     win.set_radio_active_facet(RadioBuilderState::facet_to_id(
         state.radio_builder.active_facet,
@@ -4816,8 +4872,32 @@ mod tests {
         b.toggle_facet(2);
         b.recompute_suggestions(&tracks);
         assert!(!b.suggestions.is_empty());
+
+        // Keyboard Up/Down navigation wraps cleanly and Enter commits highlighted suggestion
+        let count = b.suggestions.len();
+        assert_eq!(b.selected_suggestion, None);
+        b.step_suggestion(1);
+        assert_eq!(b.selected_suggestion, Some(0));
+        b.step_suggestion(-1);
+        assert_eq!(b.selected_suggestion, Some(count - 1));
+        b.step_suggestion(1);
+        assert_eq!(b.selected_suggestion, Some(0));
+        let expected_first = b.suggestions[0].value.clone();
+        assert_eq!(b.commit_draft(), Ok(true));
+        assert_eq!(b.selected_suggestion, None);
+        assert!(b.tokens.iter().any(|t| t.value == expected_first));
+
+        // Typing resets keyboard highlight
+        b.set_draft("ja".into());
+        b.recompute_suggestions(&tracks);
+        b.step_suggestion(1);
+        assert_eq!(b.selected_suggestion, Some(0));
+        b.set_draft("jaz".into());
+        assert_eq!(b.selected_suggestion, None);
+
         b.dismiss_suggestions();
         b.recompute_suggestions(&tracks);
         assert!(b.suggestions.is_empty());
+        assert_eq!(b.selected_suggestion, None);
     }
 }

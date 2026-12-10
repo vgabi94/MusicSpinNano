@@ -168,6 +168,7 @@ export component MainWindow inherits Window {
     in-out property <string> radio-filter-query: "";
     in-out property <[RadioChipItem]> radio-chips: [];
     in-out property <[RadioSuggestionItem]> radio-suggestions: [];
+    in-out property <int> radio-suggestion-index: -1;
     in-out property <int> radio-active-facet: 0;
     in-out property <int> radio-match-count: 0;
     in-out property <string> radio-draft-error: "";
@@ -240,6 +241,7 @@ export component MainWindow inherits Window {
     callback radio-query-edited(string);
     callback commit-radio-query();
     callback pick-radio-suggestion(int, bool);
+    callback step-radio-suggestion(int);
     callback dismiss-radio-suggestions();
     callback toggle-radio-facet(int);
     callback toggle-radio-chip(int);
@@ -293,6 +295,24 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
         key-pressed(event) => {
+            if (root.view-mode == 5 && !root.radio-on-air && root.radio-suggestions.length > 0 && !event.modifiers.control) {
+                if (event.text == Key.DownArrow) {
+                    root.step-radio-suggestion(1);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.step-radio-suggestion(-1);
+                    return accept;
+                }
+                if (event.text == Key.Return && root.radio-suggestion-index >= 0) {
+                    root.pick-radio-suggestion(root.radio-suggestion-index, event.modifiers.shift);
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    root.dismiss-radio-suggestions();
+                    return accept;
+                }
+            }
             if (!root.editing-elapsed && !root.editing-volume && !root.save-playlist-open) {
                 if (event.text == " " && !root.settings-open && !root.about-open) {
                     root.toggle-play();
@@ -717,6 +737,7 @@ export component MainWindow inherits Window {
                     radio-filter-query <=> root.radio-filter-query;
                     radio-chips: root.radio-chips;
                     radio-suggestions: root.radio-suggestions;
+                    radio-suggestion-index: root.radio-suggestion-index;
                     radio-active-facet: root.radio-active-facet;
                     radio-match-count: root.radio-match-count;
                     radio-draft-error: root.radio-draft-error;
@@ -759,6 +780,7 @@ export component MainWindow inherits Window {
                     radio-query-edited(q) => { root.radio-query-edited(q); }
                     commit-radio-query => { root.commit-radio-query(); }
                     pick-radio-suggestion(i, ex) => { root.pick-radio-suggestion(i, ex); }
+                    step-radio-suggestion(d) => { root.step-radio-suggestion(d); }
                     dismiss-radio-suggestions => { root.dismiss-radio-suggestions(); }
                     toggle-radio-facet(f) => { root.toggle-radio-facet(f); }
                     toggle-radio-chip(i) => { root.toggle-radio-chip(i); }
