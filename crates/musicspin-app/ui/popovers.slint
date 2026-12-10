@@ -1,0 +1,254 @@
+import { Palette } from "theme.slint";
+import { Hairline, FilterChip } from "components.slint";
+import {
+    IconQueueList, IconAlbum, IconAllSongs, IconPlaylist, IconHeart, IconRadio,
+    IconFolder, IconInfo
+} from "icons.slint";
+
+component MenuRow inherits Rectangle {
+    in property <string> label;
+    in property <string> badge: "";
+    callback clicked;
+
+    height: 28px;
+    border-radius: 6px;
+    background: ta.has-hover ? Palette.row-active : transparent;
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: center;
+            width: 16px;
+            horizontal-stretch: 0;
+            @children
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: Palette.fg-secondary;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.badge != "" : Text {
+            horizontal-stretch: 0;
+            text: root.badge;
+            color: Palette.fg-muted;
+            font-size: 10.5px;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+        }
+    }
+}
+
+export component FilterPopover inherits Rectangle {
+    in property <color> accent: #e86a3c;
+    in property <bool> has-active-filter: false;
+    in-out property <int> sort-by: 0;
+    in-out property <bool> sort-desc: false;
+    in-out property <int> group-by: 0;
+    in-out property <int> filter-mode: 0;
+    callback close();
+    callback filter-changed();
+
+    background: #06070a44;
+    TouchArea { clicked => { root.close(); } }
+
+    Rectangle {
+        x: parent.width - self.width - 10px;
+        y: 2px;
+        width: 252px;
+        height: 186px;
+        border-radius: 10px;
+        background: Palette.surface-elevated;
+        border-width: 1px;
+        border-color: Palette.chassis-border;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 10px;
+            padding-top: 8px;
+            spacing: 6px;
+
+            // Header + Reset
+            HorizontalLayout {
+                height: 18px;
+                alignment: space-between;
+
+                Text {
+                    text: "Sort, Group & Filter";
+                    color: Palette.fg-primary;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                if root.has-active-filter : Rectangle {
+                    width: 44px; height: 18px;
+                    border-radius: 4px;
+                    background: rst-ta.has-hover ? Palette.control-hover : transparent;
+                    Text {
+                        text: "Reset";
+                        color: root.accent;
+                        font-size: 9.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: 100%; height: 100%;
+                    }
+                    rst-ta := TouchArea {
+                        clicked => {
+                            root.sort-by = 0;
+                            root.sort-desc = false;
+                            root.group-by = 0;
+                            root.filter-mode = 0;
+                            root.filter-changed();
+                        }
+                    }
+                }
+            }
+
+            Hairline {}
+
+            // SORT BY + Direction
+            VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text { text: "Sort by"; color: Palette.fg-muted; font-size: 9.5px; font-weight: 500; vertical-alignment: center; }
+                    FilterChip {
+                        width: 58px;
+                        label: root.sort-desc ? "↓ Desc" : "↑ Asc";
+                        active: root.sort-desc;
+                        accent: root.accent;
+                        clicked => { root.sort-desc = !root.sort-desc; root.filter-changed(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    FilterChip { label: "Name"; active: root.sort-by == 0; accent: root.accent; horizontal-stretch: 1; clicked => { root.sort-by = 0; root.filter-changed(); } }
+                    FilterChip { label: "Artist"; active: root.sort-by == 1; accent: root.accent; horizontal-stretch: 1; clicked => { root.sort-by = 1; root.filter-changed(); } }
+                    FilterChip { label: "Album"; active: root.sort-by == 2; accent: root.accent; horizontal-stretch: 1; clicked => { root.sort-by = 2; root.filter-changed(); } }
+                    FilterChip { label: "Year"; active: root.sort-by == 3; accent: root.accent; horizontal-stretch: 1; clicked => { root.sort-by = 3; root.filter-changed(); } }
+                    FilterChip { label: "Time"; active: root.sort-by == 4; accent: root.accent; horizontal-stretch: 1; clicked => { root.sort-by = 4; root.filter-changed(); } }
+                }
+            }
+
+            // GROUP BY
+            VerticalLayout {
+                spacing: 4px;
+                Text { text: "Group by"; color: Palette.fg-muted; font-size: 9.5px; font-weight: 500; }
+                HorizontalLayout {
+                    spacing: 4px;
+                    FilterChip { label: "None"; active: root.group-by == 0; accent: root.accent; horizontal-stretch: 1; clicked => { root.group-by = 0; root.filter-changed(); } }
+                    FilterChip { label: "Artist"; active: root.group-by == 1; accent: root.accent; horizontal-stretch: 1; clicked => { root.group-by = 1; root.filter-changed(); } }
+                    FilterChip { label: "Album"; active: root.group-by == 2; accent: root.accent; horizontal-stretch: 1; clicked => { root.group-by = 2; root.filter-changed(); } }
+                    FilterChip { label: "Year"; active: root.group-by == 3; accent: root.accent; horizontal-stretch: 1; clicked => { root.group-by = 3; root.filter-changed(); } }
+                    FilterChip { label: "Genre"; active: root.group-by == 4; accent: root.accent; horizontal-stretch: 1; clicked => { root.group-by = 4; root.filter-changed(); } }
+                }
+            }
+
+            // FILTER
+            VerticalLayout {
+                spacing: 4px;
+                Text { text: "Filter"; color: Palette.fg-muted; font-size: 9.5px; font-weight: 500; }
+                HorizontalLayout {
+                    spacing: 4px;
+                    FilterChip { label: "All"; active: root.filter-mode == 0; accent: root.accent; horizontal-stretch: 1; clicked => { root.filter-mode = 0; root.filter-changed(); } }
+                    FilterChip { label: "Hi-Res"; active: root.filter-mode == 1; accent: root.accent; horizontal-stretch: 1; clicked => { root.filter-mode = 1; root.filter-changed(); } }
+                    FilterChip { label: "Lossless"; active: root.filter-mode == 2; accent: root.accent; horizontal-stretch: 1; clicked => { root.filter-mode = 2; root.filter-changed(); } }
+                    FilterChip { label: "Favorites"; active: root.filter-mode == 3; accent: root.accent; horizontal-stretch: 1; clicked => { root.filter-mode = 3; root.filter-changed(); } }
+                }
+            }
+        }
+    }
+}
+
+export component MenuPopover inherits Rectangle {
+    in property <string> favorites-count-text: "";
+    in property <bool> radio-on-air: false;
+    callback close();
+    callback select-menu-item(string);
+
+    background: #06070a66;
+    TouchArea { clicked => { root.close(); } }
+
+    Rectangle {
+        x: 34px;
+        y: 2px;
+        width: 186px;
+        height: 256px;
+        border-radius: 10px;
+        background: Palette.surface-elevated;
+        border-width: 1px;
+        border-color: Palette.chassis-border;
+
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 5px;
+            spacing: 2px;
+
+            MenuRow {
+                label: "Queue";
+                clicked => { root.close(); root.select-menu-item("queue"); }
+                IconQueueList { tint: Palette.icon-default; }
+            }
+            MenuRow {
+                label: "Albums";
+                clicked => { root.close(); root.select-menu-item("albums"); }
+                IconAlbum { tint: Palette.icon-default; }
+            }
+            MenuRow {
+                label: "All songs";
+                clicked => { root.close(); root.select-menu-item("all-songs"); }
+                IconAllSongs { tint: Palette.icon-default; }
+            }
+            MenuRow {
+                label: "Playlists";
+                clicked => { root.close(); root.select-menu-item("playlists"); }
+                IconPlaylist { tint: Palette.icon-default; }
+            }
+            MenuRow {
+                label: "Favorites";
+                badge: root.favorites-count-text;
+                clicked => { root.close(); root.select-menu-item("favorites"); }
+                IconHeart { tint: Palette.icon-default; }
+            }
+            MenuRow {
+                label: "Radio";
+                clicked => { root.close(); root.select-menu-item("radio"); }
+                IconRadio { tint: root.radio-on-air ? Palette.radio-active-fg : Palette.icon-default; }
+            }
+
+            HorizontalLayout {
+                padding-left: 5px;
+                padding-right: 5px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                Hairline {}
+            }
+
+            MenuRow {
+                label: "Open folder…";
+                clicked => { root.close(); root.select-menu-item("open-folder"); }
+                IconFolder { tint: Palette.icon-default; }
+            }
+            MenuRow {
+                label: "About";
+                clicked => { root.close(); root.select-menu-item("about"); }
+                IconInfo { tint: Palette.icon-default; }
+            }
+        }
+    }
+}

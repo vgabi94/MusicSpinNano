@@ -1,0 +1,1091 @@
+import { Palette } from "theme.slint";
+import {
+    SkinOptionItem, FolderListItem, OutputDeviceItem, EqPresetItem, EqBandItem
+} from "types.slint";
+import {
+    Hairline, ToggleSwitch, IconButton, ListScrollBar, SettingRow, HorizontalSlider
+} from "components.slint";
+import {
+    IconAppearance, IconFolder, IconVolume, IconEqualizer, IconClose, IconChevronDown
+} from "icons.slint";
+
+export component SettingsDialog inherits Rectangle {
+    in property <bool> queue-open: true;
+    in property <color> accent: #e86a3c;
+
+    in-out property <int> settings-tab: 0;
+    in-out property <length> settings-offset-x: 0px;
+    in-out property <length> settings-offset-y: 0px;
+
+    // Appearance
+    in-out property <bool> dark-theme: true;
+    in property <bool> jewel-case-active: false;
+    in property <string> skin-selected-label: "Full disc";
+    in property <[SkinOptionItem]> skin-options: [];
+    in-out property <bool> skin-dropdown-open: false;
+    in-out property <bool> spin-enabled: true;
+    in-out property <int> spin-speed-rpm: 45;
+    in-out property <angle> disc-angle: 0deg;
+
+    // Library
+    in property <string> folders-summary: "No folders added";
+    in property <[FolderListItem]> library-folders: [];
+    in-out property <bool> watch-library: false;
+    in-out property <bool> tray-icon-enabled: true;
+
+    // Audio
+    in property <string> output-device-label: "System default";
+    in property <[OutputDeviceItem]> output-devices: [];
+    in-out property <bool> output-dropdown-open: false;
+    in-out property <bool> exclusive-mode: false;
+    in-out property <bool> volume-levelling: false;
+    in-out property <bool> volume-in-db: false;
+
+    // Equalizer
+    in-out property <bool> eq-enabled: false;
+    in property <string> eq-headroom-text: "";
+    in property <string> eq-preset-label: "Flat";
+    in property <[EqPresetItem]> eq-presets: [];
+    in-out property <bool> eq-preset-dropdown-open: false;
+    in property <[EqBandItem]> eq-bands: [];
+
+    in-out property <string> hover-info-text: "";
+
+    callback close();
+    callback settings-changed();
+    callback select-disc-skin(string);
+    callback reload-skins();
+    callback open-skins-folder();
+    callback add-folder();
+    callback remove-folder(string);
+    callback rescan-library();
+    callback refresh-output-devices();
+    callback select-output-device(int);
+    callback set-eq-band(int, float);
+    callback select-eq-preset(string);
+    callback reset-eq();
+
+    background: #06070a55;
+    TouchArea { clicked => { root.close(); } }
+
+    settings-box := Rectangle {
+        width: root.queue-open ? 408px : 248px;
+        height: 280px;
+        property <length> base-x: (parent.width - self.width) / 2;
+        property <length> base-y: 20px;
+        property <length> max-x: max(4px, parent.width - self.width - 4px);
+        property <length> max-y: max(4px, parent.height - self.height - 4px);
+        x: clamp(self.base-x + root.settings-offset-x, 4px, self.max-x);
+        y: clamp(self.base-y + root.settings-offset-y, 4px, self.max-y);
+        border-radius: 14px;
+        clip: true;
+        background: Palette.surface-elevated;
+        border-width: 1px;
+        border-color: Palette.chassis-border;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #00000070;
+
+        TouchArea {}
+
+        HorizontalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+
+            // Left icon rail (46px)
+            Rectangle {
+                width: 46px;
+                horizontal-stretch: 0;
+                background: Palette.rail-bg;
+
+                HorizontalLayout {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        padding: 6px;
+                        padding-top: 10px;
+                        spacing: 4px;
+                        alignment: start;
+
+                        IconButton {
+                            width: 34px; height: 32px;
+                            active: root.settings-tab == 0;
+                            clicked => { root.settings-tab = 0; }
+                            IconAppearance { x: 9.5px; y: 8.5px; tint: root.settings-tab == 0 ? Palette.fg-primary : Palette.icon-default; }
+                        }
+                        IconButton {
+                            width: 34px; height: 32px;
+                            active: root.settings-tab == 1;
+                            clicked => { root.settings-tab = 1; }
+                            IconFolder { x: 9.5px; y: 8.5px; tint: root.settings-tab == 1 ? Palette.fg-primary : Palette.icon-default; }
+                        }
+                        IconButton {
+                            width: 34px; height: 32px;
+                            active: root.settings-tab == 2;
+                            clicked => { root.settings-tab = 2; }
+                            IconVolume { x: 9.5px; y: 8.5px; tint: root.settings-tab == 2 ? Palette.fg-primary : Palette.icon-default; }
+                        }
+                        IconButton {
+                            width: 34px; height: 32px;
+                            active: root.settings-tab == 3;
+                            clicked => { root.settings-tab = 3; }
+                            IconEqualizer { x: 9.5px; y: 8.5px; tint: root.settings-tab == 3 ? Palette.fg-primary : Palette.icon-default; }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 1px;
+                        horizontal-stretch: 0;
+                        background: Palette.hairline;
+                    }
+                }
+            }
+
+            // Right settings content column
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 0px;
+
+                // Draggable Header (38px)
+                Rectangle {
+                    height: 38px;
+                    vertical-stretch: 0;
+
+                    settings-drag := TouchArea {
+                        property <length> start-x: 0px;
+                        property <length> start-y: 0px;
+                        x: 0; y: 0;
+                        width: parent.width - 36px;
+                        height: parent.height;
+                        mouse-cursor: self.pressed ? grabbing : grab;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                self.start-x = self.mouse-x;
+                                self.start-y = self.mouse-y;
+                            }
+                        }
+                        moved => {
+                            if (self.pressed) {
+                                let next-x = clamp(settings-box.x + (self.mouse-x - self.start-x), 4px, settings-box.max-x);
+                                let next-y = clamp(settings-box.y + (self.mouse-y - self.start-y), 4px, settings-box.max-y);
+                                root.settings-offset-x = next-x - settings-box.base-x;
+                                root.settings-offset-y = next-y - settings-box.base-y;
+                            }
+                        }
+                        double-clicked => {
+                            root.settings-offset-x = 0px;
+                            root.settings-offset-y = 0px;
+                        }
+                        changed has-hover => {
+                            root.hover-info-text = self.has-hover ? "Drag to move Settings (double-click to center)" : "";
+                        }
+                    }
+
+                    VerticalLayout {
+                        width: 100%;
+                        height: 100%;
+                        spacing: 0px;
+
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            padding-left: 16px;
+                            padding-right: 8px;
+                            spacing: 8px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.settings-tab == 0 ? "Appearance"
+                                    : root.settings-tab == 1 ? "Library"
+                                    : root.settings-tab == 2 ? "Audio"
+                                    : "Equalizer";
+                                color: Palette.fg-primary;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    width: 24px; height: 24px;
+                                    clicked => { root.close(); }
+                                    IconClose { x: 7px; y: 7px; tint: Palette.fg-muted; }
+                                }
+                            }
+                        }
+
+                        Hairline {}
+                    }
+                }
+
+                // ── TAB 0: APPEARANCE ──
+                if root.settings-tab == 0 : Rectangle {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 6px;
+                        padding-bottom: 10px;
+                        spacing: 0px;
+                        alignment: start;
+
+                        SettingRow {
+                            label: "Theme";
+                            Rectangle {
+                                width: 104px; height: 26px;
+                                horizontal-stretch: 0;
+                                border-radius: 7px;
+                                background: Palette.control-well;
+                                border-width: 1px;
+                                border-color: Palette.hairline;
+
+                                HorizontalLayout {
+                                    padding: 3px;
+                                    spacing: 2px;
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 5px;
+                                        background: root.dark-theme ? Palette.row-active : transparent;
+                                        Text { text: "Dark"; color: root.dark-theme ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                        TouchArea { clicked => { root.dark-theme = true; root.settings-changed(); } }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 5px;
+                                        background: !root.dark-theme ? Palette.row-active : transparent;
+                                        Text { text: "Light"; color: !root.dark-theme ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                        TouchArea { clicked => { root.dark-theme = false; root.settings-changed(); } }
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "Disc skin";
+
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: 4px;
+
+                                Rectangle {
+                                    width: root.queue-open ? 140px : 64px;
+                                    height: 26px;
+                                    border-radius: 6px;
+                                    background: root.skin-dropdown-open ? Palette.row-active : (sk-dd-ta.has-hover ? Palette.control-hover : Palette.control-well);
+                                    border-width: 1px;
+                                    border-color: root.skin-dropdown-open ? root.accent.transparentize(0.35) : Palette.hairline;
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 6px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.skin-selected-label;
+                                            color: Palette.fg-primary;
+                                            font-size: 10.5px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            IconChevronDown {
+                                                tint: root.skin-dropdown-open ? root.accent : Palette.fg-muted;
+                                                transform-rotation: root.skin-dropdown-open ? 180deg : 0deg;
+                                            }
+                                        }
+                                    }
+                                    sk-dd-ta := TouchArea {
+                                        clicked => {
+                                            root.skin-dropdown-open = !root.skin-dropdown-open;
+                                            if (root.skin-dropdown-open) {
+                                                root.reload-skins();
+                                            }
+                                        }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover ? ("Disc skin: " + root.skin-selected-label) : "";
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 24px; height: 26px;
+                                    border-radius: 6px;
+                                    background: sk-dir-ta.has-hover ? Palette.control-hover : Palette.control-well;
+                                    border-width: 1px; border-color: Palette.hairline;
+                                    IconFolder { x: 4.5px; y: 5.5px; tint: sk-dir-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                                    sk-dir-ta := TouchArea {
+                                        clicked => { root.open-skins-folder(); }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover ? "Open portable skins folder" : "";
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 24px; height: 26px;
+                                    border-radius: 6px;
+                                    background: sk-rld-ta.has-hover ? Palette.control-hover : Palette.control-well;
+                                    border-width: 1px; border-color: Palette.hairline;
+                                    Text {
+                                        text: "↻";
+                                        color: sk-rld-ta.has-hover ? Palette.fg-primary : Palette.icon-default;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        width: 100%; height: 100%;
+                                    }
+                                    sk-rld-ta := TouchArea {
+                                        clicked => { root.reload-skins(); }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover ? "Reload skins from skins/ folder" : "";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "Spin disc";
+                            VerticalLayout {
+                                alignment: center;
+                                ToggleSwitch {
+                                    checked <=> root.spin-enabled;
+                                    accent: root.accent;
+                                    toggled => {
+                                        if (!root.spin-enabled) {
+                                            root.disc-angle = 0deg;
+                                        }
+                                        root.settings-changed();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Spin speed (label + RPM readout + full-width 1-500 RPM slider)
+                        VerticalLayout {
+                            padding-top: 8px;
+                            spacing: 4px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Spin speed";
+                                    color: Palette.fg-secondary;
+                                    font-size: 12px;
+                                    opacity: (root.spin-enabled && !root.jewel-case-active) ? 1.0 : 0.4;
+                                }
+                                Text {
+                                    text: root.spin-speed-rpm + " RPM";
+                                    color: Palette.fg-muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: right;
+                                    opacity: (root.spin-enabled && !root.jewel-case-active) ? 1.0 : 0.4;
+                                }
+                            }
+
+                            HorizontalSlider {
+                                opacity: (root.spin-enabled && !root.jewel-case-active) ? 1.0 : 0.4;
+                                value: clamp((root.spin-speed-rpm - 1) / 499, 0.0, 1.0);
+                                fill-color: root.accent;
+                                thumb-size: 10px;
+                                enabled: root.spin-enabled;
+                                value-changed(v) => {
+                                    root.spin-speed-rpm = Math.round(1 + v * 499);
+                                    root.settings-changed();
+                                }
+                                scrolled(dir) => {
+                                    root.spin-speed-rpm = clamp(root.spin-speed-rpm + (dir > 0 ? 1 : -1), 1, 500);
+                                    root.settings-changed();
+                                }
+                                hovered(h) => {
+                                    root.hover-info-text = h
+                                        ? (root.jewel-case-active
+                                            ? ("Spin speed: " + root.spin-speed-rpm + " RPM (Jewel case stays stationary)")
+                                            : ("Spin speed: " + root.spin-speed-rpm + " RPM (1–500 RPM, scroll wheel to fine-tune)"))
+                                        : "";
+                                }
+                            }
+                        }
+                    }
+
+                    // Click-outside catcher while Disc Skin dropdown is open
+                    if root.skin-dropdown-open : TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.skin-dropdown-open = false; }
+                    }
+
+                    // Disc Skin dropdown popover
+                    if root.skin-dropdown-open : Rectangle {
+                        property <length> list-h: min(140px, max(28px, root.skin-options.length * 24px + 8px));
+                        width: min(196px, parent.width - 20px);
+                        x: parent.width - self.width - 16px;
+                        y: 82px;
+                        height: self.list-h;
+                        border-radius: 8px;
+                        background: Palette.surface-elevated;
+                        border-width: 1px;
+                        border-color: Palette.chassis-border;
+                        drop-shadow-blur: 14px;
+                        drop-shadow-color: #00000080;
+
+                        HorizontalLayout {
+                            padding: 4px;
+                            spacing: 2px;
+
+                            sk-flick := Flickable {
+                                horizontal-stretch: 1;
+                                content-height: root.skin-options.length * 24px;
+
+                                for opt[idx] in root.skin-options : Rectangle {
+                                    x: 0;
+                                    y: idx * 24px;
+                                    width: parent.width;
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    background: opt.selected ? Palette.row-active : (sko-ta.has-hover ? Palette.control-hover : transparent);
+
+                                    sko-ta := TouchArea {
+                                        clicked => {
+                                            root.skin-dropdown-open = false;
+                                            root.select-disc-skin(opt.id);
+                                        }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover ? opt.label : "";
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 6px;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            width: 6px;
+                                            horizontal-stretch: 0;
+                                            if opt.selected : Rectangle {
+                                                width: 6px; height: 6px;
+                                                border-radius: 3px;
+                                                background: root.accent;
+                                            }
+                                        }
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: opt.label;
+                                            color: opt.selected ? Palette.fg-primary : Palette.fg-secondary;
+                                            font-size: 10.5px;
+                                            font-weight: opt.selected ? 600 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            ListScrollBar {
+                                scroll-y <=> sk-flick.content-y;
+                                content-height: sk-flick.content-height;
+                                view-height: sk-flick.height;
+                            }
+                        }
+                    }
+                }
+
+                // ── TAB 1: LIBRARY ──
+                if root.settings-tab == 1 : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: "Music folders"; color: Palette.fg-secondary; font-size: 12px; overflow: elide; }
+                            Text { text: root.folders-summary; color: Palette.fg-muted; font-size: 10px; overflow: elide; }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Rectangle {
+                                    width: root.queue-open ? 68px : 44px;
+                                    height: 24px;
+                                    border-radius: 6px; background: Palette.control-well;
+                                    border-width: 1px; border-color: Palette.hairline;
+                                    Text { text: root.queue-open ? "Add folder" : "Add"; color: Palette.fg-secondary; font-size: 10.5px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                    TouchArea { clicked => { root.add-folder(); } }
+                                }
+                                Rectangle {
+                                    width: root.queue-open ? 58px : 46px;
+                                    height: 24px;
+                                    border-radius: 6px; background: Palette.control-well;
+                                    border-width: 1px; border-color: Palette.hairline;
+                                    Text { text: "Rescan"; color: Palette.fg-secondary; font-size: 10.5px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                    TouchArea { clicked => { root.rescan-library(); } }
+                                }
+                            }
+                        }
+                    }
+
+                    // Scrollable per-folder list
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-height: root.library-folders.length * 28px;
+
+                        for f[idx] in root.library-folders : Rectangle {
+                            x: 0;
+                            y: idx * 28px;
+                            width: parent.width;
+                            height: 25px;
+                            border-radius: 6px;
+                            background: Palette.control-well;
+                            border-width: 1px;
+                            border-color: Palette.hairline;
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 4px;
+                                spacing: 6px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: f.path;
+                                    color: Palette.fg-secondary;
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    horizontal-stretch: 0;
+                                    text: f.track-count + "";
+                                    color: Palette.fg-dim;
+                                    font-size: 9.5px;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 20px; height: 19px; border-radius: 4px;
+                                        background: rm-f-ta.has-hover ? Palette.control-active : transparent;
+                                        IconClose { x: 4px; y: 3.5px; tint: rm-f-ta.has-hover ? Palette.fg-primary : Palette.fg-muted; }
+                                        rm-f-ta := TouchArea { clicked => { root.remove-folder(f.folder-id); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Hairline {}
+
+                    SettingRow {
+                        label: "Watch folders";
+                        show-divider: false;
+                        VerticalLayout {
+                            alignment: center;
+                            ToggleSwitch {
+                                checked <=> root.watch-library;
+                                accent: root.accent;
+                                toggled => { root.settings-changed(); }
+                            }
+                        }
+                    }
+
+                    SettingRow {
+                        label: "System tray icon";
+                        show-divider: false;
+                        VerticalLayout {
+                            alignment: center;
+                            ToggleSwitch {
+                                checked <=> root.tray-icon-enabled;
+                                accent: root.accent;
+                                toggled => { root.settings-changed(); }
+                            }
+                        }
+                    }
+                }
+
+                // ── TAB 2: AUDIO ──
+                if root.settings-tab == 2 : Rectangle {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 6px;
+                        padding-bottom: 10px;
+                        spacing: 0px;
+                        alignment: start;
+
+                        SettingRow {
+                            label: "Output";
+
+                            Rectangle {
+                                width: root.queue-open ? 176px : 108px;
+                                height: 26px;
+                                horizontal-stretch: 0;
+                                border-radius: 6px;
+                                background: root.output-dropdown-open ? Palette.row-active : (out-dd-ta.has-hover ? Palette.control-hover : Palette.control-well);
+                                border-width: 1px;
+                                border-color: root.output-dropdown-open ? root.accent.transparentize(0.35) : Palette.hairline;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 6px;
+                                    spacing: 4px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.output-device-label;
+                                        color: Palette.fg-primary;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        IconChevronDown {
+                                            tint: root.output-dropdown-open ? root.accent : Palette.fg-muted;
+                                            transform-rotation: root.output-dropdown-open ? 180deg : 0deg;
+                                        }
+                                    }
+                                }
+                                out-dd-ta := TouchArea {
+                                    clicked => {
+                                        root.output-dropdown-open = !root.output-dropdown-open;
+                                        if (root.output-dropdown-open) {
+                                            root.refresh-output-devices();
+                                        }
+                                    }
+                                    changed has-hover => {
+                                        root.hover-info-text = self.has-hover ? ("Output: " + root.output-device-label) : "";
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "Exclusive mode";
+                            VerticalLayout {
+                                alignment: center;
+                                ToggleSwitch {
+                                    checked <=> root.exclusive-mode;
+                                    accent: root.accent;
+                                    toggled => { root.settings-changed(); }
+                                }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "Volume levelling";
+                            VerticalLayout {
+                                alignment: center;
+                                ToggleSwitch {
+                                    checked <=> root.volume-levelling;
+                                    accent: root.accent;
+                                    toggled => { root.settings-changed(); }
+                                }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "Volume in decibels";
+                            show-divider: false;
+                            VerticalLayout {
+                                alignment: center;
+                                ToggleSwitch {
+                                    checked <=> root.volume-in-db;
+                                    accent: root.accent;
+                                    toggled => { root.settings-changed(); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.output-dropdown-open : TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.output-dropdown-open = false; }
+                    }
+
+                    if root.output-dropdown-open : Rectangle {
+                        property <length> list-h: min(146px, max(28px, root.output-devices.length * 26px + 8px));
+                        width: min(208px, parent.width - 20px);
+                        x: parent.width - self.width - 16px;
+                        y: 42px;
+                        height: self.list-h;
+                        border-radius: 8px;
+                        background: Palette.surface-elevated;
+                        border-width: 1px;
+                        border-color: Palette.chassis-border;
+                        drop-shadow-blur: 14px;
+                        drop-shadow-color: #00000080;
+
+                        HorizontalLayout {
+                            padding: 4px;
+                            spacing: 2px;
+
+                            out-flick := Flickable {
+                                horizontal-stretch: 1;
+                                content-height: root.output-devices.length * 26px;
+
+                                for dev[idx] in root.output-devices : Rectangle {
+                                    x: 0;
+                                    y: idx * 26px;
+                                    width: parent.width;
+                                    height: 24px;
+                                    border-radius: 5px;
+                                    background: dev.selected ? Palette.row-active : (dev-ta.has-hover ? Palette.control-hover : transparent);
+
+                                    dev-ta := TouchArea {
+                                        clicked => {
+                                            root.output-dropdown-open = false;
+                                            root.select-output-device(idx);
+                                        }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover ? dev.label : "";
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 6px;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            width: 6px;
+                                            horizontal-stretch: 0;
+                                            if dev.selected : Rectangle {
+                                                width: 6px; height: 6px;
+                                                border-radius: 3px;
+                                                background: root.accent;
+                                            }
+                                        }
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: dev.label;
+                                            color: dev.selected ? Palette.fg-primary : Palette.fg-secondary;
+                                            font-size: 10.5px;
+                                            font-weight: dev.selected ? 600 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            ListScrollBar {
+                                scroll-y <=> out-flick.content-y;
+                                content-height: out-flick.content-height;
+                                view-height: out-flick.height;
+                            }
+                        }
+                    }
+                }
+
+                // ── TAB 3: EQUALIZER ──
+                if root.settings-tab == 3 : Rectangle {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 8px;
+                        padding-bottom: 10px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "Equalizer"; color: Palette.fg-secondary; font-size: 12px; vertical-alignment: center; }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.eq-headroom-text;
+                                color: Palette.fg-dim;
+                                font-size: 9.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ToggleSwitch {
+                                    checked <=> root.eq-enabled;
+                                    accent: root.accent;
+                                    toggled => { root.settings-changed(); }
+                                }
+                            }
+                        }
+
+                        Hairline {}
+
+                        HorizontalLayout {
+                            spacing: 6px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Preset";
+                                color: Palette.fg-secondary;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: root.queue-open ? 118px : 82px;
+                                height: 24px;
+                                border-radius: 6px;
+                                background: root.eq-preset-dropdown-open ? Palette.row-active : (eq-dd-ta.has-hover ? Palette.control-hover : Palette.control-well);
+                                border-width: 1px;
+                                border-color: root.eq-preset-dropdown-open ? root.accent.transparentize(0.35) : Palette.hairline;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 6px;
+                                    spacing: 4px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.eq-preset-label;
+                                        color: Palette.fg-primary;
+                                        font-size: 10.5px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        IconChevronDown {
+                                            tint: root.eq-preset-dropdown-open ? root.accent : Palette.fg-muted;
+                                            transform-rotation: root.eq-preset-dropdown-open ? 180deg : 0deg;
+                                        }
+                                    }
+                                }
+                                eq-dd-ta := TouchArea {
+                                    clicked => { root.eq-preset-dropdown-open = !root.eq-preset-dropdown-open; }
+                                    changed has-hover => {
+                                        root.hover-info-text = self.has-hover ? ("EQ Preset: " + root.eq-preset-label) : "";
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 42px; height: 24px;
+                                border-radius: 6px;
+                                background: eq-rst-ta.has-hover ? Palette.control-hover : Palette.control-well;
+                                border-width: 1px; border-color: Palette.hairline;
+                                Text {
+                                    text: "Flat";
+                                    color: Palette.fg-muted;
+                                    font-size: 10px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: 100%; height: 100%;
+                                }
+                                eq-rst-ta := TouchArea {
+                                    clicked => {
+                                        root.eq-preset-dropdown-open = false;
+                                        root.reset-eq();
+                                    }
+                                    changed has-hover => {
+                                        root.hover-info-text = self.has-hover ? "Reset all EQ bands to 0 dB" : "";
+                                    }
+                                }
+                            }
+                        }
+
+                        // 10-band vertical graphic EQ sliders (-12 dB .. +12 dB)
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 8px;
+                            background: Palette.control-well;
+                            border-width: 1px;
+                            border-color: Palette.hairline;
+                            opacity: root.eq-enabled ? 1.0 : 0.45;
+
+                            // 0 dB center reference hairline
+                            Rectangle {
+                                x: 8px; y: 61px; width: parent.width - 16px; height: 1px;
+                                background: Palette.slider-track;
+                            }
+
+                            HorizontalLayout {
+                                padding: 6px;
+                                spacing: 0px;
+
+                                for band[idx] in root.eq-bands : Rectangle {
+                                    horizontal-stretch: 1;
+                                    property <float> norm: clamp((12.0 - band.gain-db) / 24.0, 0.0, 1.0);
+                                    property <length> track-top: 8px;
+                                    property <length> track-h: max(40px, self.height - 34px);
+                                    property <length> mid-y: self.track-top + self.track-h / 2;
+                                    property <length> knob-y: self.track-top + self.track-h * self.norm;
+
+                                    Rectangle {
+                                        x: (parent.width - 3px) / 2;
+                                        y: parent.track-top;
+                                        width: 3px;
+                                        height: parent.track-h;
+                                        border-radius: 1.5px;
+                                        background: Palette.slider-track;
+                                    }
+
+                                    Rectangle {
+                                        x: (parent.width - 3px) / 2;
+                                        y: band.gain-db >= 0.0 ? parent.knob-y : parent.mid-y;
+                                        width: 3px;
+                                        height: band.gain-db >= 0.0
+                                            ? max(0px, parent.mid-y - parent.knob-y)
+                                            : max(0px, parent.knob-y - parent.mid-y);
+                                        border-radius: 1.5px;
+                                        background: root.accent;
+                                    }
+
+                                    Rectangle {
+                                        x: (parent.width - 8px) / 2;
+                                        y: parent.knob-y - 4px;
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: band-ta.has-hover || band-ta.pressed ? root.accent : Palette.fg-primary;
+                                    }
+
+                                    Text {
+                                        x: 0; y: parent.height - 18px; width: parent.width;
+                                        text: band.label;
+                                        color: band-ta.has-hover ? Palette.fg-primary : Palette.fg-dim;
+                                        font-size: 8.5px;
+                                        horizontal-alignment: center;
+                                    }
+
+                                    band-ta := TouchArea {
+                                        x: 0; y: 0; width: parent.width; height: parent.height - 18px;
+                                        pointer-event(ev) => {
+                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                let f = clamp((self.mouse-y - parent.track-top) / parent.track-h, 0.0, 1.0);
+                                                let db = Math.round((12.0 - f * 24.0) * 2.0) / 2.0;
+                                                root.set-eq-band(idx, db);
+                                            }
+                                        }
+                                        moved => {
+                                            if (self.pressed) {
+                                                let f = clamp((self.mouse-y - parent.track-top) / parent.track-h, 0.0, 1.0);
+                                                let db = Math.round((12.0 - f * 24.0) * 2.0) / 2.0;
+                                                root.set-eq-band(idx, db);
+                                            }
+                                        }
+                                        scroll-event(ev) => {
+                                            if (ev.delta-y > 0px) {
+                                                root.set-eq-band(idx, clamp(band.gain-db + 1.0, -12.0, 12.0));
+                                                return accept;
+                                            } else if (ev.delta-y < 0px) {
+                                                root.set-eq-band(idx, clamp(band.gain-db - 1.0, -12.0, 12.0));
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover
+                                                ? ("EQ " + band.label + " Hz: " + (band.gain-db > 0 ? "+" : "") + Math.round(band.gain-db * 10) / 10 + " dB")
+                                                : "";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.eq-preset-dropdown-open : TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.eq-preset-dropdown-open = false; }
+                    }
+
+                    if root.eq-preset-dropdown-open : Rectangle {
+                        property <length> list-h: min(148px, max(28px, root.eq-presets.length * 24px + 8px));
+                        width: 146px;
+                        x: parent.width - self.width - 16px;
+                        y: 68px;
+                        height: self.list-h;
+                        border-radius: 8px;
+                        background: Palette.surface-elevated;
+                        border-width: 1px;
+                        border-color: Palette.chassis-border;
+                        drop-shadow-blur: 14px;
+                        drop-shadow-color: #00000080;
+
+                        HorizontalLayout {
+                            padding: 4px;
+                            spacing: 2px;
+
+                            eqp-flick := Flickable {
+                                horizontal-stretch: 1;
+                                content-height: root.eq-presets.length * 24px;
+
+                                for p[idx] in root.eq-presets : Rectangle {
+                                    x: 0;
+                                    y: idx * 24px;
+                                    width: parent.width;
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    background: p.selected ? Palette.row-active : (eqp-ta.has-hover ? Palette.control-hover : transparent);
+
+                                    eqp-ta := TouchArea {
+                                        clicked => {
+                                            root.eq-preset-dropdown-open = false;
+                                            root.select-eq-preset(p.id);
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 6px;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            width: 6px;
+                                            horizontal-stretch: 0;
+                                            if p.selected : Rectangle {
+                                                width: 6px; height: 6px;
+                                                border-radius: 3px;
+                                                background: root.accent;
+                                            }
+                                        }
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: p.label;
+                                            color: p.selected ? Palette.fg-primary : Palette.fg-secondary;
+                                            font-size: 10.5px;
+                                            font-weight: p.selected ? 600 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            ListScrollBar {
+                                scroll-y <=> eqp-flick.content-y;
+                                content-height: eqp-flick.content-height;
+                                view-height: eqp-flick.height;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

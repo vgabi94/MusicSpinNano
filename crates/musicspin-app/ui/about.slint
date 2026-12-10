@@ -1,0 +1,320 @@
+import { Palette } from "theme.slint";
+import { NoticeItem } from "types.slint";
+import { Hairline, IconButton, ListScrollBar } from "components.slint";
+import { IconChevronLeft, IconClose } from "icons.slint";
+
+export component AboutDialog inherits Rectangle {
+    in property <bool> queue-open: true;
+    in property <color> accent: #e86a3c;
+    in-out property <int> about-page: 0;
+    in property <string> about-version-text: "Version 0.1.0";
+    in property <string> about-license-text: "";
+    in property <string> about-notices-intro: "";
+    in property <[NoticeItem]> about-notices: [];
+
+    callback close();
+    callback open-about(int);
+    callback open-external-url(string);
+
+    background: #06070a88;
+    TouchArea { clicked => { root.close(); } }
+
+    Rectangle {
+        width: root.queue-open ? 424px : 248px;
+        height: 306px;
+        x: (parent.width - self.width) / 2;
+        y: 14px;
+        border-radius: 14px;
+        clip: true;
+        background: Palette.surface-elevated;
+        border-width: 1px;
+        border-color: Palette.chassis-border;
+
+        TouchArea {}
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+
+            // Header (Back arrow on document pages, Title, Close X)
+            Rectangle {
+                height: 38px;
+                vertical-stretch: 0;
+
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        padding-left: root.about-page != 0 ? 8px : 16px;
+                        padding-right: 8px;
+                        spacing: 6px;
+
+                        if root.about-page != 0 : VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                width: 24px; height: 24px;
+                                clicked => { root.about-page = 0; }
+                                IconChevronLeft { x: 5px; y: 5px; tint: Palette.fg-muted; }
+                            }
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.about-page == 1 ? "License"
+                                : root.about-page == 2 ? "Third-party notices"
+                                : "About MusicSpinNano";
+                            color: Palette.fg-primary;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                width: 24px; height: 24px;
+                                clicked => { root.close(); }
+                                IconClose { x: 7px; y: 7px; tint: Palette.fg-muted; }
+                            }
+                        }
+                    }
+
+                    Hairline {}
+                }
+            }
+
+            // PAGE 0: About
+            if root.about-page == 0 : VerticalLayout {
+                vertical-stretch: 1;
+                padding: 20px;
+                padding-top: 16px;
+                spacing: 6px;
+                alignment: center;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Image {
+                        width: 48px;
+                        height: 48px;
+                        source: @image-url("../../../assets/app-icon.png");
+                        image-fit: contain;
+                    }
+                }
+
+                Text {
+                    text: "MusicSpinNano";
+                    color: Palette.fg-primary;
+                    font-size: 15px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.about-version-text;
+                    color: Palette.fg-muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                }
+
+                Rectangle { height: 2px; }
+
+                Text {
+                    text: "A lightweight desktop music player for hi-res audio, with a command line and MCP server that people and AI agents can script. Free and open source under the GNU GPL, version 3 or later.";
+                    color: Palette.fg-secondary;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+
+                Rectangle { height: 2px; }
+
+                Text {
+                    text: "Copyright © 2026 Gabriel-Eugen Vaduva";
+                    color: Palette.fg-dim;
+                    font-size: 10.5px;
+                    horizontal-alignment: center;
+                }
+
+                Rectangle { height: 6px; }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: root.queue-open ? 18px : 10px;
+
+                    Rectangle {
+                        height: 22px;
+                        width: gh-txt.preferred-width + 4px;
+                        gh-txt := Text {
+                            text: "GitHub";
+                            color: gh-ta.has-hover ? Palette.fg-primary : root.accent;
+                            font-size: 11.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            height: 100%;
+                        }
+                        gh-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-external-url("https://github.com/vgabi94/MusicSpinNano"); }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 22px;
+                        width: lic-link-txt.preferred-width + 4px;
+                        lic-link-txt := Text {
+                            text: "License";
+                            color: lic-ta.has-hover ? Palette.fg-primary : root.accent;
+                            font-size: 11.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            height: 100%;
+                        }
+                        lic-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-about(1); }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 22px;
+                        width: not-link-txt.preferred-width + 4px;
+                        not-link-txt := Text {
+                            text: root.queue-open ? "Third-party notices" : "Notices";
+                            color: not-ta.has-hover ? Palette.fg-primary : root.accent;
+                            font-size: 11.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            height: 100%;
+                        }
+                        not-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-about(2); }
+                        }
+                    }
+                }
+            }
+
+            // PAGE 1: License (scrollable GPL v3 text)
+            if root.about-page == 1 : HorizontalLayout {
+                vertical-stretch: 1;
+                padding-left: 14px;
+                padding-right: 4px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 4px;
+
+                lic-flick := Flickable {
+                    horizontal-stretch: 1;
+                    content-height: lic-body.preferred-height + 16px;
+
+                    lic-body := Text {
+                        width: parent.width - 4px;
+                        text: root.about-license-text;
+                        color: Palette.fg-secondary;
+                        font-size: 9.5px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                ListScrollBar {
+                    scroll-y <=> lic-flick.content-y;
+                    content-height: lic-flick.content-height;
+                    view-height: lic-flick.height;
+                }
+            }
+
+            // PAGE 2: Third-party notices
+            if root.about-page == 2 : HorizontalLayout {
+                vertical-stretch: 1;
+                padding-left: 14px;
+                padding-right: 4px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 4px;
+
+                not-flick := Flickable {
+                    horizontal-stretch: 1;
+                    content-height: not-col.preferred-height + 16px;
+
+                    not-col := VerticalLayout {
+                        width: parent.width - 4px;
+                        spacing: 6px;
+
+                        Text {
+                            text: root.about-notices-intro;
+                            color: Palette.fg-secondary;
+                            font-size: 10.5px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle { height: 2px; }
+
+                        for item in root.about-notices : VerticalLayout {
+                            spacing: 0px;
+                            HorizontalLayout {
+                                padding-top: 5px;
+                                padding-bottom: 5px;
+                                spacing: 10px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: item.name;
+                                    color: Palette.fg-primary;
+                                    font-size: 10px;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    width: root.queue-open ? 132px : 84px;
+                                    text: item.license;
+                                    color: Palette.fg-muted;
+                                    font-size: 9.5px;
+                                    horizontal-alignment: right;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            Hairline {}
+                        }
+
+                        Rectangle { height: 4px; }
+
+                        Text {
+                            text: "Full packaging details and license notes are in THIRD-PARTY-NOTICES.md.";
+                            color: Palette.fg-muted;
+                            font-size: 9.5px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            height: 20px;
+                            width: not-gh-txt.preferred-width + 4px;
+                            not-gh-txt := Text {
+                                text: "THIRD-PARTY-NOTICES.md on GitHub";
+                                color: not-gh-ta.has-hover ? Palette.fg-primary : root.accent;
+                                font-size: 10px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                height: 100%;
+                            }
+                            not-gh-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-external-url("https://github.com/vgabi94/MusicSpinNano/blob/main/THIRD-PARTY-NOTICES.md"); }
+                            }
+                        }
+                    }
+                }
+
+                ListScrollBar {
+                    scroll-y <=> not-flick.content-y;
+                    content-height: not-flick.content-height;
+                    view-height: not-flick.height;
+                }
+            }
+        }
+    }
+}
