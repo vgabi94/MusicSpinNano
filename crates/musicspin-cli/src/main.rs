@@ -1707,7 +1707,7 @@ fn run(cli: &Cli) -> Result<()> {
                     settings.record_speed_rpm = *s;
                 }
                 if let Some(sc) = spin_scale {
-                    settings.spin_scale = sc.clamp(10.0, 100.0);
+                    settings.spin_scale = sc.clamp(1.0, 100.0);
                 }
                 if let Some(ex) = exclusive {
                     settings.exclusive_mode = *ex;

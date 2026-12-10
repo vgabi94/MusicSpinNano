@@ -18,7 +18,7 @@ use musicspin_core::audio::normalization::NormalizationSettings;
 use musicspin_core::audio::output::{AudioOutputProvider, SystemAudioProvider};
 use musicspin_core::audio::TrackFormat;
 use musicspin_core::covers;
-use musicspin_core::db::{AlbumSummary, LibraryDb, PlaylistSummary, TrackRecord};
+use musicspin_core::db::{AlbumSummary, LibraryDb, PlaylistSummary, ScanReport, TrackRecord};
 use musicspin_core::ipc::{
     capture_and_takeover_running_player, dispatch_ipc_command, resolve_targets, IpcClient,
     IpcCommand, IpcServer, LiveControlContext, LiveHandoverSnapshot, PendingIpcCall,
@@ -87,6 +87,12 @@ struct ThumbRes {
     rgba: Option<(Vec<u8>, u32, u32)>,
 }
 
+enum LibraryScanEvent {
+    Status(String),
+    Finished(Result<ScanReport, String>),
+    Cancelled,
+}
+
 struct UiState {
     engine: PlaybackEngine,
     current_accent: AccentPalette,
@@ -99,7 +105,9 @@ struct UiState {
     eq_settings: EqualizerSettings,
     watch_enabled: bool,
     watcher: LibraryWatcher,
-    bg_rescan_rx: Option<mpsc::Receiver<()>>,
+    bg_scan_rx: Option<mpsc::Receiver<LibraryScanEvent>>,
+    bg_scan_queued: bool,
+    status_notice_until: Option<Instant>,
     bg_loudness_running: bool,
     ipc_rx: Option<mpsc::Receiver<PendingIpcCall>>,
     media_controls: Option<OsMediaControls>,
@@ -395,7 +403,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eq_settings: initial_eq,
         watch_enabled: initial_watch,
         watcher: LibraryWatcher::new(DEFAULT_WATCH_DEBOUNCE),
-        bg_rescan_rx: None,
+        bg_scan_rx: None,
+        bg_scan_queued: false,
+        status_notice_until: None,
         bg_loudness_running: false,
         ipc_rx,
         media_controls,
@@ -487,27 +497,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let dt = now.duration_since(st.0).as_secs_f64().clamp(0.0, 0.1);
             st.0 = now;
 
-            // 1. Disc rotation (exact physical RPM via real dt; locks at 0deg upright when disabled)
+            // 1. Disc rotation (real Red Book CD-DA CLV 500→200 RPM scaled by Visual spin 1–100%)
             if !win.get_spin_enabled() {
                 if win.get_disc_angle() != 0.0 {
                     win.set_disc_angle(0.0);
                 }
             } else if win.get_playing() {
                 let s = settings.borrow();
-                let next = advance_disc_angle(
-                    win.get_disc_angle(),
-                    s.record_speed_rpm,
-                    s.spin_scale,
-                    dt,
-                );
+                let cd_rpm = cd_clv_rpm(f64::from(win.get_progress()));
+                let next = advance_disc_angle(win.get_disc_angle(), cd_rpm, s.spin_scale, dt);
                 win.set_disc_angle(next);
             }
 
-            // 2. Second bottom bar ping-pong marquee (runs regardless of playback/spin state)
+            // 2. Second bottom bar ping-pong marquee (hover tooltip or live background scan status)
             let cur_hover = win.get_hover_info_text();
-            if cur_hover.as_str() != st.1.as_str() {
+            let cur_effective = if !cur_hover.is_empty() {
+                cur_hover
+            } else {
+                win.get_status_notice_text()
+            };
+            if cur_effective.as_str() != st.1.as_str() {
                 st.1.clear();
-                st.1.push_str(cur_hover.as_str());
+                st.1.push_str(cur_effective.as_str());
                 st.2 = 0.0;
                 if win.get_hover_marquee_offset() != 0.0 {
                     win.set_hover_marquee_offset(0.0);
@@ -1391,7 +1402,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     switch_view_mode(&win, &db.borrow(), &mut ui_state.borrow_mut(), 5);
                 }
                 "open-folder" => {
-                    pick_and_scan_folder(&win, &db.borrow(), &mut ui_state.borrow_mut());
+                    start_pick_and_scan_folder(&win, &mut ui_state.borrow_mut());
                 }
                 "about" => {
                     show_about_page(&win, 0);
@@ -1461,11 +1472,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Settings & library callbacks
     {
         let weak = window.as_weak();
-        let db = Rc::clone(&db);
         let ui_state = Rc::clone(&ui_state);
         window.on_add_folder(move || {
             if let Some(win) = weak.upgrade() {
-                pick_and_scan_folder(&win, &db.borrow(), &mut ui_state.borrow_mut());
+                start_pick_and_scan_folder(&win, &mut ui_state.borrow_mut());
             }
         });
     }
@@ -1486,16 +1496,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let weak = window.as_weak();
-        let db = Rc::clone(&db);
         let ui_state = Rc::clone(&ui_state);
         window.on_rescan_library(move || {
             if let Some(win) = weak.upgrade() {
-                let _ = db.borrow().scan_all_folders();
-                let mut st = ui_state.borrow_mut();
-                st.thumb_cache.clear();
-                st.thumb_pending.clear();
-                refresh_library_cache(&win, &db.borrow(), &mut st);
-                refresh_active_view(&win, &mut st);
+                start_background_rescan(&win, &mut ui_state.borrow_mut(), "Rescanning library…");
             }
         });
     }
@@ -1542,12 +1546,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !s.spin_enabled {
                 win.set_disc_angle(0.0);
             }
-            s.record_speed_rpm = match win.get_speed_index() {
-                1 => 33.333,
-                2 => 45.0,
-                _ => 16.667,
-            };
-            s.spin_scale = f64::from(win.get_spin_scale());
+            s.spin_scale = f64::from(win.get_spin_scale()).clamp(1.0, 100.0);
             s.exclusive_mode = win.get_exclusive_mode();
             s.normalization = if win.get_volume_levelling() { "auto" } else { "off" }.to_string();
             s.volume_in_decibels = win.get_volume_in_db();
@@ -1829,21 +1828,154 @@ fn sync_saved_stations_to_ui(win: &MainWindow, stations_path: &Path) {
     win.set_saved_stations(ModelRc::new(VecModel::from(items)));
 }
 
-fn pick_and_scan_folder(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
-    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-        if db.add_folder(&folder).is_ok() {
-            let _ = db.scan_all_folders();
-            state.thumb_cache.clear();
-            state.thumb_pending.clear();
-            refresh_library_cache(win, db, state);
-            if state.engine.status().current_track.is_none() && !state.all_tracks.is_empty() {
-                let initial = state.all_tracks.clone();
-                let _ = state.engine.load_queue(initial, 0, false);
-                sync_playback_to_ui(win, state);
-            }
-            refresh_active_view(win, state);
-        }
+fn set_status_notice(win: &MainWindow, state: &mut UiState, text: &str, ttl: Option<Duration>) {
+    win.set_status_notice_text(SharedString::from(text));
+    state.status_notice_until = ttl.map(|d| Instant::now() + d);
+}
+
+fn format_scan_summary(report: &ScanReport) -> String {
+    let mut parts = Vec::new();
+    if report.tracks_added > 0 {
+        parts.push(format!("+{} added", report.tracks_added));
     }
+    if report.tracks_updated > 0 {
+        parts.push(format!("~{} updated", report.tracks_updated));
+    }
+    if report.tracks_removed > 0 {
+        parts.push(format!("-{} removed", report.tracks_removed));
+    }
+    if report.issues_recorded > 0 {
+        parts.push(format!("{} skipped", report.issues_recorded));
+    }
+    if parts.is_empty() {
+        format!(
+            "Library up to date ({} folder{})",
+            report.folders_scanned,
+            if report.folders_scanned == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("Library scan complete: {}", parts.join(", "))
+    }
+}
+
+fn spawn_scan_worker(
+    db_path: PathBuf,
+    pick_new_folder: bool,
+    initial_label: String,
+    tx: mpsc::Sender<LibraryScanEvent>,
+) {
+    let _ = thread::Builder::new()
+        .name("musicspin-library-scan".into())
+        .spawn(move || {
+            let folder_to_add = if pick_new_folder {
+                let _ = tx.send(LibraryScanEvent::Status("Choose a music folder…".into()));
+                match rfd::FileDialog::new().pick_folder() {
+                    Some(f) => Some(f),
+                    None => {
+                        let _ = tx.send(LibraryScanEvent::Cancelled);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let bg_db = match LibraryDb::open(&db_path) {
+                Ok(db) => db,
+                Err(e) => {
+                    let _ = tx.send(LibraryScanEvent::Finished(Err(format!(
+                        "Failed to open library database: {e}"
+                    ))));
+                    return;
+                }
+            };
+
+            if let Some(folder) = folder_to_add {
+                let folder_name = folder
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("music folder");
+                let _ = tx.send(LibraryScanEvent::Status(format!(
+                    "Adding {folder_name}…"
+                )));
+                if let Err(e) = bg_db.add_folder(&folder) {
+                    let _ = tx.send(LibraryScanEvent::Finished(Err(format!(
+                        "Could not add folder: {e}"
+                    ))));
+                    return;
+                }
+            } else {
+                let _ = tx.send(LibraryScanEvent::Status(initial_label));
+            }
+
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let result = bg_db.scan_all_folders_with_progress(|prog| {
+                let now = Instant::now();
+                if now.duration_since(last_emit) >= Duration::from_millis(65)
+                    || prog.files_scanned == 1
+                {
+                    last_emit = now;
+                    let msg = if prog.current_file.is_empty() {
+                        format!(
+                            "Scanning library ({}/{}) · {} files (+{})",
+                            prog.folder_index,
+                            prog.folder_count,
+                            prog.files_scanned,
+                            prog.tracks_added
+                        )
+                    } else {
+                        format!(
+                            "Scanning library · {} files (+{}) · {}",
+                            prog.files_scanned, prog.tracks_added, prog.current_file
+                        )
+                    };
+                    let _ = tx.send(LibraryScanEvent::Status(msg));
+                }
+            });
+
+            match result {
+                Ok(report) => {
+                    let _ = tx.send(LibraryScanEvent::Finished(Ok(report)));
+                }
+                Err(e) => {
+                    let _ = tx.send(LibraryScanEvent::Finished(Err(format!(
+                        "Library scan failed: {e}"
+                    ))));
+                }
+            }
+        });
+}
+
+fn start_pick_and_scan_folder(win: &MainWindow, state: &mut UiState) {
+    if state.bg_scan_rx.is_some() {
+        set_status_notice(
+            win,
+            state,
+            "Library scan already in progress…",
+            Some(Duration::from_secs(3)),
+        );
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    state.bg_scan_rx = Some(rx);
+    set_status_notice(win, state, "Choose a music folder…", None);
+    spawn_scan_worker(
+        state.library_db_path.clone(),
+        true,
+        "Scanning folder…".to_string(),
+        tx,
+    );
+}
+
+fn start_background_rescan(win: &MainWindow, state: &mut UiState, label: &str) {
+    if state.bg_scan_rx.is_some() {
+        state.bg_scan_queued = true;
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    state.bg_scan_rx = Some(rx);
+    set_status_notice(win, state, label, None);
+    spawn_scan_worker(state.library_db_path.clone(), false, label.to_string(), tx);
 }
 
 fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
@@ -1861,15 +1993,7 @@ fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
     win.set_watch_library(s.watch_library);
     win.set_tray_icon_enabled(s.tray_icon);
     win.set_eq_enabled(s.equalizer_enabled);
-    win.set_spin_scale((s.spin_scale.round() as i32).clamp(10, 100));
-    let speed_idx = if (s.record_speed_rpm - 45.0).abs() < 1.0 {
-        2
-    } else if (s.record_speed_rpm - 33.333).abs() < 1.0 {
-        1
-    } else {
-        0
-    };
-    win.set_speed_index(speed_idx);
+    win.set_spin_scale((s.spin_scale.round() as i32).clamp(1, 100));
     win.set_output_device_label(SharedString::from(
         s.output_device.as_deref().unwrap_or("System default"),
     ));
@@ -2022,38 +2146,71 @@ fn sync_watcher_folders(db: &LibraryDb, state: &mut UiState) {
 }
 
 fn poll_library_watcher(win: &MainWindow, db: &LibraryDb, state: &mut UiState) {
-    // 1. Check if a background rescan just completed
-    let finished = match state.bg_rescan_rx.as_ref() {
-        Some(rx) => match rx.try_recv() {
-            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => true,
-            Err(mpsc::TryRecvError::Empty) => false,
-        },
-        None => false,
-    };
-    if finished {
-        state.bg_rescan_rx = None;
-        state.thumb_cache.clear();
-        state.thumb_pending.clear();
-        refresh_library_cache(win, db, state);
-        refresh_active_view(win, state);
+    // 1. Auto-clear timed completion notices once expired (when no scan is active)
+    if state.bg_scan_rx.is_none() {
+        if let Some(until) = state.status_notice_until {
+            if Instant::now() >= until {
+                state.status_notice_until = None;
+                win.set_status_notice_text(SharedString::new());
+            }
+        }
     }
 
-    // 2. If watched folders settled after filesystem changes, launch a background rescan
-    if state.bg_rescan_rx.is_none() && state.watcher.take_ready_rescan() {
-        let db_path = state.library_db_path.clone();
-        let (tx, rx) = mpsc::sync_channel::<()>(1);
-        if thread::Builder::new()
-            .name("musicspin-watch-scan".into())
-            .spawn(move || {
-                if let Ok(bg_db) = LibraryDb::open(&db_path) {
-                    let _ = bg_db.scan_all_folders();
+    // 2. Drain non-blocking background scan progress & completion events
+    let mut scan_done: Option<Option<Result<ScanReport, String>>> = None;
+    let mut latest_status: Option<String> = None;
+    if let Some(rx) = state.bg_scan_rx.as_ref() {
+        loop {
+            match rx.try_recv() {
+                Ok(LibraryScanEvent::Status(msg)) => latest_status = Some(msg),
+                Ok(LibraryScanEvent::Finished(res)) => {
+                    scan_done = Some(Some(res));
+                    break;
                 }
-                let _ = tx.send(());
-            })
-            .is_ok()
-        {
-            state.bg_rescan_rx = Some(rx);
+                Ok(LibraryScanEvent::Cancelled) | Err(mpsc::TryRecvError::Disconnected) => {
+                    scan_done = Some(None);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
         }
+    }
+    if let Some(msg) = latest_status {
+        set_status_notice(win, state, &msg, None);
+    }
+    if let Some(outcome) = scan_done {
+        state.bg_scan_rx = None;
+        match outcome {
+            Some(Ok(report)) => {
+                state.thumb_cache.clear();
+                state.thumb_pending.clear();
+                refresh_library_cache(win, db, state);
+                if state.engine.status().current_track.is_none() && !state.all_tracks.is_empty() {
+                    let initial = state.all_tracks.clone();
+                    let _ = state.engine.load_queue(initial, 0, false);
+                    sync_playback_to_ui(win, state);
+                }
+                refresh_active_view(win, state);
+                let summary = format_scan_summary(&report);
+                set_status_notice(win, state, &summary, Some(Duration::from_secs(5)));
+            }
+            Some(Err(err)) => {
+                set_status_notice(win, state, &err, Some(Duration::from_secs(5)));
+            }
+            None => {
+                state.status_notice_until = None;
+                win.set_status_notice_text(SharedString::new());
+            }
+        }
+    }
+
+    // 3. Launch queued or watcher-triggered background rescan
+    if state.watcher.take_ready_rescan() {
+        state.bg_scan_queued = true;
+    }
+    if state.bg_scan_rx.is_none() && state.bg_scan_queued {
+        state.bg_scan_queued = false;
+        start_background_rescan(win, state, "Updating library…");
     }
 }
 
@@ -2361,6 +2518,23 @@ pub(crate) fn visible_window_range(
 }
 
 /// Advances vinyl disc angle in degrees using actual wall-clock delta time (`dt_secs`).
+/// Real Red Book audio CD rotational speed under Constant Linear Velocity (CLV):
+/// starts at 500 RPM near the inner hub (`r = 23 mm`, `progress = 0.0`) and smoothly
+/// slows to ~200 RPM at the outer rim (`r = 58 mm`, `progress = 1.0`).
+pub(crate) fn cd_clv_rpm(progress: f64) -> f64 {
+    const INNER_R_MM: f64 = 23.0;
+    const OUTER_R_MM: f64 = 58.0;
+    const INNER_RPM: f64 = 500.0;
+    let p = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let r = (INNER_R_MM * INNER_R_MM + p * (OUTER_R_MM * OUTER_R_MM - INNER_R_MM * INNER_R_MM))
+        .sqrt();
+    INNER_RPM * (INNER_R_MM / r)
+}
+
 pub(crate) fn advance_disc_angle(
     current_deg: f32,
     rpm: f64,
@@ -3574,6 +3748,40 @@ mod tests {
         // Non-positive dt/rpm/scale leaves angle unchanged
         assert_eq!(advance_disc_angle(42.0, 33.333, 100.0, 0.0), 42.0);
         assert_eq!(advance_disc_angle(42.0, 33.333, 0.0, 0.016), 42.0);
+    }
+
+    #[test]
+    fn cd_clv_rpm_matches_real_cd_player_and_formats_scan_summaries() {
+        // Real Red Book CD-DA CLV: 500 RPM inner hub -> ~200 RPM outer rim
+        assert!((cd_clv_rpm(0.0) - 500.0).abs() < 0.01);
+        assert!((cd_clv_rpm(0.5) - 260.4).abs() < 1.0);
+        assert!((cd_clv_rpm(1.0) - 198.3).abs() < 1.0);
+        assert!(cd_clv_rpm(0.0) > cd_clv_rpm(0.25) && cd_clv_rpm(0.25) > cd_clv_rpm(1.0));
+        // Clamps out-of-range and NaN safely
+        assert!((cd_clv_rpm(-2.0) - 500.0).abs() < 0.01);
+        assert!((cd_clv_rpm(5.0) - cd_clv_rpm(1.0)).abs() < 0.01);
+        assert!((cd_clv_rpm(f64::NAN) - 500.0).abs() < 0.01);
+
+        let empty = ScanReport {
+            folders_scanned: 1,
+            tracks_added: 0,
+            tracks_updated: 0,
+            tracks_removed: 0,
+            issues_recorded: 0,
+        };
+        assert_eq!(format_scan_summary(&empty), "Library up to date (1 folder)");
+
+        let full = ScanReport {
+            folders_scanned: 2,
+            tracks_added: 12,
+            tracks_updated: 3,
+            tracks_removed: 1,
+            issues_recorded: 2,
+        };
+        assert_eq!(
+            format_scan_summary(&full),
+            "Library scan complete: +12 added, ~3 updated, -1 removed, 2 skipped"
+        );
     }
 
     #[test]

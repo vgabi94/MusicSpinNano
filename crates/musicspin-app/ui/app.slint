@@ -256,6 +256,8 @@ export component MainWindow inherits Window {
     in-out property <string> volume-draft: "";
     in-out property <bool> menu-open: false;
     in-out property <bool> settings-open: false;
+    in-out property <length> settings-offset-x: 0px;
+    in-out property <length> settings-offset-y: 0px;
     in-out property <bool> about-open: false;
     in-out property <int> about-page: 0; // 0=About, 1=License, 2=Third-party notices
     in-out property <string> about-version-text: "Version 0.1.0";
@@ -276,8 +278,9 @@ export component MainWindow inherits Window {
     in-out property <int> filter-mode: 0;
     property <bool> has-active-filter: root.sort-by != 0 || root.sort-desc || root.group-by != 0 || root.filter-mode != 0;
 
-    // Second bottom bar: full hovered item name with MusicSpin-style ping-pong marquee
+    // Second bottom bar: hovered item tooltip or live background scan status with ping-pong marquee
     in-out property <string> hover-info-text: "";
+    in-out property <string> status-notice-text: "";
     in-out property <length> hover-marquee-offset: 0px;
     out property <length> hover-marquee-overflow: max(0px, hover-txt.preferred-width - hover-clip.width);
 
@@ -2496,8 +2499,8 @@ export component MainWindow inherits Window {
                     x: -root.hover-marquee-offset;
                     y: 0;
                     height: 21px;
-                    text: root.hover-info-text;
-                    color: Palette.fg-secondary;
+                    text: root.hover-info-text != "" ? root.hover-info-text : root.status-notice-text;
+                    color: root.hover-info-text != "" ? Palette.fg-secondary : root.accent;
                     font-size: 9.5px;
                     vertical-alignment: center;
                 }
@@ -2681,22 +2684,28 @@ export component MainWindow inherits Window {
             }
         }
 
-        // ───────── SETTINGS DIALOG (FROM COG) ─────────
+        // ───────── SETTINGS DIALOG (FROM COG · MOVABLE) ─────────
         if root.settings-open : Rectangle {
-            x: 0; y: 38px; width: parent.width; height: 344px;
-            background: #06070a88;
+            x: 0; y: 38px; width: parent.width; height: 322px;
+            background: #06070a55;
             TouchArea { clicked => { root.settings-open = false; } }
 
-            Rectangle {
+            settings-box := Rectangle {
                 width: root.queue-open ? 408px : 248px;
                 height: 280px;
-                x: (parent.width - self.width) / 2;
-                y: 22px;
+                property <length> base-x: (parent.width - self.width) / 2;
+                property <length> base-y: 20px;
+                property <length> max-x: max(4px, parent.width - self.width - 4px);
+                property <length> max-y: max(4px, parent.height - self.height - 4px);
+                x: clamp(self.base-x + root.settings-offset-x, 4px, self.max-x);
+                y: clamp(self.base-y + root.settings-offset-y, 4px, self.max-y);
                 border-radius: 14px;
                 clip: true;
                 background: Palette.surface-elevated;
                 border-width: 1px;
                 border-color: Palette.chassis-border;
+                drop-shadow-blur: 18px;
+                drop-shadow-color: #00000070;
 
                 TouchArea {}
 
@@ -2737,6 +2746,38 @@ export component MainWindow inherits Window {
                     Rectangle {
                         x: 0; y: 0; width: parent.width; height: 38px;
                         Rectangle { x: 0; y: 37px; width: parent.width; height: 1px; background: Palette.hairline; }
+
+                        // Drag handle to move the Settings dialog inside the player window (double-click to re-center)
+                        settings-drag := TouchArea {
+                            property <length> start-x: 0px;
+                            property <length> start-y: 0px;
+                            x: 0; y: 0;
+                            width: parent.width - 36px;
+                            height: parent.height;
+                            mouse-cursor: self.pressed ? grabbing : grab;
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                    self.start-x = self.mouse-x;
+                                    self.start-y = self.mouse-y;
+                                }
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    let next-x = clamp(settings-box.x + (self.mouse-x - self.start-x), 4px, settings-box.max-x);
+                                    let next-y = clamp(settings-box.y + (self.mouse-y - self.start-y), 4px, settings-box.max-y);
+                                    root.settings-offset-x = next-x - settings-box.base-x;
+                                    root.settings-offset-y = next-y - settings-box.base-y;
+                                }
+                            }
+                            double-clicked => {
+                                root.settings-offset-x = 0px;
+                                root.settings-offset-y = 0px;
+                            }
+                            changed has-hover => {
+                                root.hover-info-text = self.has-hover ? "Drag to move Settings (double-click to center)" : "";
+                            }
+                        }
+
                         Text {
                             x: 16px; y: 11px;
                             text: root.settings-tab == 0 ? "Appearance"
@@ -2869,38 +2910,9 @@ export component MainWindow inherits Window {
 
                         Rectangle { x: 0; y: 124px; width: parent.width; height: 1px; background: Palette.hairline; }
 
-                        Text { x: 0; y: 139px; text: "Speed"; color: Palette.fg-secondary; font-size: 12px; opacity: root.spin-enabled ? 1.0 : 0.4; }
-                        Rectangle {
-                            x: parent.width - 134px; y: 133px; width: 134px; height: 28px;
-                            border-radius: 7px; background: Palette.control-well;
-                            border-width: 1px; border-color: Palette.hairline;
-                            opacity: root.spin-enabled ? 1.0 : 0.4;
-
-                            Rectangle {
-                                x: 3px; y: 3px; width: 44px; height: 22px; border-radius: 5px;
-                                background: root.speed-index == 0 ? Palette.row-active : transparent;
-                                Text { text: "16⅔"; color: root.speed-index == 0 ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
-                                TouchArea { clicked => { if (root.spin-enabled) { root.speed-index = 0; root.settings-changed(); } } }
-                            }
-                            Rectangle {
-                                x: 49px; y: 3px; width: 44px; height: 22px; border-radius: 5px;
-                                background: root.speed-index == 1 ? Palette.row-active : transparent;
-                                Text { text: "33⅓"; color: root.speed-index == 1 ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
-                                TouchArea { clicked => { if (root.spin-enabled) { root.speed-index = 1; root.settings-changed(); } } }
-                            }
-                            Rectangle {
-                                x: 95px; y: 3px; width: 36px; height: 22px; border-radius: 5px;
-                                background: root.speed-index == 2 ? Palette.row-active : transparent;
-                                Text { text: "45"; color: root.speed-index == 2 ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
-                                TouchArea { clicked => { if (root.spin-enabled) { root.speed-index = 2; root.settings-changed(); } } }
-                            }
-                        }
-
-                        Rectangle { x: 0; y: 170px; width: parent.width; height: 1px; background: Palette.hairline; }
-
-                        Text { x: 0; y: 185px; text: "Visual spin"; color: Palette.fg-secondary; font-size: 12px; opacity: root.spin-enabled ? 1.0 : 0.4; }
+                        Text { x: 0; y: 139px; text: "Visual spin"; color: Palette.fg-secondary; font-size: 12px; opacity: root.spin-enabled ? 1.0 : 0.4; }
                         Text {
-                            x: parent.width - 38px; y: 185px; width: 38px;
+                            x: parent.width - 38px; y: 139px; width: 38px;
                             text: root.spin-scale + "%";
                             color: Palette.fg-muted;
                             font-size: 11px;
@@ -2908,7 +2920,7 @@ export component MainWindow inherits Window {
                             opacity: root.spin-enabled ? 1.0 : 0.4;
                         }
                         Rectangle {
-                            x: parent.width - 144px; y: 185px; width: 96px; height: 16px;
+                            x: parent.width - 144px; y: 139px; width: 96px; height: 16px;
                             opacity: root.spin-enabled ? 1.0 : 0.4;
 
                             Rectangle {
@@ -2917,12 +2929,12 @@ export component MainWindow inherits Window {
                             }
                             Rectangle {
                                 x: 0; y: 6.5px;
-                                width: 96px * clamp((root.spin-scale - 10) / 90, 0.0, 1.0);
+                                width: 96px * clamp((root.spin-scale - 1) / 99, 0.0, 1.0);
                                 height: 3px; border-radius: 1.5px;
                                 background: root.accent;
                             }
                             Rectangle {
-                                x: 96px * clamp((root.spin-scale - 10) / 90, 0.0, 1.0) - 5px;
+                                x: 96px * clamp((root.spin-scale - 1) / 99, 0.0, 1.0) - 5px;
                                 y: 3px; width: 10px; height: 10px; border-radius: 5px;
                                 background: Palette.fg-primary;
                             }
@@ -2930,15 +2942,20 @@ export component MainWindow inherits Window {
                                 width: 100%; height: 100%;
                                 pointer-event(ev) => {
                                     if (root.spin-enabled && ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                                        root.spin-scale = Math.round(10 + clamp(self.mouse-x / 96px, 0.0, 1.0) * 90);
+                                        root.spin-scale = Math.round(1 + clamp(self.mouse-x / 96px, 0.0, 1.0) * 99);
                                         root.settings-changed();
                                     }
                                 }
                                 moved => {
                                     if (root.spin-enabled && self.pressed) {
-                                        root.spin-scale = Math.round(10 + clamp(self.mouse-x / 96px, 0.0, 1.0) * 90);
+                                        root.spin-scale = Math.round(1 + clamp(self.mouse-x / 96px, 0.0, 1.0) * 99);
                                         root.settings-changed();
                                     }
+                                }
+                                changed has-hover => {
+                                    root.hover-info-text = self.has-hover
+                                        ? ("Visual rotation speed: " + root.spin-scale + "% of real CD speed (200–500 RPM)")
+                                        : "";
                                 }
                             }
                         }

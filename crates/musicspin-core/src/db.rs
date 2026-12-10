@@ -106,6 +106,16 @@ pub struct ScanReport {
     pub issues_recorded: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct ScanProgress {
+    pub folder_index: usize,
+    pub folder_count: usize,
+    pub files_scanned: usize,
+    pub tracks_added: usize,
+    pub tracks_updated: usize,
+    pub current_file: String,
+}
+
 pub struct LibraryDb {
     conn: Connection,
 }
@@ -374,7 +384,15 @@ impl LibraryDb {
     }
 
     pub fn scan_all_folders(&self) -> Result<ScanReport> {
+        self.scan_all_folders_with_progress(|_| {})
+    }
+
+    pub fn scan_all_folders_with_progress<F>(&self, mut on_progress: F) -> Result<ScanReport>
+    where
+        F: FnMut(ScanProgress),
+    {
         let folders = self.list_folders()?;
+        let folder_count = folders.len();
         self.conn.execute("DELETE FROM scan_issues", [])?;
 
         let mut report = ScanReport {
@@ -384,8 +402,9 @@ impl LibraryDb {
             tracks_removed: 0,
             issues_recorded: 0,
         };
+        let mut files_scanned = 0usize;
 
-        for folder in folders {
+        for (folder_idx, folder) in folders.into_iter().enumerate() {
             let root = Path::new(&folder.path);
             if !root.exists() {
                 self.record_scan_issue(&folder.path, "folder_missing", "folder does not exist")?;
@@ -408,6 +427,13 @@ impl LibraryDb {
                 if !AUDIO_EXTENSIONS.contains(&ext.as_str()) {
                     continue;
                 }
+                files_scanned += 1;
+                let file_name = entry
+                    .path()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
                 let path_str = normalize_path(entry.path());
                 let key = path_key(&path_str);
                 seen_keys.insert(key.clone());
@@ -415,6 +441,14 @@ impl LibraryDb {
                 let Ok(meta) = entry.metadata() else {
                     self.record_scan_issue(&path_str, "unreadable", "could not read file metadata")?;
                     report.issues_recorded += 1;
+                    on_progress(ScanProgress {
+                        folder_index: folder_idx + 1,
+                        folder_count,
+                        files_scanned,
+                        tracks_added: report.tracks_added,
+                        tracks_updated: report.tracks_updated,
+                        current_file: file_name,
+                    });
                     continue;
                 };
                 let size_bytes = meta.len() as i64;
@@ -436,6 +470,14 @@ impl LibraryDb {
 
                 let is_update = if let Some((_, old_size, old_mtime)) = &existing {
                     if *old_size == size_bytes && *old_mtime == modified_utc {
+                        on_progress(ScanProgress {
+                            folder_index: folder_idx + 1,
+                            folder_count,
+                            files_scanned,
+                            tracks_added: report.tracks_added,
+                            tracks_updated: report.tracks_updated,
+                            current_file: file_name,
+                        });
                         continue;
                     }
                     true
@@ -481,6 +523,14 @@ impl LibraryDb {
                     Err(reason) => {
                         self.record_scan_issue(&path_str, "unreadable", &reason)?;
                         report.issues_recorded += 1;
+                        on_progress(ScanProgress {
+                            folder_index: folder_idx + 1,
+                            folder_count,
+                            files_scanned,
+                            tracks_added: report.tracks_added,
+                            tracks_updated: report.tracks_updated,
+                            current_file: file_name,
+                        });
                         continue;
                     }
                 };
@@ -490,6 +540,14 @@ impl LibraryDb {
                 } else {
                     report.tracks_added += 1;
                 }
+                on_progress(ScanProgress {
+                    folder_index: folder_idx + 1,
+                    folder_count,
+                    files_scanned,
+                    tracks_added: report.tracks_added,
+                    tracks_updated: report.tracks_updated,
+                    current_file: file_name,
+                });
             }
 
             let mut stmt = self
@@ -1763,5 +1821,31 @@ mod tests {
         assert_eq!(replaced.track_count, 1);
         assert_eq!(db.list_playlist_tracks(&saved.id).unwrap().len(), 1);
         assert!(db.save_queue_as_playlist("   ", &tracks).is_err());
+    }
+
+    #[test]
+    fn scan_all_folders_with_progress_reports_every_audio_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("prog");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::tags::test_helpers::write_test_wav(&dir.join("alpha.wav"), 44_100, 16, 2, 44_100);
+        crate::tags::test_helpers::write_test_wav(&dir.join("beta.wav"), 44_100, 16, 2, 44_100);
+        std::fs::write(dir.join("notes.txt"), b"ignore me").unwrap();
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.add_folder(&dir).unwrap();
+        let mut events = Vec::new();
+        let report = db
+            .scan_all_folders_with_progress(|p| events.push(p))
+            .unwrap();
+        assert_eq!(report.tracks_added, 2);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].folder_index, 1);
+        assert_eq!(events[0].folder_count, 1);
+        assert_eq!(events[0].files_scanned, 1);
+        assert_eq!(events[1].files_scanned, 2);
+        assert_eq!(events[1].tracks_added, 2);
+        assert!(events.iter().any(|e| e.current_file == "alpha.wav"));
+        assert!(events.iter().any(|e| e.current_file == "beta.wav"));
     }
 }
