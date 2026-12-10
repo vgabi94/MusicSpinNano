@@ -551,11 +551,9 @@ export component PlayerDeck inherits Rectangle {
                     scrolled(dir) => { root.step-volume(dir); }
                     hovered(h) => {
                         root.hover-info-text = h
-                            ? (root.volume-icon-state == 0
-                                ? "Volume: Muted"
-                                : (root.volume-is-bit-perfect
-                                    ? ("Volume: " + root.volume-text + " · Bit-perfect")
-                                    : ("Volume: " + root.volume-text)))
+                            ? (root.volume-icon-state != 0 && root.volume-is-bit-perfect
+                                ? "Bit-perfect · scroll wheel to adjust"
+                                : "Scroll wheel to adjust")
                             : "";
                     }
                 }

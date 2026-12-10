@@ -180,7 +180,7 @@ export component SettingsDialog inherits Rectangle {
                             root.settings-offset-y = 0px;
                         }
                         changed has-hover => {
-                            root.hover-info-text = self.has-hover ? "Drag to move Settings (double-click to center)" : "";
+                            root.hover-info-text = self.has-hover ? "Drag to move · double-click to center" : "";
                         }
                     }
 
@@ -309,7 +309,7 @@ export component SettingsDialog inherits Rectangle {
                                             }
                                         }
                                         changed has-hover => {
-                                            root.hover-info-text = self.has-hover ? ("Disc skin: " + root.skin-selected-label) : "";
+                                            root.hover-info-text = self.has-hover ? root.skin-selected-label : "";
                                         }
                                     }
                                 }
@@ -407,8 +407,8 @@ export component SettingsDialog inherits Rectangle {
                                 hovered(h) => {
                                     root.hover-info-text = h
                                         ? (root.jewel-case-active
-                                            ? ("Spin speed: " + root.spin-speed-rpm + " RPM (Jewel case stays stationary)")
-                                            : ("Spin speed: " + root.spin-speed-rpm + " RPM (1–500 RPM, scroll wheel to fine-tune)"))
+                                            ? "Jewel case stays stationary"
+                                            : "1–500 RPM · scroll wheel to fine-tune")
                                         : "";
                                 }
                             }
@@ -672,7 +672,7 @@ export component SettingsDialog inherits Rectangle {
                                         }
                                     }
                                     changed has-hover => {
-                                        root.hover-info-text = self.has-hover ? ("Output: " + root.output-device-label) : "";
+                                        root.hover-info-text = self.has-hover ? root.output-device-label : "";
                                     }
                                 }
                             }
@@ -875,7 +875,7 @@ export component SettingsDialog inherits Rectangle {
                                 eq-dd-ta := TouchArea {
                                     clicked => { root.eq-preset-dropdown-open = !root.eq-preset-dropdown-open; }
                                     changed has-hover => {
-                                        root.hover-info-text = self.has-hover ? ("EQ Preset: " + root.eq-preset-label) : "";
+                                        root.hover-info-text = self.has-hover ? root.eq-preset-label : "";
                                     }
                                 }
                             }
@@ -899,7 +899,7 @@ export component SettingsDialog inherits Rectangle {
                                         root.reset-eq();
                                     }
                                     changed has-hover => {
-                                        root.hover-info-text = self.has-hover ? "Reset all EQ bands to 0 dB" : "";
+                                        root.hover-info-text = self.has-hover ? "Reset to 0 dB" : "";
                                     }
                                 }
                             }

@@ -561,11 +561,11 @@ export component LibraryPanel inherits Rectangle {
                                 HorizontalLayout {
                                     padding-left: 8px;
                                     padding-right: 8px;
-                                    spacing: 4px;
+                                    spacing: 0px;
                                     alignment: stretch;
 
                                     Text {
-                                        width: 18px;
+                                        width: 22px;
                                         horizontal-stretch: 0;
                                         text: track.index-label;
                                         color: track.active ? root.accent : Palette.fg-dim;
@@ -584,74 +584,58 @@ export component LibraryPanel inherits Rectangle {
                                         overflow: elide;
                                     }
 
-                                    // Heart button (zero width when hidden; sits snugly before duration/actions)
+                                    // Heart button (zero width & zero phantom spacing when hidden)
                                     VerticalLayout {
                                         alignment: center;
                                         Rectangle {
-                                            width: qrow.show-heart ? 20px : 0px;
+                                            width: qrow.show-heart ? 24px : 0px;
                                             height: 20px;
                                             clip: true;
-                                            border-radius: 5px;
-                                            background: qf-ta.has-hover ? Palette.control-active : transparent;
 
-                                            if track.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
-                                            if !track.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
-                                            qf-ta := TouchArea {
-                                                enabled: parent.width > 0px;
-                                                clicked => { root.toggle-favorite(track.track-id); }
-                                                changed has-hover => {
-                                                    root.hover-info-text = self.has-hover
-                                                        ? (track.favorite ? ("Remove \"" + track.title + "\" from favorites") : ("Add \"" + track.title + "\" to favorites"))
-                                                        : (qrow-ta.has-hover ? (track.title + " — " + track.artist) : "");
+                                            Rectangle {
+                                                x: 4px; y: 0; width: 20px; height: 20px;
+                                                border-radius: 5px;
+                                                background: qf-ta.has-hover ? Palette.control-active : transparent;
+
+                                                if track.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
+                                                if !track.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
+                                                qf-ta := TouchArea {
+                                                    enabled: qrow.show-heart;
+                                                    clicked => { root.toggle-favorite(track.track-id); }
+                                                    changed has-hover => {
+                                                        root.hover-info-text = self.has-hover
+                                                            ? (track.favorite ? ("Remove \"" + track.title + "\" from favorites") : ("Add \"" + track.title + "\" to favorites"))
+                                                            : (qrow-ta.has-hover ? (track.title + " — " + track.artist) : "");
+                                                    }
                                                 }
                                             }
                                         }
                                     }
 
-                                    // Hover-only queue reorder & remove actions (non-active, non-radio)
+                                    // Hover-only queue reorder & remove actions (non-active, non-radio; literal 0px when hidden)
                                     VerticalLayout {
                                         alignment: center;
                                         Rectangle {
-                                            width: (qrow.show-edit && track.queue-index > 0) ? 18px : 0px;
+                                            width: (qrow.show-edit && track.queue-index > 0) ? 20px : 0px;
                                             height: 20px;
                                             clip: true;
-                                            border-radius: 5px;
-                                            background: qup-ta.has-hover ? Palette.control-active : transparent;
-                                            Text {
-                                                width: parent.width; height: parent.height;
-                                                text: "↑"; color: qup-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
-                                                font-size: 10px; font-weight: 600;
-                                                horizontal-alignment: center; vertical-alignment: center;
-                                            }
-                                            qup-ta := TouchArea {
-                                                enabled: parent.width > 0px;
-                                                clicked => { root.move-queue-track(track.queue-index, track.queue-index - 1); }
-                                                changed has-hover => {
-                                                    root.hover-info-text = self.has-hover ? ("Move \"" + track.title + "\" up") : "";
-                                                }
-                                            }
-                                        }
-                                    }
 
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: (qrow.show-edit && track.queue-index + 1 < root.queue-total-rows) ? 18px : 0px;
-                                            height: 20px;
-                                            clip: true;
-                                            border-radius: 5px;
-                                            background: qdn-ta.has-hover ? Palette.control-active : transparent;
-                                            Text {
-                                                width: parent.width; height: parent.height;
-                                                text: "↓"; color: qdn-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
-                                                font-size: 10px; font-weight: 600;
-                                                horizontal-alignment: center; vertical-alignment: center;
-                                            }
-                                            qdn-ta := TouchArea {
-                                                enabled: parent.width > 0px;
-                                                clicked => { root.move-queue-track(track.queue-index, track.queue-index + 1); }
-                                                changed has-hover => {
-                                                    root.hover-info-text = self.has-hover ? ("Move \"" + track.title + "\" down") : "";
+                                            Rectangle {
+                                                x: 2px; y: 0; width: 18px; height: 20px;
+                                                border-radius: 5px;
+                                                background: qup-ta.has-hover ? Palette.control-active : transparent;
+                                                Text {
+                                                    width: parent.width; height: parent.height;
+                                                    text: "↑"; color: qup-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
+                                                    font-size: 10px; font-weight: 600;
+                                                    horizontal-alignment: center; vertical-alignment: center;
+                                                }
+                                                qup-ta := TouchArea {
+                                                    enabled: qrow.show-edit && track.queue-index > 0;
+                                                    clicked => { root.move-queue-track(track.queue-index, track.queue-index - 1); }
+                                                    changed has-hover => {
+                                                        root.hover-info-text = self.has-hover ? ("Move \"" + track.title + "\" up") : "";
+                                                    }
                                                 }
                                             }
                                         }
@@ -660,29 +644,64 @@ export component LibraryPanel inherits Rectangle {
                                     VerticalLayout {
                                         alignment: center;
                                         Rectangle {
-                                            width: qrow.show-edit ? 20px : 0px;
+                                            width: (qrow.show-edit && track.queue-index + 1 < root.queue-total-rows) ? 20px : 0px;
                                             height: 20px;
                                             clip: true;
-                                            border-radius: 5px;
-                                            background: qrm-ta.has-hover ? Palette.control-active : transparent;
-                                            IconClose { x: 4px; y: 4px; tint: qrm-ta.has-hover ? Palette.fg-primary : Palette.fg-muted; }
-                                            qrm-ta := TouchArea {
-                                                enabled: parent.width > 0px;
-                                                clicked => { root.remove-queue-track(track.queue-index); }
-                                                changed has-hover => {
-                                                    root.hover-info-text = self.has-hover ? ("Remove \"" + track.title + "\" from queue") : "";
+
+                                            Rectangle {
+                                                x: 2px; y: 0; width: 18px; height: 20px;
+                                                border-radius: 5px;
+                                                background: qdn-ta.has-hover ? Palette.control-active : transparent;
+                                                Text {
+                                                    width: parent.width; height: parent.height;
+                                                    text: "↓"; color: qdn-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
+                                                    font-size: 10px; font-weight: 600;
+                                                    horizontal-alignment: center; vertical-alignment: center;
+                                                }
+                                                qdn-ta := TouchArea {
+                                                    enabled: qrow.show-edit && track.queue-index + 1 < root.queue-total-rows;
+                                                    clicked => { root.move-queue-track(track.queue-index, track.queue-index + 1); }
+                                                    changed has-hover => {
+                                                        root.hover-info-text = self.has-hover ? ("Move \"" + track.title + "\" down") : "";
+                                                    }
                                                 }
                                             }
                                         }
                                     }
 
-                                    if !qrow.show-edit : Text {
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: qrow.show-edit ? 22px : 0px;
+                                            height: 20px;
+                                            clip: true;
+
+                                            Rectangle {
+                                                x: 2px; y: 0; width: 20px; height: 20px;
+                                                border-radius: 5px;
+                                                background: qrm-ta.has-hover ? Palette.control-active : transparent;
+                                                IconClose { x: 4px; y: 4px; tint: qrm-ta.has-hover ? Palette.fg-primary : Palette.fg-muted; }
+                                                qrm-ta := TouchArea {
+                                                    enabled: qrow.show-edit;
+                                                    clicked => { root.remove-queue-track(track.queue-index); }
+                                                    changed has-hover => {
+                                                        root.hover-info-text = self.has-hover ? ("Remove \"" + track.title + "\" from queue") : "";
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if !qrow.show-edit : HorizontalLayout {
                                         horizontal-stretch: 0;
-                                        text: track.duration;
-                                        color: track.active ? Palette.fg-muted : Palette.fg-dim;
-                                        font-size: 10px;
-                                        vertical-alignment: center;
-                                        horizontal-alignment: right;
+                                        padding-left: 4px;
+                                        Text {
+                                            text: track.duration;
+                                            color: track.active ? Palette.fg-muted : Palette.fg-dim;
+                                            font-size: 10px;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: right;
+                                        }
                                     }
                                 }
                             }
@@ -843,10 +862,10 @@ export component LibraryPanel inherits Rectangle {
                                 HorizontalLayout {
                                     padding-left: 8px;
                                     padding-right: 8px;
-                                    spacing: 4px;
+                                    spacing: 0px;
 
                                     Text {
-                                        width: 18px;
+                                        width: 22px;
                                         horizontal-stretch: 0;
                                         text: (idx + 1) + "";
                                         color: s.active ? root.accent : Palette.fg-dim;
@@ -866,15 +885,18 @@ export component LibraryPanel inherits Rectangle {
                                     VerticalLayout {
                                         alignment: center;
                                         Rectangle {
-                                            width: adrow.row-hovered ? 20px : 0px;
+                                            width: adrow.row-hovered ? 24px : 0px;
                                             height: 20px;
                                             clip: true;
-                                            border-radius: 5px;
-                                            background: ada-ta.has-hover ? Palette.control-active : Palette.control-hover;
-                                            IconPlus { x: 4px; y: 4px; tint: Palette.icon-default; }
-                                            ada-ta := TouchArea {
-                                                enabled: parent.width > 0px;
-                                                clicked => { root.add-song-to-queue(s.track-id); }
+                                            Rectangle {
+                                                x: 4px; y: 0; width: 20px; height: 20px;
+                                                border-radius: 5px;
+                                                background: ada-ta.has-hover ? Palette.control-active : Palette.control-hover;
+                                                IconPlus { x: 4px; y: 4px; tint: Palette.icon-default; }
+                                                ada-ta := TouchArea {
+                                                    enabled: adrow.row-hovered;
+                                                    clicked => { root.add-song-to-queue(s.track-id); }
+                                                }
                                             }
                                         }
                                     }
@@ -882,27 +904,33 @@ export component LibraryPanel inherits Rectangle {
                                     VerticalLayout {
                                         alignment: center;
                                         Rectangle {
-                                            width: adrow.show-heart ? 20px : 0px;
+                                            width: adrow.show-heart ? 23px : 0px;
                                             height: 20px;
                                             clip: true;
-                                            border-radius: 5px;
-                                            background: adf-ta.has-hover ? Palette.control-active : transparent;
-                                            if s.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
-                                            if !s.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
-                                            adf-ta := TouchArea {
-                                                enabled: parent.width > 0px;
-                                                clicked => { root.toggle-favorite(s.track-id); }
+                                            Rectangle {
+                                                x: 3px; y: 0; width: 20px; height: 20px;
+                                                border-radius: 5px;
+                                                background: adf-ta.has-hover ? Palette.control-active : transparent;
+                                                if s.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
+                                                if !s.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
+                                                adf-ta := TouchArea {
+                                                    enabled: adrow.show-heart;
+                                                    clicked => { root.toggle-favorite(s.track-id); }
+                                                }
                                             }
                                         }
                                     }
 
-                                    Text {
+                                    HorizontalLayout {
                                         horizontal-stretch: 0;
-                                        text: s.duration;
-                                        color: Palette.fg-dim;
-                                        font-size: 9.5px;
-                                        vertical-alignment: center;
-                                        horizontal-alignment: right;
+                                        padding-left: 4px;
+                                        Text {
+                                            text: s.duration;
+                                            color: Palette.fg-dim;
+                                            font-size: 9.5px;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: right;
+                                        }
                                     }
                                 }
                             }
@@ -1120,7 +1148,7 @@ export component LibraryPanel inherits Rectangle {
                             if !s.is-header : HorizontalLayout {
                                 padding-left: 10px;
                                 padding-right: 8px;
-                                spacing: 4px;
+                                spacing: 0px;
 
                                 VerticalLayout {
                                     horizontal-stretch: 1;
@@ -1133,20 +1161,23 @@ export component LibraryPanel inherits Rectangle {
                                 VerticalLayout {
                                     alignment: center;
                                     Rectangle {
-                                        width: srow.row-hovered ? 20px : 0px;
+                                        width: srow.row-hovered ? 24px : 0px;
                                         height: 20px;
                                         clip: true;
-                                        border-radius: 5px;
-                                        background: srow.add-hovered ? Palette.control-active : Palette.control-hover;
-                                        IconPlus { x: 4px; y: 4px; tint: srow.add-hovered ? Palette.fg-primary : Palette.icon-default; }
-                                        TouchArea {
-                                            enabled: !s.is-header && parent.width > 0px;
-                                            clicked => { root.add-song-to-queue(s.track-id); }
-                                            changed has-hover => {
-                                                srow.add-hovered = self.has-hover;
-                                                root.hover-info-text = self.has-hover
-                                                    ? ("Add \"" + s.title + "\" to queue")
-                                                    : (s-ta.has-hover ? (s.title + " — " + s.subtitle) : "");
+                                        Rectangle {
+                                            x: 4px; y: 0; width: 20px; height: 20px;
+                                            border-radius: 5px;
+                                            background: srow.add-hovered ? Palette.control-active : Palette.control-hover;
+                                            IconPlus { x: 4px; y: 4px; tint: srow.add-hovered ? Palette.fg-primary : Palette.icon-default; }
+                                            TouchArea {
+                                                enabled: !s.is-header && srow.row-hovered;
+                                                clicked => { root.add-song-to-queue(s.track-id); }
+                                                changed has-hover => {
+                                                    srow.add-hovered = self.has-hover;
+                                                    root.hover-info-text = self.has-hover
+                                                        ? ("Add \"" + s.title + "\" to queue")
+                                                        : (s-ta.has-hover ? (s.title + " — " + s.subtitle) : "");
+                                                }
                                             }
                                         }
                                     }
@@ -1155,33 +1186,39 @@ export component LibraryPanel inherits Rectangle {
                                 VerticalLayout {
                                     alignment: center;
                                     Rectangle {
-                                        width: srow.show-heart ? 20px : 0px;
+                                        width: srow.show-heart ? 23px : 0px;
                                         height: 20px;
                                         clip: true;
-                                        border-radius: 5px;
-                                        background: srow.heart-hovered ? Palette.control-active : transparent;
-                                        if s.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
-                                        if !s.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
-                                        TouchArea {
-                                            enabled: !s.is-header && parent.width > 0px;
-                                            clicked => { root.toggle-favorite(s.track-id); }
-                                            changed has-hover => {
-                                                srow.heart-hovered = self.has-hover;
-                                                root.hover-info-text = self.has-hover
-                                                    ? (s.favorite ? ("Remove \"" + s.title + "\" from favorites") : ("Add \"" + s.title + "\" to favorites"))
-                                                    : (s-ta.has-hover ? (s.title + " — " + s.subtitle) : "");
+                                        Rectangle {
+                                            x: 3px; y: 0; width: 20px; height: 20px;
+                                            border-radius: 5px;
+                                            background: srow.heart-hovered ? Palette.control-active : transparent;
+                                            if s.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
+                                            if !s.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
+                                            TouchArea {
+                                                enabled: !s.is-header && srow.show-heart;
+                                                clicked => { root.toggle-favorite(s.track-id); }
+                                                changed has-hover => {
+                                                    srow.heart-hovered = self.has-hover;
+                                                    root.hover-info-text = self.has-hover
+                                                        ? (s.favorite ? ("Remove \"" + s.title + "\" from favorites") : ("Add \"" + s.title + "\" to favorites"))
+                                                        : (s-ta.has-hover ? (s.title + " — " + s.subtitle) : "");
+                                                }
                                             }
                                         }
                                     }
                                 }
 
-                                Text {
+                                HorizontalLayout {
                                     horizontal-stretch: 0;
-                                    text: s.duration;
-                                    color: Palette.fg-dim;
-                                    font-size: 9.5px;
-                                    vertical-alignment: center;
-                                    horizontal-alignment: right;
+                                    padding-left: 4px;
+                                    Text {
+                                        text: s.duration;
+                                        color: Palette.fg-dim;
+                                        font-size: 9.5px;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                    }
                                 }
                             }
                         }
@@ -1437,7 +1474,7 @@ export component LibraryPanel inherits Rectangle {
                             if !f.is-header : HorizontalLayout {
                                 padding-left: 10px;
                                 padding-right: 8px;
-                                spacing: 4px;
+                                spacing: 0px;
 
                                 VerticalLayout {
                                     horizontal-stretch: 1;
@@ -1450,20 +1487,23 @@ export component LibraryPanel inherits Rectangle {
                                 VerticalLayout {
                                     alignment: center;
                                     Rectangle {
-                                        width: frow.row-hovered ? 20px : 0px;
+                                        width: frow.row-hovered ? 24px : 0px;
                                         height: 20px;
                                         clip: true;
-                                        border-radius: 5px;
-                                        background: frow.add-hovered ? Palette.control-active : Palette.control-hover;
-                                        IconPlus { x: 4px; y: 4px; tint: frow.add-hovered ? Palette.fg-primary : Palette.icon-default; }
-                                        TouchArea {
-                                            enabled: !f.is-header && parent.width > 0px;
-                                            clicked => { root.add-song-to-queue(f.track-id); }
-                                            changed has-hover => {
-                                                frow.add-hovered = self.has-hover;
-                                                root.hover-info-text = self.has-hover
-                                                    ? ("Add \"" + f.title + "\" to queue")
-                                                    : (f-ta.has-hover ? (f.title + " — " + f.subtitle) : "");
+                                        Rectangle {
+                                            x: 4px; y: 0; width: 20px; height: 20px;
+                                            border-radius: 5px;
+                                            background: frow.add-hovered ? Palette.control-active : Palette.control-hover;
+                                            IconPlus { x: 4px; y: 4px; tint: frow.add-hovered ? Palette.fg-primary : Palette.icon-default; }
+                                            TouchArea {
+                                                enabled: !f.is-header && frow.row-hovered;
+                                                clicked => { root.add-song-to-queue(f.track-id); }
+                                                changed has-hover => {
+                                                    frow.add-hovered = self.has-hover;
+                                                    root.hover-info-text = self.has-hover
+                                                        ? ("Add \"" + f.title + "\" to queue")
+                                                        : (f-ta.has-hover ? (f.title + " — " + f.subtitle) : "");
+                                                }
                                             }
                                         }
                                     }
@@ -1472,31 +1512,37 @@ export component LibraryPanel inherits Rectangle {
                                 VerticalLayout {
                                     alignment: center;
                                     Rectangle {
-                                        width: 20px;
+                                        width: 23px;
                                         height: 20px;
-                                        border-radius: 5px;
-                                        background: frow.heart-hovered ? Palette.control-active : transparent;
-                                        IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
-                                        TouchArea {
-                                            enabled: !f.is-header;
-                                            clicked => { root.toggle-favorite(f.track-id); }
-                                            changed has-hover => {
-                                                frow.heart-hovered = self.has-hover;
-                                                root.hover-info-text = self.has-hover
-                                                    ? ("Remove \"" + f.title + "\" from favorites")
-                                                    : (f-ta.has-hover ? (f.title + " — " + f.subtitle) : "");
+                                        Rectangle {
+                                            x: 3px; y: 0; width: 20px; height: 20px;
+                                            border-radius: 5px;
+                                            background: frow.heart-hovered ? Palette.control-active : transparent;
+                                            IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
+                                            TouchArea {
+                                                enabled: !f.is-header;
+                                                clicked => { root.toggle-favorite(f.track-id); }
+                                                changed has-hover => {
+                                                    frow.heart-hovered = self.has-hover;
+                                                    root.hover-info-text = self.has-hover
+                                                        ? ("Remove \"" + f.title + "\" from favorites")
+                                                        : (f-ta.has-hover ? (f.title + " — " + f.subtitle) : "");
+                                                }
                                             }
                                         }
                                     }
                                 }
 
-                                Text {
+                                HorizontalLayout {
                                     horizontal-stretch: 0;
-                                    text: f.duration;
-                                    color: Palette.fg-dim;
-                                    font-size: 9.5px;
-                                    vertical-alignment: center;
-                                    horizontal-alignment: right;
+                                    padding-left: 4px;
+                                    Text {
+                                        text: f.duration;
+                                        color: Palette.fg-dim;
+                                        font-size: 9.5px;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                    }
                                 }
                             }
                         }
