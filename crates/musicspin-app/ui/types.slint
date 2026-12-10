@@ -1,0 +1,77 @@
+export struct QueueTrackItem {
+    row-index: int,
+    track-id: string,
+    index-label: string,
+    title: string,
+    artist: string,
+    duration: string,
+    active: bool,
+    dimmed: bool,
+    favorite: bool,
+    queue-index: int,
+}
+
+export struct AlbumListItem {
+    row-index: int,
+    album-id: string,
+    title: string,
+    subtitle: string,
+    has-cover: bool,
+    cover: image,
+    is-header: bool,
+}
+
+export struct SongListItem {
+    row-index: int,
+    track-id: string,
+    title: string,
+    subtitle: string,
+    duration: string,
+    favorite: bool,
+    active: bool,
+    is-header: bool,
+}
+
+export struct PlaylistListItem {
+    playlist-id: string,
+    name: string,
+    subtitle: string,
+}
+
+export struct FolderListItem {
+    folder-id: string,
+    path: string,
+    track-count: int,
+}
+
+export struct SavedStationItem {
+    name: string,
+    description: string,
+}
+
+export struct OutputDeviceItem {
+    label: string,
+    selected: bool,
+}
+
+export struct EqPresetItem {
+    id: string,
+    label: string,
+    selected: bool,
+}
+
+export struct EqBandItem {
+    label: string,
+    gain-db: float,
+}
+
+export struct NoticeItem {
+    name: string,
+    license: string,
+}
+
+export struct SkinOptionItem {
+    id: string,
+    label: string,
+    selected: bool,
+}

@@ -4,6 +4,20 @@ import "../../../assets/fonts/Inter-SemiBold.ttf";
 import "../../../assets/fonts/Inter-Bold.ttf";
 import { Palette } from "theme.slint";
 import {
+    QueueTrackItem, AlbumListItem, SongListItem, PlaylistListItem,
+    FolderListItem, SavedStationItem, OutputDeviceItem, EqPresetItem,
+    EqBandItem, NoticeItem, SkinOptionItem
+} from "types.slint";
+export {
+    QueueTrackItem, AlbumListItem, SongListItem, PlaylistListItem,
+    FolderListItem, SavedStationItem, OutputDeviceItem, EqPresetItem,
+    EqBandItem, NoticeItem, SkinOptionItem
+}
+import {
+    Hairline, ToggleSwitch, IconButton, FilterChip, ListScrollBar,
+    SettingRow, HorizontalSlider
+} from "components.slint";
+import {
     IconHamburger, IconSettings, IconQueue, IconPlaylist, IconAlbum, IconRadio,
     IconPlay, IconPause, IconPrev, IconNext, IconShuffle, IconRepeat, IconRepeatOne,
     IconVolume, IconVolumeLow, IconVolumeMuted,
@@ -11,209 +25,6 @@ import {
     IconClose, IconMin, IconSearch, IconAllSongs, IconTrash, IconPlus, IconQueueList,
     IconSavePlaylist, IconFilter, IconChevronDown, IconChevronLeft, IconInfo
 } from "icons.slint";
-
-export struct QueueTrackItem {
-    row-index: int,
-    track-id: string,
-    index-label: string,
-    title: string,
-    artist: string,
-    duration: string,
-    active: bool,
-    dimmed: bool,
-    favorite: bool,
-    queue-index: int,
-}
-
-export struct AlbumListItem {
-    row-index: int,
-    album-id: string,
-    title: string,
-    subtitle: string,
-    has-cover: bool,
-    cover: image,
-    is-header: bool,
-}
-
-export struct SongListItem {
-    row-index: int,
-    track-id: string,
-    title: string,
-    subtitle: string,
-    duration: string,
-    favorite: bool,
-    active: bool,
-    is-header: bool,
-}
-
-export struct PlaylistListItem {
-    playlist-id: string,
-    name: string,
-    subtitle: string,
-}
-
-export struct FolderListItem {
-    folder-id: string,
-    path: string,
-    track-count: int,
-}
-
-export struct SavedStationItem {
-    name: string,
-    description: string,
-}
-
-export struct OutputDeviceItem {
-    label: string,
-    selected: bool,
-}
-
-export struct EqPresetItem {
-    id: string,
-    label: string,
-    selected: bool,
-}
-
-export struct EqBandItem {
-    label: string,
-    gain-db: float,
-}
-
-export struct NoticeItem {
-    name: string,
-    license: string,
-}
-
-export struct SkinOptionItem {
-    id: string,
-    label: string,
-    selected: bool,
-}
-
-component ToggleSwitch inherits Rectangle {
-    in-out property <bool> checked: false;
-    in property <color> accent: #e86a3c;
-    callback toggled(bool);
-
-    width: 36px;
-    height: 20px;
-    border-radius: 10px;
-    background: root.checked ? root.accent : Palette.toggle-off;
-
-    Rectangle {
-        x: root.checked ? 18px : 2px;
-        y: 2px;
-        width: 16px;
-        height: 16px;
-        border-radius: 8px;
-        background: root.checked ? #eef0f4 : #8d94a1;
-    }
-
-    TouchArea {
-        clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
-        }
-    }
-}
-
-component IconButton inherits Rectangle {
-    in property <bool> active: false;
-    in property <color> active-bg: Palette.control-active;
-    callback clicked;
-    callback hovered(bool);
-
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    background: root.active ? root.active-bg : (ta.has-hover ? Palette.control-hover : transparent);
-
-    ta := TouchArea {
-        clicked => { root.clicked(); }
-        changed has-hover => { root.hovered(self.has-hover); }
-    }
-
-    @children
-}
-
-component FilterChip inherits Rectangle {
-    in property <string> label;
-    in property <bool> active: false;
-    in property <color> accent: #e86a3c;
-    callback clicked;
-
-    height: 20px;
-    border-radius: 5px;
-    background: root.active ? root.accent.transparentize(0.80) : (fc-ta.has-hover ? Palette.control-hover : Palette.control-well);
-    border-width: 1px;
-    border-color: root.active ? root.accent.transparentize(0.45) : Palette.hairline;
-
-    Text {
-        text: root.label;
-        color: root.active ? root.accent : Palette.fg-secondary;
-        font-size: 9.5px;
-        font-weight: root.active ? 600 : 400;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        width: 100%;
-        height: 100%;
-    }
-
-    fc-ta := TouchArea {
-        clicked => { root.clicked(); }
-    }
-}
-
-component ListScrollBar inherits Rectangle {
-    in-out property <length> scroll-y: 0px;
-    in property <length> content-height: 0px;
-    in property <length> view-height: 244px;
-
-    property <length> max-scroll: max(0px, root.content-height - root.view-height);
-    property <length> thumb-h: root.max-scroll > 0px
-        ? max(24px, root.view-height * (root.view-height / root.content-height))
-        : root.view-height;
-    property <length> thumb-y: root.max-scroll > 0px
-        ? clamp((-root.scroll-y / root.max-scroll) * (root.view-height - root.thumb-h), 0px, root.view-height - root.thumb-h)
-        : 0px;
-
-    width: 6px;
-    height: root.view-height;
-    visible: root.max-scroll > 0px;
-
-    Rectangle {
-        x: 1px;
-        y: 0;
-        width: 4px;
-        height: parent.height;
-        border-radius: 2px;
-        background: Palette.scrollbar-track;
-    }
-
-    Rectangle {
-        x: 1px;
-        y: root.thumb-y;
-        width: 4px;
-        height: root.thumb-h;
-        border-radius: 2px;
-        background: sb-ta.has-hover || sb-ta.pressed ? Palette.fg-muted : Palette.scrollbar-thumb;
-    }
-
-    sb-ta := TouchArea {
-        width: 100%;
-        height: 100%;
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && root.max-scroll > 0px) {
-                root.scroll-y = -clamp((self.mouse-y - root.thumb-h / 2) / max(1px, root.view-height - root.thumb-h), 0.0, 1.0) * root.max-scroll;
-            }
-        }
-        moved => {
-            if (self.pressed && root.max-scroll > 0px) {
-                root.scroll-y = -clamp((self.mouse-y - root.thumb-h / 2) / max(1px, root.view-height - root.thumb-h), 0.0, 1.0) * root.max-scroll;
-            }
-        }
-    }
-}
 
 export component MainWindow inherits Window {
     title: "MusicSpinNano";

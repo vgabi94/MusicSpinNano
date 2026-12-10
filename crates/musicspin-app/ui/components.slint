@@ -1,0 +1,239 @@
+import { Palette } from "theme.slint";
+
+export component Hairline inherits Rectangle {
+    height: 1px;
+    background: Palette.hairline;
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <color> accent: #e86a3c;
+    callback toggled(bool);
+
+    width: 36px;
+    height: 20px;
+    horizontal-stretch: 0;
+    border-radius: 10px;
+    background: root.checked ? root.accent : Palette.toggle-off;
+
+    Rectangle {
+        x: root.checked ? 18px : 2px;
+        y: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.checked ? #eef0f4 : #8d94a1;
+    }
+
+    TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <bool> active: false;
+    in property <color> active-bg: Palette.control-active;
+    callback clicked;
+    callback hovered(bool);
+
+    width: 26px;
+    height: 26px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    background: root.active ? root.active-bg : (ta.has-hover ? Palette.control-hover : transparent);
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        changed has-hover => { root.hovered(self.has-hover); }
+    }
+
+    @children
+}
+
+export component FilterChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> accent: #e86a3c;
+    callback clicked;
+
+    height: 20px;
+    border-radius: 5px;
+    background: root.active ? root.accent.transparentize(0.80) : (fc-ta.has-hover ? Palette.control-hover : Palette.control-well);
+    border-width: 1px;
+    border-color: root.active ? root.accent.transparentize(0.45) : Palette.hairline;
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        Text {
+            text: root.label;
+            color: root.active ? root.accent : Palette.fg-secondary;
+            font-size: 9.5px;
+            font-weight: root.active ? 600 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    fc-ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ListScrollBar inherits Rectangle {
+    in-out property <length> scroll-y: 0px;
+    in property <length> content-height: 0px;
+    in property <length> view-height: 244px;
+
+    property <length> effective-view-h: root.height > 0px ? root.height : root.view-height;
+    property <length> max-scroll: max(0px, root.content-height - self.effective-view-h);
+    property <length> thumb-h: root.max-scroll > 0px
+        ? max(24px, self.effective-view-h * (self.effective-view-h / root.content-height))
+        : self.effective-view-h;
+    property <length> thumb-y: root.max-scroll > 0px
+        ? clamp((-root.scroll-y / root.max-scroll) * (self.effective-view-h - root.thumb-h), 0px, self.effective-view-h - root.thumb-h)
+        : 0px;
+
+    width: 6px;
+    horizontal-stretch: 0;
+    visible: root.max-scroll > 0px;
+
+    Rectangle {
+        x: 1px;
+        y: 0;
+        width: 4px;
+        height: parent.height;
+        border-radius: 2px;
+        background: Palette.scrollbar-track;
+    }
+
+    Rectangle {
+        x: 1px;
+        y: root.thumb-y;
+        width: 4px;
+        height: root.thumb-h;
+        border-radius: 2px;
+        background: sb-ta.has-hover || sb-ta.pressed ? Palette.fg-muted : Palette.scrollbar-thumb;
+    }
+
+    sb-ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && root.max-scroll > 0px) {
+                root.scroll-y = -clamp((self.mouse-y - root.thumb-h / 2) / max(1px, root.effective-view-h - root.thumb-h), 0.0, 1.0) * root.max-scroll;
+            }
+        }
+        moved => {
+            if (self.pressed && root.max-scroll > 0px) {
+                root.scroll-y = -clamp((self.mouse-y - root.thumb-h / 2) / max(1px, root.effective-view-h - root.thumb-h), 0.0, 1.0) * root.max-scroll;
+            }
+        }
+    }
+}
+
+export component SettingRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> show-divider: true;
+    in property <float> label-opacity: 1.0;
+
+    VerticalLayout {
+        spacing: 0px;
+        HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 8px;
+            alignment: stretch;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.label;
+                color: Palette.fg-secondary;
+                font-size: 12px;
+                vertical-alignment: center;
+                opacity: root.label-opacity;
+                overflow: elide;
+            }
+
+            @children
+        }
+        if root.show-divider : Hairline {}
+    }
+}
+
+export component HorizontalSlider inherits Rectangle {
+    in property <float> value: 0.0; // normalized 0.0..=1.0
+    in property <color> fill-color: #e86a3c;
+    in property <length> thumb-size: 8px;
+    in property <bool> enabled: true;
+    callback value-changed(float);
+    callback value-committed(float);
+    callback scrolled(float); // +1 up, -1 down
+    callback hovered(bool);
+
+    height: 18px;
+    horizontal-stretch: 1;
+
+    property <float> clamped: clamp(root.value, 0.0, 1.0);
+
+    Rectangle {
+        x: 0;
+        y: (parent.height - 3px) / 2;
+        width: parent.width;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Palette.slider-track;
+    }
+    Rectangle {
+        x: 0;
+        y: (parent.height - 3px) / 2;
+        width: parent.width * root.clamped;
+        height: 3px;
+        border-radius: 1.5px;
+        background: root.fill-color;
+    }
+    Rectangle {
+        x: clamp(parent.width * root.clamped - root.thumb-size / 2, 0px, max(0px, parent.width - root.thumb-size));
+        y: (parent.height - root.thumb-size) / 2;
+        width: root.thumb-size;
+        height: root.thumb-size;
+        border-radius: root.thumb-size / 2;
+        background: Palette.fg-primary;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {
+            if (!root.enabled) { return; }
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.value-changed(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0));
+            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                root.value-committed(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0));
+            }
+        }
+        moved => {
+            if (root.enabled && self.pressed) {
+                root.value-changed(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0));
+            }
+        }
+        scroll-event(ev) => {
+            if (!root.enabled) { return reject; }
+            if (ev.delta-y > 0px) {
+                root.scrolled(1.0);
+                return accept;
+            } else if (ev.delta-y < 0px) {
+                root.scrolled(-1.0);
+                return accept;
+            }
+            return reject;
+        }
+        changed has-hover => {
+            root.hovered(self.has-hover);
+        }
+    }
+}
