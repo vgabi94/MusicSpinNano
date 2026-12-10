@@ -1,0 +1,1514 @@
+import { Palette } from "theme.slint";
+import {
+    QueueTrackItem, AlbumListItem, SongListItem, PlaylistListItem, SavedStationItem
+} from "types.slint";
+import { Hairline, IconButton, ListScrollBar } from "components.slint";
+import {
+    IconQueueList, IconAlbum, IconAllSongs, IconPlaylist, IconHeart, IconHeartFilled,
+    IconRadio, IconSavePlaylist, IconTrash, IconPlus, IconClose
+} from "icons.slint";
+
+export component LibraryPanel inherits Rectangle {
+    in property <color> accent: #e86a3c;
+    in property <int> view-mode: 0;
+    in property <bool> radio-on-air: false;
+    in property <string> panel-header-title: "Queue";
+    in property <string> view-count-text: "";
+    in property <string> search-query: "";
+    in property <int> filter-mode: 0;
+
+    in property <[QueueTrackItem]> queue-tracks: [];
+    in property <int> queue-total-rows: 0;
+    in-out property <length> queue-scroll-y: 0px;
+    in-out property <bool> save-playlist-open: false;
+    in-out property <string> save-playlist-name: "";
+
+    in property <string> radio-pool-text: "";
+    in-out property <bool> radio-hires-only: false;
+    in-out property <bool> radio-favorites-only: false;
+    in-out property <string> radio-filter-query: "";
+    in property <[SavedStationItem]> saved-stations: [];
+
+    in property <[AlbumListItem]> albums-list: [];
+    in property <int> albums-total-rows: 0;
+    in-out property <length> albums-scroll-y: 0px;
+    in property <string> selected-album-id: "";
+    in property <string> selected-album-title: "";
+    in property <string> selected-album-artist: "";
+    in property <[SongListItem]> album-detail-tracks: [];
+
+    in property <[SongListItem]> songs-list: [];
+    in property <int> songs-total-rows: 0;
+    in-out property <length> songs-scroll-y: 0px;
+
+    in property <[PlaylistListItem]> playlists-list: [];
+
+    in property <[SongListItem]> favorites-list: [];
+    in property <int> favorites-total-rows: 0;
+    in-out property <length> favorites-scroll-y: 0px;
+
+    in-out property <string> hover-info-text: "";
+
+    callback select-view-mode(int);
+    callback select-queue-track(int);
+    callback remove-queue-track(int);
+    callback move-queue-track(int, int);
+    callback clear-queue();
+    callback save-queue-as-playlist(string);
+    callback end-radio();
+    callback start-custom-radio();
+    callback save-custom-station();
+    callback start-saved-station(string);
+    callback delete-saved-station(string);
+    callback open-album(string);
+    callback close-album();
+    callback play-album(string);
+    callback add-album-to-queue(string);
+    callback play-song(string);
+    callback add-song-to-queue(string);
+    callback play-playlist(string);
+    callback add-playlist-to-queue(string);
+    callback delete-playlist(string);
+    callback import-playlist();
+    callback export-playlist(string);
+    callback toggle-favorite(string);
+    callback viewport-scrolled(int, float);
+    callback focus-main();
+
+    horizontal-stretch: 1;
+    background: Palette.panel-bg;
+
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        // Vertical divider separating deck and library panel
+        Rectangle {
+            width: 1px;
+            horizontal-stretch: 0;
+            background: Palette.hairline;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 0px;
+
+            // ── PANEL HEADER (36px): Title + actions left, 6 section tabs right ──
+            Rectangle {
+                height: 36px;
+                vertical-stretch: 0;
+
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 4px;
+                        alignment: stretch;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 6px;
+                            alignment: start;
+
+                            Text {
+                                text: root.panel-header-title;
+                                color: (root.view-mode == 5 && root.radio-on-air) ? root.accent : Palette.fg-secondary;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            if root.view-mode != 0 && root.view-count-text != "" : Text {
+                                text: root.view-count-text;
+                                color: (root.search-query != "" || root.filter-mode != 0) ? root.accent : Palette.fg-dim;
+                                font-size: 9.5px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+
+                            if root.view-mode == 0 && root.queue-total-rows > 0 : VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 21px; height: 21px;
+                                    border-radius: 5px;
+                                    background: root.save-playlist-open ? Palette.control-active : (save-pl-ta.has-hover ? Palette.control-hover : transparent);
+                                    IconSavePlaylist { x: 4.5px; y: 4.5px; tint: root.save-playlist-open ? root.accent : Palette.icon-default; }
+                                    save-pl-ta := TouchArea {
+                                        clicked => {
+                                            root.save-playlist-open = !root.save-playlist-open;
+                                            if (root.save-playlist-open) {
+                                                root.save-playlist-name = "";
+                                            }
+                                        }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover ? "Save queue as playlist" : "";
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.view-mode == 0 && root.queue-total-rows > 0 : VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 21px; height: 21px;
+                                    border-radius: 5px;
+                                    background: clr-ta.has-hover ? Palette.control-hover : transparent;
+                                    IconTrash { x: 4.5px; y: 4.5px; tint: clr-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                                    clr-ta := TouchArea {
+                                        clicked => {
+                                            root.save-playlist-open = false;
+                                            root.clear-queue();
+                                        }
+                                        changed has-hover => {
+                                            root.hover-info-text = self.has-hover ? "Clear queue" : "";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 6 compact section tabs: Queue | Albums | All songs | Playlists | Favorites | Radio
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 2px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    width: 21px; height: 21px;
+                                    active: root.view-mode == 0;
+                                    clicked => { root.select-view-mode(0); }
+                                    hovered(h) => { root.hover-info-text = h ? "Queue" : ""; }
+                                    IconQueueList { x: 3.5px; y: 3.5px; tint: root.view-mode == 0 ? Palette.fg-primary : Palette.icon-default; }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    width: 21px; height: 21px;
+                                    active: root.view-mode == 1;
+                                    clicked => { root.select-view-mode(1); }
+                                    hovered(h) => { root.hover-info-text = h ? "Albums" : ""; }
+                                    IconAlbum { x: 3px; y: 3px; tint: root.view-mode == 1 ? Palette.fg-primary : Palette.icon-default; }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    width: 21px; height: 21px;
+                                    active: root.view-mode == 2;
+                                    clicked => { root.select-view-mode(2); }
+                                    hovered(h) => { root.hover-info-text = h ? "All songs" : ""; }
+                                    IconAllSongs { x: 3.5px; y: 3.5px; tint: root.view-mode == 2 ? Palette.fg-primary : Palette.icon-default; }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    width: 21px; height: 21px;
+                                    active: root.view-mode == 3;
+                                    clicked => { root.select-view-mode(3); }
+                                    hovered(h) => { root.hover-info-text = h ? "Playlists" : ""; }
+                                    IconPlaylist { x: 3px; y: 3px; tint: root.view-mode == 3 ? Palette.fg-primary : Palette.icon-default; }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    width: 21px; height: 21px;
+                                    active: root.view-mode == 4;
+                                    clicked => { root.select-view-mode(4); }
+                                    hovered(h) => { root.hover-info-text = h ? "Favorites" : ""; }
+                                    IconHeart { x: 3px; y: 3px; tint: root.view-mode == 4 ? Palette.fg-primary : Palette.icon-default; }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    width: 21px; height: 21px;
+                                    active: root.radio-on-air || root.view-mode == 5;
+                                    active-bg: Palette.radio-active-bg;
+                                    clicked => { root.select-view-mode(5); }
+                                    hovered(h) => { root.hover-info-text = h ? "Offline Radio" : ""; }
+                                    IconRadio {
+                                        x: 3px; y: 3px;
+                                        tint: (root.radio-on-air || root.view-mode == 5) ? Palette.radio-active-fg : Palette.icon-default;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Hairline {}
+                }
+            }
+
+            // ── VIEW 0: QUEUE & VIEW 5: RADIO ──
+            if root.view-mode == 0 || root.view-mode == 5 : VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 0px;
+
+                // Inline Save Queue as Playlist bar
+                if root.view-mode == 0 && root.save-playlist-open : HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 12px;
+                    padding-top: 6px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 28px;
+                        border-radius: 7px;
+                        background: Palette.search-bg;
+                        border-width: 1px;
+                        border-color: root.accent.transparentize(0.45);
+
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 4px;
+                            spacing: 4px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                if root.save-playlist-name == "" : Text {
+                                    width: 100%; height: 100%;
+                                    text: "Playlist name…";
+                                    color: Palette.fg-dim;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                                TextInput {
+                                    width: 100%; height: 100%;
+                                    text <=> root.save-playlist-name;
+                                    color: Palette.fg-primary;
+                                    font-size: 11px;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                    selection-background-color: root.accent.transparentize(0.6);
+                                    accepted => {
+                                        if (root.save-playlist-name != "") {
+                                            root.save-queue-as-playlist(root.save-playlist-name);
+                                            root.save-playlist-name = "";
+                                            root.save-playlist-open = false;
+                                            root.focus-main();
+                                        }
+                                    }
+                                    key-pressed(ev) => {
+                                        if (ev.text == Key.Escape) {
+                                            root.save-playlist-open = false;
+                                            root.focus-main();
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 46px; height: 20px;
+                                    border-radius: 5px;
+                                    background: root.accent;
+                                    Text {
+                                        text: "Save";
+                                        color: #ffffff;
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        width: 100%; height: 100%;
+                                    }
+                                    TouchArea {
+                                        clicked => {
+                                            if (root.save-playlist-name != "") {
+                                                root.save-queue-as-playlist(root.save-playlist-name);
+                                                root.save-playlist-name = "";
+                                                root.save-playlist-open = false;
+                                                root.focus-main();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 20px; height: 20px;
+                                    border-radius: 5px;
+                                    background: cancel-pl-ta.has-hover ? Palette.control-hover : transparent;
+                                    IconClose { x: 5px; y: 5px; tint: Palette.fg-muted; }
+                                    cancel-pl-ta := TouchArea {
+                                        clicked => {
+                                            root.save-playlist-open = false;
+                                            root.focus-main();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Offline Radio filter builder & saved stations (when view-mode == 5 and NOT on air)
+                if root.view-mode == 5 && !root.radio-on-air : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding: 8px;
+                    padding-top: 6px;
+                    spacing: 6px;
+
+                    Rectangle {
+                        height: 26px;
+                        border-radius: 6px;
+                        background: Palette.control-well;
+                        border-width: 1px;
+                        border-color: Palette.hairline;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                if root.radio-filter-query == "" : Text {
+                                    width: 100%; height: 100%;
+                                    text: "Filter by genre, artist, or keyword…";
+                                    color: Palette.fg-dim;
+                                    font-size: 10.5px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                TextInput {
+                                    width: 100%; height: 100%;
+                                    text <=> root.radio-filter-query;
+                                    color: Palette.fg-primary;
+                                    font-size: 10.5px;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                    accepted => { root.start-custom-radio(); }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        Rectangle {
+                            width: 54px; height: 22px; border-radius: 6px;
+                            background: root.radio-hires-only ? root.accent.transparentize(0.75) : Palette.control-well;
+                            border-width: 1px; border-color: root.radio-hires-only ? root.accent : Palette.hairline;
+                            Text { text: "Hi-Res"; color: root.radio-hires-only ? root.accent : Palette.fg-secondary; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            TouchArea { clicked => { root.radio-hires-only = !root.radio-hires-only; } }
+                        }
+                        Rectangle {
+                            width: 64px; height: 22px; border-radius: 6px;
+                            background: root.radio-favorites-only ? root.accent.transparentize(0.75) : Palette.control-well;
+                            border-width: 1px; border-color: root.radio-favorites-only ? root.accent : Palette.hairline;
+                            Text { text: "Favorites"; color: root.radio-favorites-only ? root.accent : Palette.fg-secondary; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            TouchArea { clicked => { root.radio-favorites-only = !root.radio-favorites-only; } }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 58px; height: 22px; border-radius: 6px;
+                            background: Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+                            Text { text: "Save"; color: Palette.fg-secondary; font-size: 10px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            TouchArea { clicked => { root.save-custom-station(); } }
+                        }
+                        Rectangle {
+                            width: 76px; height: 22px; border-radius: 6px;
+                            background: root.accent;
+                            Text { text: "Start Radio"; color: #ffffff; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            TouchArea { clicked => { root.start-custom-radio(); } }
+                        }
+                    }
+
+                    Text {
+                        text: "Saved stations";
+                        color: Palette.fg-muted;
+                        font-size: 10px;
+                        font-weight: 600;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+
+                        if root.saved-stations.length == 0 : VerticalLayout {
+                            alignment: center;
+                            padding: 12px;
+                            Text {
+                                text: "No saved stations yet — configure filters above and click Save";
+                                color: Palette.fg-dim;
+                                font-size: 10.5px;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if root.saved-stations.length > 0 : Flickable {
+                            width: 100%;
+                            height: 100%;
+                            content-height: root.saved-stations.length * 40px;
+
+                            for st[idx] in root.saved-stations : strow := Rectangle {
+                                property <bool> del-hovered: false;
+                                property <bool> row-hovered: st-ta.has-hover || self.del-hovered;
+                                x: 0;
+                                y: idx * 40px;
+                                width: parent.width;
+                                height: 36px;
+                                border-radius: 7px;
+                                background: self.row-hovered ? Palette.control-hover : Palette.control-well;
+                                border-width: 1px;
+                                border-color: Palette.hairline;
+
+                                st-ta := TouchArea {
+                                    clicked => { root.start-saved-station(st.name); }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 1px;
+                                        Text { text: st.name; color: Palette.fg-primary; font-size: 11px; font-weight: 600; overflow: elide; }
+                                        Text { text: st.description; color: Palette.fg-muted; font-size: 9.5px; overflow: elide; }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: strow.row-hovered ? 20px : 0px;
+                                            height: 20px;
+                                            clip: true;
+                                            border-radius: 5px;
+                                            background: strow.del-hovered ? Palette.control-active : transparent;
+                                            IconTrash { x: 4px; y: 4px; tint: strow.del-hovered ? Palette.fg-primary : Palette.fg-muted; }
+                                            TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.delete-saved-station(st.name); }
+                                                changed has-hover => { strow.del-hovered = self.has-hover; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Queue track list (Queue view or Radio on-air)
+                if root.view-mode == 0 || root.radio-on-air : HorizontalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 8px;
+                    padding-right: 4px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 4px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+
+                        if root.queue-total-rows == 0 : VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: root.search-query != "" ? "No matching tracks in queue" : "Queue is empty";
+                                color: Palette.fg-dim;
+                                font-size: 11.5px;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        queue-flick := Flickable {
+                            width: 100%;
+                            height: 100%;
+                            content-height: root.queue-total-rows * 34px;
+                            content-y <=> root.queue-scroll-y;
+                            changed content-y => { root.viewport-scrolled(0, -self.content-y / 1px); }
+
+                            for track in root.queue-tracks : qrow := Rectangle {
+                                property <bool> row-hovered: qrow-ta.has-hover || qf-ta.has-hover || qup-ta.has-hover || qdn-ta.has-hover || qrm-ta.has-hover;
+                                property <bool> show-edit: !root.radio-on-air && !track.active && self.row-hovered;
+                                property <bool> show-heart: self.row-hovered || track.favorite;
+
+                                x: 0;
+                                y: track.row-index * 34px;
+                                width: parent.width;
+                                height: 32px;
+                                border-radius: 7px;
+                                background: track.active ? Palette.row-active : (self.row-hovered ? Palette.control-hover : transparent);
+
+                                qrow-ta := TouchArea {
+                                    clicked => { root.select-queue-track(track.queue-index); }
+                                    changed has-hover => {
+                                        root.hover-info-text = (self.has-hover || qf-ta.has-hover)
+                                            ? (track.title + " — " + track.artist)
+                                            : "";
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 4px;
+                                    alignment: stretch;
+
+                                    Text {
+                                        width: 18px;
+                                        horizontal-stretch: 0;
+                                        text: track.index-label;
+                                        color: track.active ? root.accent : Palette.fg-dim;
+                                        font-size: 10px;
+                                        font-weight: track.active ? 700 : 500;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: track.title;
+                                        color: track.active ? Palette.fg-primary : (track.dimmed ? Palette.fg-muted : Palette.fg-secondary);
+                                        font-size: 11.5px;
+                                        font-weight: track.active ? 600 : 400;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    // Heart button (zero width when hidden; sits snugly before duration/actions)
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: qrow.show-heart ? 20px : 0px;
+                                            height: 20px;
+                                            clip: true;
+                                            border-radius: 5px;
+                                            background: qf-ta.has-hover ? Palette.control-active : transparent;
+
+                                            if track.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
+                                            if !track.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
+                                            qf-ta := TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.toggle-favorite(track.track-id); }
+                                                changed has-hover => {
+                                                    root.hover-info-text = self.has-hover
+                                                        ? (track.favorite ? ("Remove \"" + track.title + "\" from favorites") : ("Add \"" + track.title + "\" to favorites"))
+                                                        : (qrow-ta.has-hover ? (track.title + " — " + track.artist) : "");
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Hover-only queue reorder & remove actions (non-active, non-radio)
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: (qrow.show-edit && track.queue-index > 0) ? 18px : 0px;
+                                            height: 20px;
+                                            clip: true;
+                                            border-radius: 5px;
+                                            background: qup-ta.has-hover ? Palette.control-active : transparent;
+                                            Text {
+                                                width: parent.width; height: parent.height;
+                                                text: "↑"; color: qup-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
+                                                font-size: 10px; font-weight: 600;
+                                                horizontal-alignment: center; vertical-alignment: center;
+                                            }
+                                            qup-ta := TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.move-queue-track(track.queue-index, track.queue-index - 1); }
+                                                changed has-hover => {
+                                                    root.hover-info-text = self.has-hover ? ("Move \"" + track.title + "\" up") : "";
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: (qrow.show-edit && track.queue-index + 1 < root.queue-total-rows) ? 18px : 0px;
+                                            height: 20px;
+                                            clip: true;
+                                            border-radius: 5px;
+                                            background: qdn-ta.has-hover ? Palette.control-active : transparent;
+                                            Text {
+                                                width: parent.width; height: parent.height;
+                                                text: "↓"; color: qdn-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
+                                                font-size: 10px; font-weight: 600;
+                                                horizontal-alignment: center; vertical-alignment: center;
+                                            }
+                                            qdn-ta := TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.move-queue-track(track.queue-index, track.queue-index + 1); }
+                                                changed has-hover => {
+                                                    root.hover-info-text = self.has-hover ? ("Move \"" + track.title + "\" down") : "";
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: qrow.show-edit ? 20px : 0px;
+                                            height: 20px;
+                                            clip: true;
+                                            border-radius: 5px;
+                                            background: qrm-ta.has-hover ? Palette.control-active : transparent;
+                                            IconClose { x: 4px; y: 4px; tint: qrm-ta.has-hover ? Palette.fg-primary : Palette.fg-muted; }
+                                            qrm-ta := TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.remove-queue-track(track.queue-index); }
+                                                changed has-hover => {
+                                                    root.hover-info-text = self.has-hover ? ("Remove \"" + track.title + "\" from queue") : "";
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if !qrow.show-edit : Text {
+                                        horizontal-stretch: 0;
+                                        text: track.duration;
+                                        color: track.active ? Palette.fg-muted : Palette.fg-dim;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    ListScrollBar {
+                        scroll-y <=> queue-flick.content-y;
+                        content-height: queue-flick.content-height;
+                        view-height: queue-flick.height;
+                    }
+                }
+
+                // Offline Radio docked footer
+                if root.view-mode == 5 && root.radio-on-air : Rectangle {
+                    height: 36px;
+                    vertical-stretch: 0;
+                    background: Palette.panel-footer;
+
+                    VerticalLayout {
+                        width: 100%;
+                        height: 100%;
+                        spacing: 0px;
+
+                        Hairline {}
+
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                IconRadio { tint: Palette.radio-active-fg; }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.radio-pool-text;
+                                color: Palette.fg-muted;
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 68px; height: 22px;
+                                    border-radius: 6px;
+                                    background: Palette.surface-elevated;
+                                    border-width: 1px;
+                                    border-color: Palette.chassis-border;
+                                    Text {
+                                        text: "End radio";
+                                        color: Palette.fg-secondary;
+                                        font-size: 10.5px;
+                                        font-weight: 500;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        width: 100%; height: 100%;
+                                    }
+                                    TouchArea { clicked => { root.end-radio(); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── VIEW 1: ALBUMS (DRILL-DOWN TRACKLIST + COVER ART) ──
+            if root.view-mode == 1 : VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 0px;
+
+                if root.selected-album-id != "" : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 4px;
+
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 7px;
+                        background: Palette.control-well;
+                        border-width: 1px;
+                        border-color: Palette.hairline;
+
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 5px;
+                            spacing: 6px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 44px; height: 24px; border-radius: 5px;
+                                    background: back-al-ta.has-hover ? Palette.control-hover : transparent;
+                                    Text { text: "← Back"; color: Palette.fg-secondary; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                    back-al-ta := TouchArea { clicked => { root.close-album(); } }
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 1px;
+                                Text { text: root.selected-album-title; color: Palette.fg-primary; font-size: 11px; font-weight: 600; overflow: elide; }
+                                Text { text: root.selected-album-artist; color: Palette.fg-muted; font-size: 9px; overflow: elide; }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 38px; height: 22px; border-radius: 5px;
+                                    background: root.accent;
+                                    Text { text: "Play"; color: #ffffff; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                    TouchArea { clicked => { root.play-album(root.selected-album-id); } }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 22px; height: 22px; border-radius: 5px;
+                                    background: Palette.surface-elevated; border-width: 1px; border-color: Palette.hairline;
+                                    IconPlus { x: 5px; y: 5px; tint: Palette.fg-secondary; }
+                                    TouchArea { clicked => { root.add-album-to-queue(root.selected-album-id); } }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        spacing: 4px;
+
+                        ad-flick := Flickable {
+                            horizontal-stretch: 1;
+                            content-height: root.album-detail-tracks.length * 36px;
+
+                            for s[idx] in root.album-detail-tracks : adrow := Rectangle {
+                                property <bool> row-hovered: ad-ta.has-hover || ada-ta.has-hover || adf-ta.has-hover;
+                                property <bool> show-heart: self.row-hovered || s.favorite;
+
+                                x: 0;
+                                y: idx * 36px;
+                                width: parent.width;
+                                height: 34px;
+                                border-radius: 7px;
+                                background: s.active ? Palette.row-active : (self.row-hovered ? Palette.control-hover : transparent);
+
+                                ad-ta := TouchArea {
+                                    clicked => { root.play-song(s.track-id); }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 4px;
+
+                                    Text {
+                                        width: 18px;
+                                        horizontal-stretch: 0;
+                                        text: (idx + 1) + "";
+                                        color: s.active ? root.accent : Palette.fg-dim;
+                                        font-size: 9.5px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: s.title;
+                                        color: s.active ? Palette.fg-primary : Palette.fg-secondary;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: adrow.row-hovered ? 20px : 0px;
+                                            height: 20px;
+                                            clip: true;
+                                            border-radius: 5px;
+                                            background: ada-ta.has-hover ? Palette.control-active : Palette.control-hover;
+                                            IconPlus { x: 4px; y: 4px; tint: Palette.icon-default; }
+                                            ada-ta := TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.add-song-to-queue(s.track-id); }
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: adrow.show-heart ? 20px : 0px;
+                                            height: 20px;
+                                            clip: true;
+                                            border-radius: 5px;
+                                            background: adf-ta.has-hover ? Palette.control-active : transparent;
+                                            if s.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
+                                            if !s.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
+                                            adf-ta := TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.toggle-favorite(s.track-id); }
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 0;
+                                        text: s.duration;
+                                        color: Palette.fg-dim;
+                                        font-size: 9.5px;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+                            }
+                        }
+
+                        ListScrollBar {
+                            scroll-y <=> ad-flick.content-y;
+                            content-height: ad-flick.content-height;
+                            view-height: ad-flick.height;
+                        }
+                    }
+                }
+
+                if root.selected-album-id == "" : HorizontalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 8px;
+                    padding-right: 4px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 4px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+
+                        if root.albums-total-rows == 0 : VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: (root.search-query != "" || root.filter-mode != 0) ? "No matching albums" : "No albums in library";
+                                color: Palette.fg-dim;
+                                font-size: 11.5px;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        albums-flick := Flickable {
+                            width: 100%;
+                            height: 100%;
+                            content-height: root.albums-total-rows * 49px;
+                            content-y <=> root.albums-scroll-y;
+                            changed content-y => { root.viewport-scrolled(1, -self.content-y / 1px); }
+
+                            for al in root.albums-list : alrow := Rectangle {
+                                property <bool> add-hovered: false;
+                                property <bool> row-hovered: !al.is-header && (al-ta.has-hover || self.add-hovered);
+
+                                x: 0;
+                                y: al.row-index * 49px;
+                                width: parent.width;
+                                height: 46px;
+                                border-radius: 8px;
+                                background: self.row-hovered ? Palette.control-hover : transparent;
+
+                                if al.is-header : VerticalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    padding-top: 18px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: al.title;
+                                        color: root.accent;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                    }
+                                    Hairline {}
+                                }
+
+                                al-ta := TouchArea {
+                                    enabled: !al.is-header;
+                                    clicked => { root.open-album(al.album-id); }
+                                    changed has-hover => {
+                                        if (!al.is-header) {
+                                            root.hover-info-text = (self.has-hover || alrow.add-hovered)
+                                                ? (al.title + " — " + al.subtitle)
+                                                : "";
+                                        }
+                                    }
+                                }
+
+                                if !al.is-header : HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 36px; height: 36px;
+                                            border-radius: 6px;
+                                            clip: true;
+                                            background: Palette.control-well;
+                                            border-width: 1px;
+                                            border-color: Palette.hairline;
+
+                                            if al.has-cover : Image {
+                                                width: 100%; height: 100%;
+                                                source: al.cover;
+                                                image-fit: cover;
+                                            }
+                                            if !al.has-cover : IconAlbum {
+                                                x: 10.5px; y: 10.5px;
+                                                tint: Palette.fg-dim;
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: al.title; color: Palette.fg-primary; font-size: 11.5px; font-weight: 500; overflow: elide; }
+                                        Text { text: al.subtitle; color: Palette.fg-muted; font-size: 9.5px; overflow: elide; }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: alrow.row-hovered ? 22px : 0px;
+                                            height: 22px;
+                                            clip: true;
+                                            border-radius: 6px;
+                                            background: alrow.add-hovered ? Palette.control-active : Palette.control-hover;
+                                            border-width: alrow.row-hovered ? 1px : 0px;
+                                            border-color: Palette.hairline;
+
+                                            IconPlus { x: 5px; y: 5px; tint: alrow.add-hovered ? Palette.fg-primary : Palette.icon-default; }
+                                            TouchArea {
+                                                enabled: !al.is-header && parent.width > 0px;
+                                                clicked => { root.add-album-to-queue(al.album-id); }
+                                                changed has-hover => {
+                                                    alrow.add-hovered = self.has-hover;
+                                                    root.hover-info-text = self.has-hover
+                                                        ? ("Add \"" + al.title + "\" to queue")
+                                                        : (al-ta.has-hover ? (al.title + " — " + al.subtitle) : "");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    ListScrollBar {
+                        scroll-y <=> albums-flick.content-y;
+                        content-height: albums-flick.content-height;
+                        view-height: albums-flick.height;
+                    }
+                }
+            }
+
+            // ── VIEW 2: ALL SONGS ──
+            if root.view-mode == 2 : HorizontalLayout {
+                vertical-stretch: 1;
+                padding-left: 8px;
+                padding-right: 4px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 4px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+
+                    if root.songs-total-rows == 0 : VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: (root.search-query != "" || root.filter-mode != 0) ? "No matching songs" : "No songs in library";
+                            color: Palette.fg-dim;
+                            font-size: 11.5px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    songs-flick := Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-height: root.songs-total-rows * 40px;
+                        content-y <=> root.songs-scroll-y;
+                        changed content-y => { root.viewport-scrolled(2, -self.content-y / 1px); }
+
+                        for s in root.songs-list : srow := Rectangle {
+                            property <bool> add-hovered: false;
+                            property <bool> heart-hovered: false;
+                            property <bool> row-hovered: !s.is-header && (s-ta.has-hover || self.heart-hovered || self.add-hovered);
+                            property <bool> show-heart: !s.is-header && (self.row-hovered || s.favorite);
+
+                            x: 0;
+                            y: s.row-index * 40px;
+                            width: parent.width;
+                            height: 38px;
+                            border-radius: 7px;
+                            background: (!s.is-header && s.active) ? Palette.row-active : (self.row-hovered ? Palette.control-hover : transparent);
+
+                            if s.is-header : VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 12px;
+                                spacing: 4px;
+                                Text { text: s.title; color: root.accent; font-size: 10px; font-weight: 700; overflow: elide; }
+                                Hairline {}
+                            }
+
+                            s-ta := TouchArea {
+                                enabled: !s.is-header;
+                                clicked => { root.play-song(s.track-id); }
+                                changed has-hover => {
+                                    if (!s.is-header) {
+                                        root.hover-info-text = (self.has-hover || srow.heart-hovered || srow.add-hovered)
+                                            ? (s.title + " — " + s.subtitle)
+                                            : "";
+                                    }
+                                }
+                            }
+
+                            if !s.is-header : HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 8px;
+                                spacing: 4px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text { text: s.title; color: s.active ? Palette.fg-primary : Palette.fg-secondary; font-size: 11.5px; font-weight: s.active ? 600 : 500; overflow: elide; }
+                                    Text { text: s.subtitle; color: Palette.fg-muted; font-size: 9.5px; overflow: elide; }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: srow.row-hovered ? 20px : 0px;
+                                        height: 20px;
+                                        clip: true;
+                                        border-radius: 5px;
+                                        background: srow.add-hovered ? Palette.control-active : Palette.control-hover;
+                                        IconPlus { x: 4px; y: 4px; tint: srow.add-hovered ? Palette.fg-primary : Palette.icon-default; }
+                                        TouchArea {
+                                            enabled: !s.is-header && parent.width > 0px;
+                                            clicked => { root.add-song-to-queue(s.track-id); }
+                                            changed has-hover => {
+                                                srow.add-hovered = self.has-hover;
+                                                root.hover-info-text = self.has-hover
+                                                    ? ("Add \"" + s.title + "\" to queue")
+                                                    : (s-ta.has-hover ? (s.title + " — " + s.subtitle) : "");
+                                            }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: srow.show-heart ? 20px : 0px;
+                                        height: 20px;
+                                        clip: true;
+                                        border-radius: 5px;
+                                        background: srow.heart-hovered ? Palette.control-active : transparent;
+                                        if s.favorite : IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
+                                        if !s.favorite : IconHeart { x: 2.5px; y: 2.5px; tint: Palette.fg-muted; }
+                                        TouchArea {
+                                            enabled: !s.is-header && parent.width > 0px;
+                                            clicked => { root.toggle-favorite(s.track-id); }
+                                            changed has-hover => {
+                                                srow.heart-hovered = self.has-hover;
+                                                root.hover-info-text = self.has-hover
+                                                    ? (s.favorite ? ("Remove \"" + s.title + "\" from favorites") : ("Add \"" + s.title + "\" to favorites"))
+                                                    : (s-ta.has-hover ? (s.title + " — " + s.subtitle) : "");
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    horizontal-stretch: 0;
+                                    text: s.duration;
+                                    color: Palette.fg-dim;
+                                    font-size: 9.5px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ListScrollBar {
+                    scroll-y <=> songs-flick.content-y;
+                    content-height: songs-flick.content-height;
+                    view-height: songs-flick.height;
+                }
+            }
+
+            // ── VIEW 3: PLAYLISTS ──
+            if root.view-mode == 3 : VerticalLayout {
+                vertical-stretch: 1;
+                padding-left: 8px;
+                padding-right: 4px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    padding-left: 2px;
+                    padding-right: 4px;
+                    height: 24px;
+                    alignment: space-between;
+
+                    Text {
+                        text: root.playlists-list.length + " playlist" + (root.playlists-list.length == 1 ? "" : "s");
+                        color: Palette.fg-dim;
+                        font-size: 10px;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 90px; height: 22px; border-radius: 6px;
+                            background: pl-imp-ta.has-hover ? Palette.control-hover : Palette.control-well;
+                            border-width: 1px; border-color: Palette.hairline;
+                            Text { text: "Import M3U/PLS"; color: Palette.fg-secondary; font-size: 9.5px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                            pl-imp-ta := TouchArea { clicked => { root.import-playlist(); } }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 4px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+
+                        if root.playlists-list.length == 0 : VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: root.search-query != "" ? "No matching playlists" : "No saved playlists yet";
+                                color: Palette.fg-dim;
+                                font-size: 11.5px;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        pl-flick := Flickable {
+                            width: 100%;
+                            height: 100%;
+                            content-height: root.playlists-list.length * 49px;
+
+                            for pl[idx] in root.playlists-list : plrow := Rectangle {
+                                property <bool> row-hovered: pl-ta.has-hover || pl-add-ta.has-hover || pl-exp-ta.has-hover || pl-del-ta.has-hover;
+
+                                x: 0;
+                                y: idx * 49px;
+                                width: parent.width;
+                                height: 46px;
+                                border-radius: 8px;
+                                background: self.row-hovered ? Palette.control-hover : transparent;
+
+                                pl-ta := TouchArea {
+                                    clicked => { root.play-playlist(pl.playlist-id); }
+                                    changed has-hover => {
+                                        root.hover-info-text = (self.has-hover || pl-add-ta.has-hover)
+                                            ? (pl.name + " — " + pl.subtitle)
+                                            : "";
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 8px;
+                                    spacing: 6px;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 36px; height: 36px;
+                                            border-radius: 6px;
+                                            background: Palette.control-well;
+                                            border-width: 1px;
+                                            border-color: Palette.hairline;
+                                            IconPlaylist { x: 10.5px; y: 10.5px; tint: root.accent; }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: pl.name; color: Palette.fg-primary; font-size: 11.5px; font-weight: 500; overflow: elide; }
+                                        Text { text: pl.subtitle; color: Palette.fg-muted; font-size: 9.5px; overflow: elide; }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: plrow.row-hovered ? 22px : 0px;
+                                            height: 22px;
+                                            clip: true;
+                                            border-radius: 6px;
+                                            background: pl-exp-ta.has-hover ? Palette.control-active : Palette.control-hover;
+                                            border-width: plrow.row-hovered ? 1px : 0px;
+                                            border-color: Palette.hairline;
+                                            IconSavePlaylist { x: 4px; y: 4px; tint: pl-exp-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                                            pl-exp-ta := TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.export-playlist(pl.playlist-id); }
+                                                changed has-hover => {
+                                                    root.hover-info-text = self.has-hover ? ("Export \"" + pl.name + "\" to M3U8/PLS") : "";
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: plrow.row-hovered ? 22px : 0px;
+                                            height: 22px;
+                                            clip: true;
+                                            border-radius: 6px;
+                                            background: pl-del-ta.has-hover ? Palette.control-active : Palette.control-hover;
+                                            border-width: plrow.row-hovered ? 1px : 0px;
+                                            border-color: Palette.hairline;
+                                            IconTrash { x: 4px; y: 4px; tint: pl-del-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                                            pl-del-ta := TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.delete-playlist(pl.playlist-id); }
+                                                changed has-hover => {
+                                                    root.hover-info-text = self.has-hover ? ("Delete playlist \"" + pl.name + "\"") : "";
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: plrow.row-hovered ? 22px : 0px;
+                                            height: 22px;
+                                            clip: true;
+                                            border-radius: 6px;
+                                            background: pl-add-ta.has-hover ? Palette.control-active : Palette.control-hover;
+                                            border-width: plrow.row-hovered ? 1px : 0px;
+                                            border-color: Palette.hairline;
+                                            IconPlus { x: 5px; y: 5px; tint: pl-add-ta.has-hover ? Palette.fg-primary : Palette.icon-default; }
+                                            pl-add-ta := TouchArea {
+                                                enabled: parent.width > 0px;
+                                                clicked => { root.add-playlist-to-queue(pl.playlist-id); }
+                                                changed has-hover => {
+                                                    root.hover-info-text = self.has-hover
+                                                        ? ("Add playlist \"" + pl.name + "\" to queue")
+                                                        : (pl-ta.has-hover ? (pl.name + " — " + pl.subtitle) : "");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    ListScrollBar {
+                        scroll-y <=> pl-flick.content-y;
+                        content-height: pl-flick.content-height;
+                        view-height: pl-flick.height;
+                    }
+                }
+            }
+
+            // ── VIEW 4: FAVORITES ──
+            if root.view-mode == 4 : HorizontalLayout {
+                vertical-stretch: 1;
+                padding-left: 8px;
+                padding-right: 4px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 4px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+
+                    if root.favorites-total-rows == 0 : VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: (root.search-query != "" || root.filter-mode != 0) ? "No matching favorites" : "No favorite songs yet";
+                            color: Palette.fg-dim;
+                            font-size: 11.5px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    fav-flick := Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-height: root.favorites-total-rows * 40px;
+                        content-y <=> root.favorites-scroll-y;
+                        changed content-y => { root.viewport-scrolled(4, -self.content-y / 1px); }
+
+                        for f in root.favorites-list : frow := Rectangle {
+                            property <bool> add-hovered: false;
+                            property <bool> heart-hovered: false;
+                            property <bool> row-hovered: !f.is-header && (f-ta.has-hover || self.heart-hovered || self.add-hovered);
+
+                            x: 0;
+                            y: f.row-index * 40px;
+                            width: parent.width;
+                            height: 38px;
+                            border-radius: 7px;
+                            background: (!f.is-header && f.active) ? Palette.row-active : (self.row-hovered ? Palette.control-hover : transparent);
+
+                            if f.is-header : VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 12px;
+                                spacing: 4px;
+                                Text { text: f.title; color: root.accent; font-size: 10px; font-weight: 700; overflow: elide; }
+                                Hairline {}
+                            }
+
+                            f-ta := TouchArea {
+                                enabled: !f.is-header;
+                                clicked => { root.play-song(f.track-id); }
+                                changed has-hover => {
+                                    if (!f.is-header) {
+                                        root.hover-info-text = (self.has-hover || frow.heart-hovered || frow.add-hovered)
+                                            ? (f.title + " — " + f.subtitle)
+                                            : "";
+                                    }
+                                }
+                            }
+
+                            if !f.is-header : HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 8px;
+                                spacing: 4px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text { text: f.title; color: f.active ? Palette.fg-primary : Palette.fg-secondary; font-size: 11.5px; font-weight: f.active ? 600 : 500; overflow: elide; }
+                                    Text { text: f.subtitle; color: Palette.fg-muted; font-size: 9.5px; overflow: elide; }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: frow.row-hovered ? 20px : 0px;
+                                        height: 20px;
+                                        clip: true;
+                                        border-radius: 5px;
+                                        background: frow.add-hovered ? Palette.control-active : Palette.control-hover;
+                                        IconPlus { x: 4px; y: 4px; tint: frow.add-hovered ? Palette.fg-primary : Palette.icon-default; }
+                                        TouchArea {
+                                            enabled: !f.is-header && parent.width > 0px;
+                                            clicked => { root.add-song-to-queue(f.track-id); }
+                                            changed has-hover => {
+                                                frow.add-hovered = self.has-hover;
+                                                root.hover-info-text = self.has-hover
+                                                    ? ("Add \"" + f.title + "\" to queue")
+                                                    : (f-ta.has-hover ? (f.title + " — " + f.subtitle) : "");
+                                            }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 5px;
+                                        background: frow.heart-hovered ? Palette.control-active : transparent;
+                                        IconHeartFilled { x: 3.5px; y: 3.5px; tint: root.accent; }
+                                        TouchArea {
+                                            enabled: !f.is-header;
+                                            clicked => { root.toggle-favorite(f.track-id); }
+                                            changed has-hover => {
+                                                frow.heart-hovered = self.has-hover;
+                                                root.hover-info-text = self.has-hover
+                                                    ? ("Remove \"" + f.title + "\" from favorites")
+                                                    : (f-ta.has-hover ? (f.title + " — " + f.subtitle) : "");
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    horizontal-stretch: 0;
+                                    text: f.duration;
+                                    color: Palette.fg-dim;
+                                    font-size: 9.5px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ListScrollBar {
+                    scroll-y <=> fav-flick.content-y;
+                    content-height: fav-flick.content-height;
+                    view-height: fav-flick.height;
+                }
+            }
+        }
+    }
+}
