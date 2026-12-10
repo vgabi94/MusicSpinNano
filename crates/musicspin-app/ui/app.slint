@@ -296,7 +296,8 @@ export component MainWindow inherits Window {
     in-out property <image> cover-image: @image-url("../../../assets/app-icon.png");
     in-out property <image> disc-blur-image;
     in-out property <bool> has-disc-blur: false;
-    property <bool> use-disc-blur: root.has-disc-blur && root.spin-enabled && root.playing && !root.jewel-case-active;
+    in-out property <bool> disc-blur-live: false;
+    property <bool> use-disc-blur: root.has-disc-blur && root.disc-blur-live && root.spin-enabled && !root.jewel-case-active;
     in-out property <string> track-title: "No track loaded";
     in-out property <string> track-artist: "Add a music folder to begin";
     in-out property <float> progress: 0.0;

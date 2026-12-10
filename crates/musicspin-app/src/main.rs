@@ -497,9 +497,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 60fps animation timer: only runs while window is visible/unminimized AND either disc spin or marquee needs frames
+    // 60fps animation timer: runs only while window is visible/unminimized AND either
+    // disc spin (including smooth spin-up / coast-down inertia) or marquee needs frames.
+    // anim_state = (last_tick, last_marquee_text, marquee_elapsed, current_spindle_rpm)
     let spin_timer = Rc::new(Timer::default());
-    let anim_state = Rc::new(RefCell::new((Instant::now(), String::new(), 0.0_f64)));
+    let anim_state = Rc::new(RefCell::new((Instant::now(), String::new(), 0.0_f64, 0.0_f64)));
     {
         let weak = window.as_weak();
         let settings = Rc::clone(&settings);
@@ -516,8 +518,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let jewel_case_active = win.get_jewel_case_active();
             let playing = win.get_playing();
 
-            if !spin_enabled || jewel_case_active {
-                if win.get_disc_angle() != 0.0 {
+            let mut st = anim_state.borrow_mut();
+
+            if !window_active || !spin_enabled || jewel_case_active {
+                st.3 = 0.0;
+                if win.get_disc_blur_live() {
+                    win.set_disc_blur_live(false);
+                }
+                if (!spin_enabled || jewel_case_active) && win.get_disc_angle() != 0.0 {
                     win.set_disc_angle(0.0);
                 }
             }
@@ -534,13 +542,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 win.get_hover_marquee_overflow()
             };
             let marquee_overflowing = !cur_effective.is_empty() && overflow > 0.5;
-            let spin_now = should_spin_disc(window_active, spin_enabled, jewel_case_active, playing);
 
             if !should_run_animation_timer(
                 window_active,
                 spin_enabled,
                 jewel_case_active,
                 playing,
+                st.3,
                 marquee_overflowing,
             ) {
                 if !marquee_overflowing && win.get_hover_marquee_offset() != 0.0 {
@@ -551,15 +559,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let now = Instant::now();
-            let mut st = anim_state.borrow_mut();
             let dt = now.duration_since(st.0).as_secs_f64().clamp(0.0, 0.1);
             st.0 = now;
 
-            // 1. Disc rotation: direct user-configured RPM (1-500 RPM), stationary for Jewel case
-            if spin_now {
-                let rpm = settings.borrow().effective_spin_speed_rpm();
-                let next = advance_disc_angle(win.get_disc_angle(), rpm, dt);
-                win.set_disc_angle(next);
+            // 1. Disc rotation with smooth DC spindle motor spin-up & coast-down inertia
+            if window_active && spin_enabled && !jewel_case_active {
+                let target_rpm = if should_spin_disc(
+                    window_active,
+                    spin_enabled,
+                    jewel_case_active,
+                    playing,
+                ) {
+                    settings.borrow().effective_spin_speed_rpm()
+                } else {
+                    0.0
+                };
+                st.3 = step_spindle_rpm(st.3, target_rpm, dt);
+                if st.3 > 0.0 {
+                    let next = advance_disc_angle(win.get_disc_angle(), st.3, dt);
+                    win.set_disc_angle(next);
+                }
+                let blur_live = st.3 > covers::MOTION_BLUR_MIN_RPM;
+                if win.get_disc_blur_live() != blur_live {
+                    win.set_disc_blur_live(blur_live);
+                }
             }
 
             // 2. Second bottom bar ping-pong marquee (hover tooltip or live background scan status)
@@ -584,6 +607,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if win.get_hover_marquee_offset() != 0.0 {
                     win.set_hover_marquee_offset(0.0);
                 }
+            }
+
+            // Stop 60 FPS ticks immediately once coast-down hits 0 RPM and marquee is idle
+            if !should_run_animation_timer(
+                window_active,
+                spin_enabled,
+                jewel_case_active,
+                playing,
+                st.3,
+                marquee_overflowing,
+            ) {
+                timer_ref.stop();
             }
         });
         // Start stopped; sync_timer wakes it only when visible/unminimized and actively animating.
@@ -620,8 +655,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let spin_enabled = win.get_spin_enabled();
             let jewel_case_active = win.get_jewel_case_active();
             let playing = win.get_playing();
-            if !spin_enabled || jewel_case_active {
-                if win.get_disc_angle() != 0.0 {
+            if !window_active || !spin_enabled || jewel_case_active {
+                anim_state.borrow_mut().3 = 0.0;
+                if win.get_disc_blur_live() {
+                    win.set_disc_blur_live(false);
+                }
+                if (!spin_enabled || jewel_case_active) && win.get_disc_angle() != 0.0 {
                     win.set_disc_angle(0.0);
                 }
             }
@@ -631,11 +670,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !marquee_overflowing && win.get_hover_marquee_offset() != 0.0 {
                 win.set_hover_marquee_offset(0.0);
             }
+            let current_rpm = anim_state.borrow().3;
             if should_run_animation_timer(
                 window_active,
                 spin_enabled,
                 jewel_case_active,
                 playing,
+                current_rpm,
                 marquee_overflowing,
             ) {
                 if !spin_timer.running() {
@@ -750,9 +791,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak = window.as_weak();
         let spin_timer = Rc::clone(&spin_timer);
+        let anim_state = Rc::clone(&anim_state);
         window.on_window_minimize(move || {
+            anim_state.borrow_mut().3 = 0.0;
             spin_timer.stop();
             if let Some(win) = weak.upgrade() {
+                win.set_disc_blur_live(false);
                 win.window().set_minimized(true);
             }
         });
@@ -2630,16 +2674,80 @@ pub(crate) fn should_spin_disc(
 }
 
 /// Returns whether the 60 FPS animation timer should be running at all.
+/// Stays active during brief coast-down (`current_rpm > 0.0`) and stops immediately once at standstill.
 pub(crate) fn should_run_animation_timer(
     window_active: bool,
     spin_enabled: bool,
     jewel_case_active: bool,
     playing: bool,
+    current_rpm: f64,
     marquee_overflowing: bool,
 ) -> bool {
-    window_active
-        && (should_spin_disc(window_active, spin_enabled, jewel_case_active, playing)
-            || marquee_overflowing)
+    let spinning_or_coasting = window_active
+        && spin_enabled
+        && !jewel_case_active
+        && (playing || (current_rpm.is_finite() && current_rpm > 0.0));
+    window_active && (spinning_or_coasting || marquee_overflowing)
+}
+
+const SPINDLE_ACCEL_TAU_SECS: f64 = 0.18;
+const SPINDLE_DECEL_TAU_SECS: f64 = 0.22;
+const SPINDLE_FRICTION_RPM_PER_SEC: f64 = 1.8;
+const SPINDLE_STOP_EPSILON_RPM: f64 = 0.15;
+const SPINDLE_TARGET_EPSILON_RPM: f64 = 0.05;
+
+/// Advances physical CD spindle rotational speed toward `target_rpm` with frame-rate-independent
+/// DC motor spin-up and damped bearing coast-down. Preserves continuous velocity under rapid Play/Stop toggling.
+pub(crate) fn step_spindle_rpm(current_rpm: f64, target_rpm: f64, dt_secs: f64) -> f64 {
+    let cur = if current_rpm.is_finite() {
+        current_rpm.max(0.0)
+    } else {
+        0.0
+    };
+    let target = if target_rpm.is_finite() {
+        target_rpm.max(0.0)
+    } else {
+        0.0
+    };
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return cur;
+    }
+    if (target - cur).abs() <= SPINDLE_TARGET_EPSILON_RPM {
+        return if target <= SPINDLE_STOP_EPSILON_RPM {
+            0.0
+        } else {
+            target
+        };
+    }
+
+    if target > cur {
+        let alpha = 1.0 - (-dt_secs / SPINDLE_ACCEL_TAU_SECS).exp();
+        let next = cur + (target - cur) * alpha;
+        if target - next <= SPINDLE_TARGET_EPSILON_RPM {
+            target
+        } else {
+            next
+        }
+    } else {
+        let decay = (-dt_secs / SPINDLE_DECEL_TAU_SECS).exp();
+        let next = if target <= 0.0 {
+            let v_inf = SPINDLE_FRICTION_RPM_PER_SEC * SPINDLE_DECEL_TAU_SECS;
+            let raw = (cur + v_inf) * decay - v_inf;
+            if raw <= SPINDLE_STOP_EPSILON_RPM {
+                0.0
+            } else {
+                raw
+            }
+        } else {
+            let raw = target + (cur - target) * decay;
+            if raw - target <= SPINDLE_TARGET_EPSILON_RPM {
+                target
+            } else {
+                raw
+            }
+        };
+        next.max(target)
+    }
 }
 
 /// Advances disc angle directly at the configured `rpm` (1–500 RPM) using actual wall-clock delta time.
@@ -3924,13 +4032,59 @@ mod tests {
         assert!(!should_spin_disc(true, true, true, true));   // jewel case enabled
         assert!(!should_spin_disc(true, true, false, false)); // paused
 
-        // 60 FPS timer stops completely when minimized, spin off, or jewel case active (unless marquee overflows)
-        assert!(should_run_animation_timer(true, true, false, true, false));
-        assert!(!should_run_animation_timer(false, true, false, true, true));  // minimized stops everything
-        assert!(!should_run_animation_timer(true, false, false, true, false)); // spin off stops timer
-        assert!(!should_run_animation_timer(true, true, true, true, false));   // jewel case stops timer
-        assert!(!should_run_animation_timer(true, true, false, false, false)); // paused stops timer
-        assert!(should_run_animation_timer(true, false, true, false, true));   // visible marquee still animates
+        // 60 FPS timer stops completely when minimized, spin off, jewel case active, or after coast-down reaches 0
+        assert!(should_run_animation_timer(true, true, false, true, 0.0, false));
+        assert!(should_run_animation_timer(true, true, false, false, 18.0, false)); // still coasting down
+        assert!(!should_run_animation_timer(true, true, false, false, 0.0, false)); // stopped at standstill
+        assert!(!should_run_animation_timer(false, true, false, true, 100.0, true)); // minimized stops everything
+        assert!(!should_run_animation_timer(true, false, false, true, 100.0, false)); // spin off stops timer
+        assert!(!should_run_animation_timer(true, true, true, true, 100.0, false));   // jewel case stops timer
+        assert!(should_run_animation_timer(true, false, true, false, 0.0, true));    // visible marquee still animates
+
+        // Spindle spin-up and coast-down inertia are frame-rate independent and converge cleanly
+        let mut rpm_60 = 0.0;
+        for _ in 0..30 {
+            rpm_60 = step_spindle_rpm(rpm_60, 120.0, 1.0 / 60.0);
+        }
+        let mut rpm_20 = 0.0;
+        for _ in 0..10 {
+            rpm_20 = step_spindle_rpm(rpm_20, 120.0, 1.0 / 20.0);
+        }
+        assert!((rpm_60 - rpm_20).abs() < 0.05, "spin-up 60fps={rpm_60} vs 20fps={rpm_20}");
+        assert!(rpm_60 > 90.0 && rpm_60 < 120.0);
+
+        // Rapid Play/Pause/Stop mashing: velocity reverses smoothly without snapping or overshooting
+        let mut rpm = 0.0;
+        for _ in 0..8 {
+            rpm = step_spindle_rpm(rpm, 300.0, 1.0 / 60.0);
+        }
+        let mid_up = rpm;
+        assert!(mid_up > 50.0 && mid_up < 250.0);
+        // Immediate Pause mid-spin-up coasts down smoothly from `mid_up` (never snaps to 300 or 0)
+        for _ in 0..6 {
+            let next = step_spindle_rpm(rpm, 0.0, 1.0 / 60.0);
+            assert!(next < rpm && next >= 0.0);
+            rpm = next;
+        }
+        let mid_down = rpm;
+        assert!(mid_down > 0.0 && mid_down < mid_up);
+        // Immediate Play mid-coast-down accelerates smoothly right back up from `mid_down`
+        let resumed = step_spindle_rpm(rpm, 300.0, 1.0 / 60.0);
+        assert!(resumed > mid_down && resumed < 300.0);
+
+        // Full coast-down from 500 RPM reaches exact 0.0 within ~2 seconds
+        let mut coast = 500.0;
+        for _ in 0..120 {
+            coast = step_spindle_rpm(coast, 0.0, 1.0 / 60.0);
+        }
+        assert_eq!(coast, 0.0, "coast-down from 500 RPM must settle cleanly to 0.0");
+
+        // Minimum speed (1 RPM) also coasts cleanly to 0.0
+        let mut slow = 1.0;
+        for _ in 0..30 {
+            slow = step_spindle_rpm(slow, 0.0, 1.0 / 60.0);
+        }
+        assert_eq!(slow, 0.0);
     }
 
     #[test]
