@@ -52,11 +52,17 @@ impl LibraryWatcher {
         }
 
         self.stop();
+        let canonical_roots: Vec<PathBuf> = folders
+            .iter()
+            .filter(|f| f.exists())
+            .map(|f| std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()))
+            .collect();
+        let roots_for_cb = Arc::new(canonical_roots);
         let dirty = Arc::clone(&self.dirty_since);
         let Ok(mut w) = RecommendedWatcher::new(
             move |res: notify::Result<Event>| {
                 if let Ok(ev) = res {
-                    if is_relevant_event(&ev) {
+                    if is_relevant_event_for_roots(&ev, &roots_for_cb) {
                         if let Ok(mut g) = dirty.lock() {
                             *g = Some(Instant::now());
                         }
@@ -95,7 +101,7 @@ impl LibraryWatcher {
     }
 }
 
-pub(crate) fn is_relevant_event(event: &Event) -> bool {
+pub(crate) fn is_relevant_event_for_roots(event: &Event, canonical_roots: &[PathBuf]) -> bool {
     match event.kind {
         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {}
         _ => return false,
@@ -103,7 +109,16 @@ pub(crate) fn is_relevant_event(event: &Event) -> bool {
     if event.paths.is_empty() {
         return false;
     }
-    event.paths.iter().any(|p| is_relevant_path(p))
+    let is_remove = matches!(event.kind, EventKind::Remove(_));
+    event.paths.iter().any(|p| {
+        if !is_remove && !canonical_roots.is_empty() {
+            let p_cmp = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            if canonical_roots.iter().any(|r| r == &p_cmp) {
+                return false;
+            }
+        }
+        is_relevant_path(p)
+    })
 }
 
 pub(crate) fn is_relevant_path(path: &Path) -> bool {
@@ -137,6 +152,9 @@ mod tests {
         let mut watcher = LibraryWatcher::new(Duration::from_millis(60));
         watcher.sync_folders(true, &[tmp.path().to_path_buf()]);
         assert!(watcher.is_active());
+        // Let OS watchers (notably macOS FSEvents) settle before asserting quiet behavior
+        thread::sleep(Duration::from_millis(120));
+        let _ = watcher.take_ready_rescan();
 
         // Non-audio file must NOT trigger a rescan
         std::fs::write(tmp.path().join("readme.txt"), b"ignore me").unwrap();
