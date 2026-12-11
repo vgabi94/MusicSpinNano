@@ -137,10 +137,20 @@ fn parse_raw_entries(text: &str, format: PlaylistFormat) -> (Vec<String>, usize)
 }
 
 fn resolve_entry_path(base_dir: &Path, raw: &str) -> PathBuf {
-    let cleaned = raw
-        .strip_prefix("file:///")
-        .or_else(|| raw.strip_prefix("file://"))
-        .unwrap_or(raw);
+    let cleaned = if let Some(rest) = raw.strip_prefix("file:///") {
+        // Keep leading '/' on Unix paths like file:///Users/...; strip it for Windows file:///C:/...
+        let is_win_drive = rest.as_bytes().get(1) == Some(&b':')
+            && rest.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic());
+        if is_win_drive {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        }
+    } else if let Some(rest) = raw.strip_prefix("file://") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
     let p = PathBuf::from(cleaned);
     if p.is_absolute() {
         p
@@ -192,14 +202,16 @@ pub fn import_playlist_file(
         )));
     }
 
-    let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
+    let raw_base_dir = file.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = std::fs::canonicalize(raw_base_dir).unwrap_or_else(|_| raw_base_dir.to_path_buf());
     let (raw_entries, streams_skipped) = parse_raw_entries(&text, format);
     let mut resolved_tracks: Vec<TrackRecord> = Vec::new();
     let mut unresolved: Vec<String> = Vec::new();
 
     for entry in raw_entries {
-        let candidate = resolve_entry_path(base_dir, &entry);
-        let cand_str = candidate.to_string_lossy().to_string();
+        let candidate = resolve_entry_path(&base_dir, &entry);
+        let normalized = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let cand_str = normalized.to_string_lossy().to_string();
         if let Some(found) = db.find_track(&cand_str)? {
             resolved_tracks.push(found);
         } else if let Ok(mut list) = resolve_targets(db, &[cand_str]) {
@@ -286,10 +298,12 @@ pub fn export_playlist_file(
         .or_else(|| PlaylistFormat::from_path(dest))
         .unwrap_or(PlaylistFormat::M3u8);
     let tracks = db.list_playlist_tracks(&playlist.id)?;
-    let base_dir = dest.parent().unwrap_or_else(|| Path::new("."));
-    if !base_dir.as_os_str().is_empty() {
-        std::fs::create_dir_all(base_dir)?;
+    let raw_base_dir = dest.parent().unwrap_or_else(|| Path::new("."));
+    if !raw_base_dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(raw_base_dir)?;
     }
+    let base_dir =
+        std::fs::canonicalize(raw_base_dir).unwrap_or_else(|_| raw_base_dir.to_path_buf());
 
     let mut content = String::new();
     match format {
@@ -304,7 +318,7 @@ pub fn export_playlist_file(
                 };
                 content.push_str(&format!("#EXTINF:{dur},{label}\n"));
                 let path_str = if relative {
-                    make_relative_path(base_dir, Path::new(&t.path))
+                    make_relative_path(&base_dir, Path::new(&t.path))
                 } else {
                     t.path
                         .strip_prefix(r"\\?\")
@@ -320,7 +334,7 @@ pub fn export_playlist_file(
             for (i, t) in tracks.iter().enumerate() {
                 let n = i + 1;
                 let path_str = if relative {
-                    make_relative_path(base_dir, Path::new(&t.path))
+                    make_relative_path(&base_dir, Path::new(&t.path))
                 } else {
                     t.path
                         .strip_prefix(r"\\?\")
@@ -414,8 +428,27 @@ mod tests {
         assert_eq!(exp.entries, 2);
         assert_eq!(exp.format, PlaylistFormat::M3u8);
         assert!(exp.relative);
+        let m3u8_text = std::fs::read_to_string(&m3u8_path).unwrap();
+        assert!(
+            !m3u8_text.contains(".."),
+            "relative export should not emit parent traversal across symlinks: {m3u8_text}"
+        );
+        // Roundtrip relative M3U8 import resolves both tracks cleanly
+        let imp_rel = import_playlist_file(&db, &m3u8_path, Some("FromRelM3u8"), false).unwrap();
+        assert_eq!(imp_rel.imported_count, 2);
+        assert!(imp_rel.unresolved.is_empty());
         // Existing export without force errors
         assert!(export_playlist_file(&db, "Evening", &m3u8_path, None, true, false).is_err());
+
+        // file:/// URI normalization preserves leading slash on Unix and drive letter on Windows
+        assert_eq!(
+            resolve_entry_path(Path::new("/base"), "file:///Users/test/song.flac"),
+            PathBuf::from("/Users/test/song.flac")
+        );
+        assert_eq!(
+            resolve_entry_path(Path::new("/base"), "file:///C:/Music/song.flac"),
+            PathBuf::from("C:/Music/song.flac")
+        );
 
         let pls_path = tmp.path().join("evening.pls");
         let exp_pls = export_playlist_file(&db, "Evening", &pls_path, None, false, false).unwrap();
