@@ -32,7 +32,7 @@ symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v7"] }
 walkdir = "2"
-wasapi = "0.16"
+wasapi = "0.28"
 
 [profile.dev]
 debug = "line-tables-only"
