@@ -17,7 +17,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 cpal = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
-lofty = "0.22"
+lofty = "0.26"
 notify = "8"
 rand = "0.9"
 rfd = "0.15"
