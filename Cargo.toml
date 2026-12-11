@@ -28,7 +28,7 @@ serde_json = "1"
 slint = "1"
 slint-build = "1"
 souvlaki = "0.8"
-symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
+symphonia = { version = "0.6", features = ["all-codecs", "all-formats"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v7"] }
 walkdir = "2"
