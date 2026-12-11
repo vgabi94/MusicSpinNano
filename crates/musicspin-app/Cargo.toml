@@ -27,3 +27,7 @@ slint = { workspace = true, default-features = false, features = [
 
 [build-dependencies]
 slint-build.workspace = true
+
+[dev-dependencies]
+i-slint-backend-testing = "1"
+tempfile = "3"

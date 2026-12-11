@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use musicspin_core::accent::{AccentPalette, Rgb};
 use musicspin_core::audio::equalizer::{
-    find_builtin_preset, matching_builtin_preset, EqualizerSettings, BAND_COUNT, BAND_LABELS,
+    delete_user_preset, find_any_preset, format_preset_label, list_user_presets,
+    matching_any_preset, save_user_preset, EqualizerSettings, BAND_COUNT, BAND_LABELS,
     BUILTIN_PRESETS,
 };
 use musicspin_core::audio::loudness::measure_file_loudness;
@@ -689,7 +690,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let mut st = ui_state.borrow_mut();
         apply_disc_skin_to_ui(&window, &st, settings.borrow().disc_skin.as_deref());
-        sync_eq_to_ui(&window, &st.eq_settings);
+        sync_eq_to_ui(&window, &st.eq_settings, &settings.borrow());
         sync_output_devices_to_ui(&window, &st);
         start_output_devices_refresh(&mut st);
     }
@@ -1030,6 +1031,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    wire_window_callbacks(&window, &db, &settings, &ui_state, &data_dir, &settings_path);
+
+    window.run()?;
+    {
+        let mut st = ui_state.borrow_mut();
+        save_persisted_queue(&mut st);
+        st.engine.stop();
+        st.tray = None;
+    }
+    drop(_ipc_server);
+    drop(_tray_lock);
+    Ok(())
+}
+
+fn wire_window_callbacks(
+    window: &MainWindow,
+    db: &Rc<RefCell<LibraryDb>>,
+    settings: &Rc<RefCell<AppSettings>>,
+    ui_state: &Rc<RefCell<UiState>>,
+    data_dir: &DataDirectory,
+    settings_path: &PathBuf,
+) {
     // Transport controls
     {
         let weak = window.as_weak();
@@ -1465,11 +1488,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut st = ui_state.borrow_mut();
                 refresh_favorites_cache(&win, &db.borrow(), &mut st);
                 refresh_active_view(&win, &mut st);
+                let open_pl = win.get_selected_playlist_id().to_string();
+                if !open_pl.is_empty() {
+                    refresh_playlist_detail_ui(&win, &db.borrow(), &st, &open_pl);
+                }
             }
         });
     }
 
-    // Playlist actions
+    // Playlist actions & drill-down
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_open_playlist(move |playlist_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let st = ui_state.borrow();
+            refresh_playlist_detail_ui(&win, &db.borrow(), &st, playlist_id.as_str());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        window.on_close_playlist(move || {
+            if let Some(win) = weak.upgrade() {
+                win.set_selected_playlist_id(SharedString::new());
+            }
+        });
+    }
     {
         let weak = window.as_weak();
         let db = Rc::clone(&db);
@@ -1487,6 +1532,75 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             save_persisted_queue(&mut st);
             sync_playback_to_ui(&win, &mut st);
             refresh_active_view(&win, &mut st);
+            let open_pl = win.get_selected_playlist_id().to_string();
+            if !open_pl.is_empty() {
+                refresh_playlist_detail_ui(&win, &db.borrow(), &st, &open_pl);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_play_playlist_track(move |playlist_id, start_idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let Ok(tracks) = db.borrow().list_playlist_tracks(playlist_id.as_str()) else {
+                return;
+            };
+            if tracks.is_empty() {
+                return;
+            }
+            let idx = (start_idx.max(0) as usize).min(tracks.len() - 1);
+            let mut st = ui_state.borrow_mut();
+            let _ = st.engine.load_queue(tracks, idx, true);
+            save_persisted_queue(&mut st);
+            sync_playback_to_ui(&win, &mut st);
+            refresh_active_view(&win, &mut st);
+            refresh_playlist_detail_ui(&win, &db.borrow(), &st, playlist_id.as_str());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_move_playlist_track(move |playlist_id, from_idx, to_idx| {
+            let Some(win) = weak.upgrade() else { return };
+            if from_idx < 0 || to_idx < 0 {
+                return;
+            }
+            let moved = move_playlist_track_by_visual_index(
+                &db.borrow(),
+                playlist_id.as_str(),
+                from_idx as usize,
+                to_idx as usize,
+            );
+            if moved {
+                let mut st = ui_state.borrow_mut();
+                refresh_library_cache(&win, &db.borrow(), &mut st);
+                refresh_active_view(&win, &mut st);
+                refresh_playlist_detail_ui(&win, &db.borrow(), &st, playlist_id.as_str());
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let db = Rc::clone(&db);
+        let ui_state = Rc::clone(&ui_state);
+        window.on_remove_playlist_track(move |playlist_id, entry_pos| {
+            let Some(win) = weak.upgrade() else { return };
+            if entry_pos < 0 {
+                return;
+            }
+            if db
+                .borrow()
+                .remove_playlist_entry(playlist_id.as_str(), entry_pos as usize)
+                .unwrap_or(false)
+            {
+                let mut st = ui_state.borrow_mut();
+                refresh_library_cache(&win, &db.borrow(), &mut st);
+                refresh_active_view(&win, &mut st);
+                refresh_playlist_detail_ui(&win, &db.borrow(), &st, playlist_id.as_str());
+            }
         });
     }
     {
@@ -1512,6 +1626,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         window.on_delete_playlist(move |playlist_id| {
             let Some(win) = weak.upgrade() else { return };
             if db.borrow().delete_playlist(playlist_id.as_str()).unwrap_or(false) {
+                if win.get_selected_playlist_id().as_str() == playlist_id.as_str() {
+                    win.set_selected_playlist_id(SharedString::new());
+                }
                 let mut st = ui_state.borrow_mut();
                 refresh_library_cache(&win, &db.borrow(), &mut st);
                 refresh_active_view(&win, &mut st);
@@ -2113,7 +2230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.eq_settings.enabled = s.equalizer_enabled;
                 let eq = st.eq_settings.clone();
                 st.engine.set_equalizer(eq.clone());
-                sync_eq_to_ui(&win, &eq);
+                sync_eq_to_ui(&win, &eq, &s);
             }
             st.engine.set_normalization(norm);
             if !s.normalization.eq_ignore_ascii_case("off") {
@@ -2138,15 +2255,96 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let path = settings_path.clone();
         window.on_select_eq_preset(move |preset_id| {
             let Some(win) = weak.upgrade() else { return };
-            let Some(preset) = find_builtin_preset(preset_id.as_str()) else {
+            let found = find_any_preset(&settings.borrow(), preset_id.as_str());
+            let Some((id, gains)) = found else {
                 return;
             };
             let mut st = ui_state.borrow_mut();
             st.eq_settings.enabled = true;
-            st.eq_settings.gains = preset.gains;
-            st.eq_settings.preset = Some(preset.id.to_string());
+            st.eq_settings.gains = gains;
+            st.eq_settings.preset = Some(id);
             win.set_eq_enabled(true);
             apply_eq_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(&settings);
+        let ui_state = Rc::clone(&ui_state);
+        let path = settings_path.clone();
+        window.on_save_eq_preset(move |preset_name| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let mut s = settings.borrow_mut();
+            match save_user_preset(&mut s, preset_name.as_str(), &st.eq_settings.gains) {
+                Ok(saved_key) => {
+                    let label = format_preset_label(&saved_key);
+                    st.eq_settings.preset = Some(saved_key);
+                    win.set_eq_save_name(SharedString::new());
+                    win.set_eq_save_open(false);
+                    apply_eq_and_save(&win, &mut st, &mut s, &path);
+                    set_status_notice(
+                        &win,
+                        &mut st,
+                        &format!("Saved EQ preset \"{label}\""),
+                        Some(Duration::from_secs(3)),
+                    );
+                }
+                Err(musicspin_core::Error::InvalidArgument(msg)) => {
+                    set_status_notice(&win, &mut st, &msg, Some(Duration::from_secs(4)));
+                }
+                Err(err) => {
+                    set_status_notice(
+                        &win,
+                        &mut st,
+                        &err.to_string(),
+                        Some(Duration::from_secs(4)),
+                    );
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let settings = Rc::clone(&settings);
+        let ui_state = Rc::clone(&ui_state);
+        let path = settings_path.clone();
+        window.on_delete_eq_preset(move |preset_id| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let mut s = settings.borrow_mut();
+            match delete_user_preset(&mut s, preset_id.as_str()) {
+                Ok(true) => {
+                    let label = format_preset_label(preset_id.as_str());
+                    if st
+                        .eq_settings
+                        .preset
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(preset_id.as_str()))
+                    {
+                        st.eq_settings.preset = matching_any_preset(&s, &st.eq_settings.gains);
+                    }
+                    apply_eq_and_save(&win, &mut st, &mut s, &path);
+                    set_status_notice(
+                        &win,
+                        &mut st,
+                        &format!("Deleted EQ preset \"{label}\""),
+                        Some(Duration::from_secs(3)),
+                    );
+                }
+                Ok(false) => {}
+                Err(musicspin_core::Error::InvalidArgument(msg)) => {
+                    set_status_notice(&win, &mut st, &msg, Some(Duration::from_secs(4)));
+                }
+                Err(err) => {
+                    set_status_notice(
+                        &win,
+                        &mut st,
+                        &err.to_string(),
+                        Some(Duration::from_secs(4)),
+                    );
+                }
+            }
         });
     }
     {
@@ -2161,12 +2359,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             let mut st = ui_state.borrow_mut();
+            let mut s = settings.borrow_mut();
             st.eq_settings.enabled = true;
             st.eq_settings.gains[idx] = f64::from(gain_db).clamp(-12.0, 12.0);
-            st.eq_settings.preset = matching_builtin_preset(&st.eq_settings.gains)
-                .map(|p| p.id.to_string());
+            st.eq_settings.preset = matching_any_preset(&s, &st.eq_settings.gains);
             win.set_eq_enabled(true);
-            apply_eq_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
+            apply_eq_and_save(&win, &mut st, &mut s, &path);
         });
     }
     {
@@ -2183,17 +2381,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             apply_eq_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
         });
     }
-
-    window.run()?;
-    {
-        let mut st = ui_state.borrow_mut();
-        save_persisted_queue(&mut st);
-        st.engine.stop();
-        st.tray = None;
-    }
-    drop(_ipc_server);
-    drop(_tray_lock);
-    Ok(())
 }
 
 fn save_persisted_queue(state: &mut UiState) {
@@ -2307,7 +2494,7 @@ fn drain_ipc_requests(
         }
         if mutation.equalizer {
             state.eq_settings = state.engine.equalizer();
-            sync_eq_to_ui(win, &state.eq_settings);
+            sync_eq_to_ui(win, &state.eq_settings, settings);
         }
         if mutation.library {
             state.thumb_cache.clear();
@@ -2336,6 +2523,9 @@ fn switch_view_mode(win: &MainWindow, _db: &LibraryDb, state: &mut UiState, mode
     if mode != 1 {
         win.set_selected_album_id(SharedString::new());
     }
+    if mode != 3 {
+        win.set_selected_playlist_id(SharedString::new());
+    }
     if mode == 5 {
         sync_stations_to_ui(win, state);
         sync_radio_builder_to_ui(win, state);
@@ -2344,6 +2534,62 @@ fn switch_view_mode(win: &MainWindow, _db: &LibraryDb, state: &mut UiState, mode
         win.set_radio_save_open(false);
     }
     refresh_active_view(win, state);
+}
+
+fn move_playlist_track_by_visual_index(
+    db: &LibraryDb,
+    playlist_id: &str,
+    from_visual: usize,
+    to_visual: usize,
+) -> bool {
+    let Ok(entries) = db.list_playlist_track_entries(playlist_id) else {
+        return false;
+    };
+    let (Some((from_pos, _)), Some((to_pos, _))) =
+        (entries.get(from_visual), entries.get(to_visual))
+    else {
+        return false;
+    };
+    db.move_playlist_entry(playlist_id, *from_pos, *to_pos).is_ok()
+}
+
+fn refresh_playlist_detail_ui(
+    win: &MainWindow,
+    db: &LibraryDb,
+    state: &UiState,
+    playlist_id: &str,
+) {
+    let Ok(Some(pl)) = db.find_playlist(playlist_id) else {
+        win.set_selected_playlist_id(SharedString::new());
+        win.set_playlist_detail_tracks(ModelRc::new(VecModel::from(Vec::<SongListItem>::new())));
+        return;
+    };
+    let entries = db.list_playlist_track_entries(&pl.id).unwrap_or_default();
+    let total_duration: f64 = entries.iter().map(|(_, t)| t.duration_seconds).sum();
+    let active_id = state.last_track_id.as_deref();
+    let items: Vec<SongListItem> = entries
+        .iter()
+        .map(|(entry_pos, t)| SongListItem {
+            row_index: *entry_pos as i32,
+            track_id: SharedString::from(t.id.as_str()),
+            title: SharedString::from(t.title.as_str()),
+            subtitle: SharedString::from(t.artist.as_str()),
+            duration: SharedString::from(format_duration(t.duration_seconds)),
+            active: active_id == Some(t.id.as_str()),
+            favorite: state.favorite_ids.contains(&t.id),
+            is_header: false,
+        })
+        .collect();
+    let subtitle = format!(
+        "{} {} · {}",
+        items.len(),
+        if items.len() == 1 { "track" } else { "tracks" },
+        format_duration_long(total_duration)
+    );
+    win.set_selected_playlist_id(SharedString::from(pl.id.as_str()));
+    win.set_selected_playlist_title(SharedString::from(pl.name.as_str()));
+    win.set_selected_playlist_subtitle(SharedString::from(subtitle));
+    win.set_playlist_detail_tracks(ModelRc::new(VecModel::from(items)));
 }
 
 fn start_radio_with_filter(
@@ -2713,8 +2959,8 @@ fn sync_output_devices_to_ui(win: &MainWindow, state: &UiState) {
     win.set_output_devices(ModelRc::new(VecModel::from(items)));
 }
 
-fn sync_eq_to_ui(win: &MainWindow, eq: &EqualizerSettings) {
-    let label = eq.display_preset_label();
+fn sync_eq_to_ui(win: &MainWindow, eq: &EqualizerSettings, settings: &AppSettings) {
+    let label = eq.display_preset_label_with_settings(settings);
     win.set_eq_preset_label(SharedString::from(label.as_str()));
 
     let headroom = eq.headroom_db(48_000);
@@ -2725,14 +2971,27 @@ fn sync_eq_to_ui(win: &MainWindow, eq: &EqualizerSettings) {
     };
     win.set_eq_headroom_text(SharedString::from(headroom_text));
 
-    let presets: Vec<EqPresetItem> = BUILTIN_PRESETS
+    let mut presets: Vec<EqPresetItem> = BUILTIN_PRESETS
         .iter()
         .map(|p| EqPresetItem {
             id: SharedString::from(p.id),
             label: SharedString::from(p.label),
             selected: eq.preset.as_deref() == Some(p.id),
+            is_user: false,
         })
         .collect();
+    for (id, _) in list_user_presets(settings) {
+        let selected = eq
+            .preset
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&id));
+        presets.push(EqPresetItem {
+            label: SharedString::from(format_preset_label(&id)),
+            id: SharedString::from(id),
+            selected,
+            is_user: true,
+        });
+    }
     win.set_eq_presets(ModelRc::new(VecModel::from(presets)));
 
     let bands: Vec<EqBandItem> = BAND_LABELS
@@ -2755,8 +3014,8 @@ fn apply_eq_and_save(
     let eq = state.eq_settings.clamped();
     state.eq_settings = eq.clone();
     state.engine.set_equalizer(eq.clone());
-    sync_eq_to_ui(win, &eq);
     eq.apply_to_app_settings(settings);
+    sync_eq_to_ui(win, &eq, settings);
     let _ = settings.save(path);
 }
 
@@ -4632,6 +4891,7 @@ mod tests {
             "chevron-left.svg",
             "close.svg",
             "equalizer.svg",
+            "export.svg",
             "filter.svg",
             "folder.svg",
             "hamburger.svg",
@@ -4899,5 +5159,786 @@ mod tests {
         b.recompute_suggestions(&tracks);
         assert!(b.suggestions.is_empty());
         assert_eq!(b.selected_suggestion, None);
+    }
+
+    #[test]
+    fn step_spindle_rpm_handles_spinup_coastdown_reversals_and_invalid_inputs() {
+        // Non-finite / zero / negative dt preserves valid current RPM (and clamps invalid current to 0)
+        assert_eq!(step_spindle_rpm(45.0, 100.0, 0.0), 45.0);
+        assert_eq!(step_spindle_rpm(45.0, 100.0, -0.5), 45.0);
+        assert_eq!(step_spindle_rpm(45.0, 100.0, f64::NAN), 45.0);
+        assert_eq!(step_spindle_rpm(f64::NAN, 45.0, 0.0), 0.0);
+        assert!(step_spindle_rpm(f64::NAN, 45.0, 0.016) > 0.0);
+        assert_eq!(step_spindle_rpm(-10.0, 45.0, 0.0), 0.0);
+        assert_eq!(step_spindle_rpm(0.0, f64::INFINITY, 0.1), 0.0);
+
+        // Smooth monotonic spin-up from rest to 45 RPM
+        let mut rpm = 0.0;
+        for _ in 0..40 {
+            let next = step_spindle_rpm(rpm, 45.0, 0.016);
+            assert!(next >= rpm && next <= 45.0, "non-monotonic spin-up: {rpm} -> {next}");
+            rpm = next;
+        }
+        assert!(rpm > 25.0, "expected meaningful acceleration after 0.64s, got {rpm}");
+        // Eventually snaps cleanly to exact target
+        for _ in 0..300 {
+            rpm = step_spindle_rpm(rpm, 45.0, 0.016);
+        }
+        assert_eq!(rpm, 45.0);
+
+        // Smooth damped coast-down to exact 0.0 (never negative)
+        let mut coast = 120.0;
+        for _ in 0..20 {
+            let next = step_spindle_rpm(coast, 0.0, 0.016);
+            assert!(next <= coast && next >= 0.0, "invalid coast-down: {coast} -> {next}");
+            coast = next;
+        }
+        assert!(coast < 120.0 && coast > 0.0);
+        for _ in 0..500 {
+            coast = step_spindle_rpm(coast, 0.0, 0.016);
+        }
+        assert_eq!(coast, 0.0);
+
+        // Rapid Play/Pause/Stop reversals stay smooth and bounded
+        let mid = step_spindle_rpm(0.0, 200.0, 0.15);
+        assert!(mid > 0.0 && mid < 200.0);
+        let paused = step_spindle_rpm(mid, 0.0, 0.10);
+        assert!(paused < mid && paused > 0.0);
+        let resumed = step_spindle_rpm(paused, 200.0, 0.10);
+        assert!(resumed > paused && resumed <= 200.0);
+
+        // Decelerating to a lower non-zero target (e.g. slider dragged from 300 -> 45 RPM)
+        let mut lowered = 300.0;
+        for _ in 0..300 {
+            lowered = step_spindle_rpm(lowered, 45.0, 0.016);
+            assert!(lowered >= 45.0 && lowered <= 300.0);
+        }
+        assert_eq!(lowered, 45.0);
+    }
+
+    fn write_tagged_wav(
+        path: &Path,
+        sample_rate: u32,
+        bits_per_sample: u16,
+        duration_secs: f32,
+        title: &str,
+        artist: &str,
+        album: &str,
+        genre: &str,
+        year: &str,
+        track_no: &str,
+    ) {
+        let channels: u16 = 2;
+        let bytes_per_sample = (bits_per_sample / 8) as usize;
+        let frames = ((sample_rate as f32) * duration_secs).max(1.0) as usize;
+        let data_len = frames * (channels as usize) * bytes_per_sample;
+        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let block_align = channels * (bits_per_sample / 8);
+
+        let mut info = Vec::new();
+        info.extend_from_slice(b"INFO");
+        for (tag, val) in [
+            (b"INAM", title),
+            (b"IART", artist),
+            (b"IPRD", album),
+            (b"IGNR", genre),
+            (b"ICRD", year),
+            (b"ITRK", track_no),
+        ] {
+            if !val.is_empty() {
+                let mut bytes = val.as_bytes().to_vec();
+                bytes.push(0); // null terminator
+                info.extend_from_slice(tag);
+                info.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                info.extend_from_slice(&bytes);
+                if bytes.len() % 2 == 1 {
+                    info.push(0);
+                }
+            }
+        }
+
+        let riff_payload_size = 4 + (8 + 16) + (8 + data_len) + (8 + info.len());
+        let mut buf = Vec::with_capacity(8 + riff_payload_size);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(riff_payload_size as u32).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&(data_len as u32).to_le_bytes());
+        buf.resize(buf.len() + data_len, 0u8);
+
+        buf.extend_from_slice(b"LIST");
+        buf.extend_from_slice(&(info.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&info);
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn move_playlist_track_by_visual_index_preserves_db_positions_with_missing_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let music = tmp.path().join("music");
+        let t1 = music.join("01_alpha.wav");
+        let t2 = music.join("02_beta.wav");
+        let t3 = music.join("03_gamma.wav");
+        write_tagged_wav(&t1, 44_100, 16, 0.25, "Alpha", "Artist A", "Alb", "Jazz", "1959", "1");
+        write_tagged_wav(&t2, 44_100, 16, 0.25, "Beta", "Artist A", "Alb", "Jazz", "1959", "2");
+        write_tagged_wav(&t3, 44_100, 16, 0.25, "Gamma", "Artist A", "Alb", "Jazz", "1959", "3");
+
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.add_folder(&music).unwrap();
+        db.scan_all_folders().unwrap();
+        let tracks = db.list_tracks(10).unwrap();
+        assert_eq!(tracks.len(), 3);
+
+        let pl = db.create_playlist("Mix").unwrap();
+        for t in &tracks {
+            db.add_track_to_playlist(&pl.id, t).unwrap();
+        }
+
+        // Remove the middle file from disk and rescan so playlist_entries has a dangling row at pos 1
+        std::fs::remove_file(&t2).unwrap();
+        db.scan_all_folders().unwrap();
+
+        let entries = db.list_playlist_track_entries(&pl.id).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, 0);
+        assert_eq!(entries[1].0, 2);
+        let first_id = entries[0].1.id.clone();
+        let second_id = entries[1].1.id.clone();
+
+        // Moving visual index 1 -> 0 must swap exact DB positions (2 -> 0), not fail or target missing row
+        assert!(move_playlist_track_by_visual_index(&db, &pl.id, 1, 0));
+        let after = db.list_playlist_track_entries(&pl.id).unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].1.id, second_id);
+        assert_eq!(after[1].1.id, first_id);
+
+        // Edge cases: out-of-bounds and unknown playlist return false cleanly
+        assert!(!move_playlist_track_by_visual_index(&db, &pl.id, 0, 99));
+        assert!(!move_playlist_track_by_visual_index(&db, &pl.id, 99, 0));
+        assert!(!move_playlist_track_by_visual_index(&db, "nonexistent", 0, 1));
+    }
+
+    type SlintTestJob = (Box<dyn FnOnce() + Send>, mpsc::Sender<std::thread::Result<()>>);
+
+    fn run_on_slint_test_thread<F: FnOnce() + Send + 'static>(f: F) {
+        static DISPATCH: std::sync::OnceLock<mpsc::Sender<SlintTestJob>> =
+            std::sync::OnceLock::new();
+        let tx = DISPATCH.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<SlintTestJob>();
+            thread::Builder::new()
+                .name("slint-headless-tests".into())
+                .spawn(move || {
+                    i_slint_backend_testing::init_no_event_loop();
+                    while let Ok((job, done)) = rx.recv() {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        let _ = done.send(res);
+                    }
+                })
+                .expect("spawn slint headless test thread");
+            tx
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send((Box::new(f), done_tx))
+            .expect("send job to slint headless test thread");
+        if let Err(payload) = done_rx.recv().expect("receive slint test result") {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    struct HeadlessApp {
+        _tmp: tempfile::TempDir,
+        win: MainWindow,
+        _db: Rc<RefCell<LibraryDb>>,
+        settings: Rc<RefCell<AppSettings>>,
+        ui_state: Rc<RefCell<UiState>>,
+        settings_path: PathBuf,
+        stations_path: PathBuf,
+    }
+
+    impl HeadlessApp {
+        fn new_with_library(populate_tracks: bool) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = DataDirectory::resolve(Some(tmp.path().join("data")));
+            data_dir.ensure_exists().unwrap();
+            let settings_path = data_dir.settings_file();
+            let stations_path = data_dir.stations_file();
+
+            let db = Rc::new(RefCell::new(LibraryDb::open(&data_dir.library_db()).unwrap()));
+            if populate_tracks {
+                let music = tmp.path().join("music");
+                write_tagged_wav(
+                    &music.join("Miles Davis/Kind of Blue/01 So What.wav"),
+                    96_000,
+                    24,
+                    0.5,
+                    "So What",
+                    "Miles Davis",
+                    "Kind of Blue",
+                    "Jazz; Modal",
+                    "1959",
+                    "1",
+                );
+                write_tagged_wav(
+                    &music.join("Miles Davis/Kind of Blue/02 Blue in Green.wav"),
+                    96_000,
+                    24,
+                    0.5,
+                    "Blue in Green",
+                    "Miles Davis",
+                    "Kind of Blue",
+                    "Jazz",
+                    "1959",
+                    "2",
+                );
+                write_tagged_wav(
+                    &music.join("Metallica/Black Album/01 Enter Sandman.wav"),
+                    44_100,
+                    16,
+                    0.5,
+                    "Enter Sandman",
+                    "Metallica",
+                    "Black Album",
+                    "Metal",
+                    "1991",
+                    "1",
+                );
+                write_tagged_wav(
+                    &music.join("Nirvana/Nevermind/01 Smells Like Teen Spirit.wav"),
+                    44_100,
+                    16,
+                    0.5,
+                    "Smells Like Teen Spirit",
+                    "Nirvana",
+                    "Nevermind",
+                    "Grunge, Rock",
+                    "1991",
+                    "1",
+                );
+                db.borrow().add_folder(&music).unwrap();
+                db.borrow().scan_all_folders().unwrap();
+            }
+
+            let settings = Rc::new(RefCell::new(AppSettings::default()));
+            let provider: Arc<dyn AudioOutputProvider> =
+                Arc::new(musicspin_core::audio::output::NullAudioProvider);
+            let engine = PlaybackEngine::new(provider);
+            let (thumb_tx, thumb_rx) = mpsc::channel::<ThumbReq>();
+            let (_thumb_res_tx, thumb_res_rx) = mpsc::channel::<ThumbRes>();
+            drop(thumb_rx);
+
+            let ui_state = Rc::new(RefCell::new(UiState {
+                engine,
+                current_accent: AccentPalette::default(),
+                last_track_id: None,
+                last_queue_sig: (0, None, false),
+                volume_pct: 100.0,
+                muted: false,
+                volume_in_db: false,
+                repeat_mode: RepeatMode::Off,
+                eq_settings: EqualizerSettings::default(),
+                watch_enabled: false,
+                watcher: LibraryWatcher::new(DEFAULT_WATCH_DEBOUNCE),
+                bg_scan_rx: None,
+                bg_scan_queued: false,
+                status_notice_until: None,
+                bg_loudness_running: true, // avoid spawning r128 background threads in unit tests
+                ipc_rx: None,
+                media_controls: None,
+                media_rx: None,
+                current_cover_path: None,
+                fallback_cover_rgba: None,
+                current_cover_rgba: None,
+                cached_blur_key: None,
+                spin_speed_rpm: 45.0,
+                tray: None,
+                last_tray_tooltip: APP_TRAY_NAME.to_string(),
+                last_tray_playing: false,
+                library_db_path: data_dir.library_db(),
+                queue_path: data_dir.queue_file(),
+                stations_path: stations_path.clone(),
+                covers_dir: data_dir.covers_dir(),
+                output_devices: vec![None],
+                default_device_name: "System default".to_string(),
+                configured_device: None,
+                device_refresh_rx: None,
+                thumb_cache: HashMap::new(),
+                thumb_pending: HashSet::new(),
+                thumb_tx,
+                thumb_rx: thumb_res_rx,
+                search_query: String::new(),
+                list_options: ListOptions::default(),
+                view_mode: 0,
+                all_tracks: Vec::new(),
+                all_albums: Vec::new(),
+                all_playlists: Vec::new(),
+                lossless_albums: HashSet::new(),
+                favorite_ids: HashSet::new(),
+                favorite_albums: HashSet::new(),
+                favorite_tracks: Vec::new(),
+                cached_queue_rows: Vec::new(),
+                queue_window: (0, 0),
+                queue_scroll_y: 0.0,
+                cached_album_rows: Vec::new(),
+                albums_window: (0, 0),
+                albums_scroll_y: 0.0,
+                cached_song_rows: Vec::new(),
+                songs_window: (0, 0),
+                songs_scroll_y: 0.0,
+                cached_fav_rows: Vec::new(),
+                favs_window: (0, 0),
+                favs_scroll_y: 0.0,
+                skins_dir: data_dir.skins_dir(),
+                available_skins: discover_skins_from_dirs(&[Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../skins")]),
+                radio_builder: RadioBuilderState::default(),
+                recent_stations_cache: Vec::new(),
+            }));
+
+            let win = MainWindow::new().unwrap();
+            apply_settings_to_ui(&win, &settings.borrow());
+            apply_volume_to_ui(&win, &ui_state.borrow());
+            {
+                let st = ui_state.borrow();
+                apply_disc_skin_to_ui(&win, &st, settings.borrow().disc_skin.as_deref());
+                sync_eq_to_ui(&win, &st.eq_settings, &settings.borrow());
+                sync_output_devices_to_ui(&win, &st);
+            }
+            refresh_library_cache(&win, &db.borrow(), &mut ui_state.borrow_mut());
+            load_initial_queue(&win, &db.borrow(), &mut ui_state.borrow_mut());
+            wire_window_callbacks(&win, &db, &settings, &ui_state, &data_dir, &settings_path);
+            let _ = win.show();
+            win.window().dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
+
+            Self {
+                _tmp: tmp,
+                win,
+                _db: db,
+                settings,
+                ui_state,
+                settings_path,
+                stations_path,
+            }
+        }
+    }
+
+    impl Drop for HeadlessApp {
+        fn drop(&mut self) {
+            self.ui_state.borrow_mut().engine.stop();
+        }
+    }
+
+    #[test]
+    fn headless_radio_builder_end_to_end_and_edge_cases() {
+        run_on_slint_test_thread(|| {
+            let app = HeadlessApp::new_with_library(true);
+            let w = &app.win;
+
+        // Switch to Radio tab -> sees all 4 tracks
+        w.invoke_select_view_mode(5);
+        assert_eq!(w.get_view_mode(), 5);
+        assert_eq!(w.get_radio_match_count(), 4);
+        assert_eq!(w.get_radio_draft_error().as_str(), "");
+        assert!(!w.get_radio_on_air());
+
+        // Type "ja" -> autocomplete suggests Jazz (2 tracks)
+        w.set_radio_filter_query("ja".into());
+        w.invoke_radio_query_edited("ja".into());
+        let sugs = w.get_radio_suggestions();
+        assert!(sugs.row_count() >= 1);
+        assert_eq!(sugs.row_data(0).unwrap().value.as_str(), "Jazz");
+        assert_eq!(sugs.row_data(0).unwrap().count, 2);
+
+        // Keyboard Up/Down wrapping
+        assert_eq!(w.get_radio_suggestion_index(), -1);
+        w.invoke_step_radio_suggestion(1);
+        assert_eq!(w.get_radio_suggestion_index(), 0);
+        w.invoke_step_radio_suggestion(-1);
+        assert_eq!(w.get_radio_suggestion_index(), (sugs.row_count() as i32) - 1);
+        w.invoke_step_radio_suggestion(1);
+        assert_eq!(w.get_radio_suggestion_index(), 0);
+
+        // Enter commits highlighted suggestion as chip, clears input, updates match count to 2
+        w.invoke_commit_radio_query();
+        assert_eq!(w.get_radio_filter_query().as_str(), "");
+        assert_eq!(w.get_radio_chips().row_count(), 1);
+        assert_eq!(w.get_radio_chips().row_data(0).unwrap().label.as_str(), "Jazz");
+        assert!(!w.get_radio_chips().row_data(0).unwrap().excluded);
+        assert_eq!(w.get_radio_match_count(), 2);
+
+        // Flip chip to exclude -> matches the 2 non-Jazz tracks (Metallica + Nirvana)
+        w.invoke_toggle_radio_chip(0);
+        assert!(w.get_radio_chips().row_data(0).unwrap().excluded);
+        assert_eq!(w.get_radio_chips().row_data(0).unwrap().label.as_str(), "−Jazz");
+        assert_eq!(w.get_radio_match_count(), 2);
+
+        // Invalid syntax sets inline error and prevents starting radio or preparing save
+        w.set_radio_filter_query("bpm:120".into());
+        w.invoke_radio_query_edited("bpm:120".into());
+        assert!(!w.get_radio_draft_error().is_empty());
+        w.invoke_start_custom_radio();
+        assert!(!w.get_radio_on_air());
+        w.invoke_prepare_save_station();
+        assert!(!w.get_radio_save_open());
+
+        // Clear invalid draft, add "-genre:Metal" + "90s" -> 1 match (Nirvana)
+        w.set_radio_filter_query("-genre:Metal".into());
+        w.invoke_radio_query_edited("-genre:Metal".into());
+        assert_eq!(w.get_radio_draft_error().as_str(), "");
+        assert_eq!(w.get_radio_match_count(), 1);
+        w.invoke_commit_radio_query();
+        assert_eq!(w.get_radio_chips().row_count(), 2);
+
+        // Edge case: 0-match filter (Hi-Res + excluded Jazz + excluded Metal -> 0 tracks) refuses to start
+        w.invoke_toggle_radio_flag(0); // Hi-Res on
+        assert!(w.get_radio_hires_only());
+        assert_eq!(w.get_radio_match_count(), 0);
+        w.invoke_start_custom_radio();
+        assert!(!w.get_radio_on_air());
+        w.invoke_toggle_radio_flag(0); // Hi-Res off -> back to 1 match
+        assert_eq!(w.get_radio_match_count(), 1);
+
+        // Save station prompt pre-fills description, saves to disk, and shows in Saved list
+        w.invoke_prepare_save_station();
+        assert!(w.get_radio_save_open());
+        assert!(!w.get_radio_save_name().is_empty());
+        w.invoke_save_custom_station("90s Alt".into());
+        assert_eq!(w.get_saved_stations().row_count(), 1);
+        assert_eq!(w.get_saved_stations().row_data(0).unwrap().name.as_str(), "90s Alt");
+        assert!(StationsFile::load(&app.stations_path).unwrap().saved.len() == 1);
+
+        // Start custom radio -> on air, then end radio -> recorded in Recent stations
+        w.invoke_start_custom_radio();
+        assert!(w.get_radio_on_air());
+        w.invoke_end_radio();
+        assert!(!w.get_radio_on_air());
+        assert_eq!(w.get_recent_stations().row_count(), 1);
+
+        // Clear all filters, then load saved station back into builder
+        w.invoke_clear_radio_filters();
+        assert_eq!(w.get_radio_chips().row_count(), 0);
+        assert_eq!(w.get_radio_match_count(), 4);
+        w.invoke_load_saved_station("90s Alt".into());
+        assert_eq!(w.get_radio_chips().row_count(), 2);
+        assert_eq!(w.get_radio_match_count(), 1);
+
+        // Out-of-bounds / negative indices safely no-op
+        w.invoke_pick_radio_suggestion(-1, false);
+        w.invoke_pick_radio_suggestion(99, true);
+        w.invoke_toggle_radio_chip(-1);
+        w.invoke_toggle_radio_chip(99);
+        w.invoke_remove_radio_chip(-1);
+        w.invoke_remove_radio_chip(99);
+        w.invoke_start_recent_station(-1);
+        w.invoke_start_recent_station(99);
+        w.invoke_load_recent_station(99);
+        assert_eq!(w.get_radio_chips().row_count(), 2);
+
+        // Replay recent station & delete saved station
+        w.invoke_start_recent_station(0);
+        assert!(w.get_radio_on_air());
+        w.invoke_end_radio();
+        w.invoke_delete_saved_station("90s Alt".into());
+        assert_eq!(w.get_saved_stations().row_count(), 0);
+        });
+    }
+
+    #[test]
+    fn headless_custom_eq_presets_end_to_end_and_edge_cases() {
+        run_on_slint_test_thread(|| {
+            let app = HeadlessApp::new_with_library(false);
+            let w = &app.win;
+
+        // Initial state: Flat, disabled, only built-in presets
+        let builtin_count = w.get_eq_presets().row_count();
+        assert_eq!(builtin_count, BUILTIN_PRESETS.len());
+        assert_eq!(w.get_eq_preset_label().as_str(), "Flat");
+        assert!(!w.get_eq_enabled());
+
+        // Adjust band with extreme value -> clamps to +12 dB, enables EQ, shows headroom, label = Custom
+        w.invoke_set_eq_band(0, 99.0);
+        w.invoke_set_eq_band(9, -99.0);
+        assert!(w.get_eq_enabled());
+        assert_eq!(w.get_eq_preset_label().as_str(), "Custom");
+        assert!(!w.get_eq_headroom_text().is_empty());
+        assert_eq!(w.get_eq_bands().row_data(0).unwrap().gain_db, 12.0);
+        assert_eq!(w.get_eq_bands().row_data(9).unwrap().gain_db, -12.0);
+
+        // Out-of-bounds band index safely no-ops
+        w.invoke_set_eq_band(-1, 5.0);
+        w.invoke_set_eq_band(99, 5.0);
+
+        // Attempting to overwrite a built-in preset or empty name fails with status notice
+        w.invoke_save_eq_preset("Rock".into());
+        assert!(w.get_status_notice_text().as_str().contains("built-in"));
+        assert_eq!(w.get_eq_presets().row_count(), builtin_count);
+        w.invoke_save_eq_preset("   ".into());
+        assert_eq!(w.get_eq_presets().row_count(), builtin_count);
+
+        // Save valid custom preset -> persists to disk, appears in dropdown with is_user=true
+        w.set_eq_save_open(true);
+        w.invoke_save_eq_preset("Late Night".into());
+        assert!(!w.get_eq_save_open());
+        assert_eq!(w.get_eq_preset_label().as_str(), "Late Night");
+        assert_eq!(w.get_eq_presets().row_count(), builtin_count + 1);
+        let user_item = w.get_eq_presets().row_data(builtin_count).unwrap();
+        assert_eq!(user_item.id.as_str(), "late-night");
+        assert_eq!(user_item.label.as_str(), "Late Night");
+        assert!(user_item.is_user);
+        assert!(user_item.selected);
+        let disk = AppSettings::load(&app.settings_path).unwrap();
+        assert!(disk.equalizer_presets.as_ref().unwrap().contains_key("late-night"));
+
+        // Reset to Flat, then re-select custom preset -> restores exact gains
+        w.invoke_reset_eq();
+        assert_eq!(w.get_eq_preset_label().as_str(), "Flat");
+        assert_eq!(w.get_eq_bands().row_data(0).unwrap().gain_db, 0.0);
+        w.invoke_select_eq_preset("late-night".into());
+        assert_eq!(w.get_eq_preset_label().as_str(), "Late Night");
+        assert_eq!(w.get_eq_bands().row_data(0).unwrap().gain_db, 12.0);
+        assert_eq!(w.get_eq_bands().row_data(9).unwrap().gain_db, -12.0);
+
+        // Selecting unknown preset or deleting built-in preset is safely rejected
+        w.invoke_select_eq_preset("does-not-exist".into());
+        assert_eq!(w.get_eq_preset_label().as_str(), "Late Night");
+        w.invoke_delete_eq_preset("flat".into());
+        assert!(w.get_status_notice_text().as_str().contains("built-in"));
+        assert_eq!(w.get_eq_presets().row_count(), builtin_count + 1);
+
+        // Delete active custom preset -> removed from dropdown & disk, label falls back to Custom while gains stay
+        w.invoke_delete_eq_preset("late-night".into());
+        assert_eq!(w.get_eq_presets().row_count(), builtin_count);
+        assert_eq!(w.get_eq_preset_label().as_str(), "Custom");
+        assert_eq!(w.get_eq_bands().row_data(0).unwrap().gain_db, 12.0);
+        });
+    }
+
+    #[test]
+    fn headless_playlist_and_album_drilldown_end_to_end_and_edge_cases() {
+        run_on_slint_test_thread(|| {
+            let app = HeadlessApp::new_with_library(true);
+            let w = &app.win;
+
+        // Save queue (4 tracks) as a playlist
+        w.invoke_save_queue_as_playlist("My Mix".into());
+        w.invoke_select_view_mode(3);
+        assert_eq!(w.get_playlists_list().row_count(), 1);
+        let pl_id = w.get_playlists_list().row_data(0).unwrap().playlist_id;
+
+        // Open playlist drill-down
+        w.invoke_open_playlist(pl_id.clone());
+        assert_eq!(w.get_selected_playlist_id().as_str(), pl_id.as_str());
+        assert_eq!(w.get_selected_playlist_title().as_str(), "My Mix");
+        assert!(w.get_selected_playlist_subtitle().as_str().starts_with("4 tracks"));
+        assert_eq!(w.get_playlist_detail_tracks().row_count(), 4);
+
+        // Play specific track inside playlist (index 2) -> active flag updates in detail view
+        let third_id = w.get_playlist_detail_tracks().row_data(2).unwrap().track_id;
+        w.invoke_play_playlist_track(pl_id.clone(), 2);
+        assert!(w.get_playing());
+        assert!(w.get_playlist_detail_tracks().row_data(2).unwrap().active);
+        assert_eq!(
+            app.ui_state.borrow().last_track_id.as_deref(),
+            Some(third_id.as_str())
+        );
+
+        // Edge case: negative & out-of-bounds play index clamp safely without panic
+        w.invoke_play_playlist_track(pl_id.clone(), -5);
+        assert!(w.get_playlist_detail_tracks().row_data(0).unwrap().active);
+        w.invoke_play_playlist_track(pl_id.clone(), 999);
+        assert!(w.get_playlist_detail_tracks().row_data(3).unwrap().active);
+
+        // Toggle favorite while playlist detail is open -> heart updates live in detail list
+        let first_id = w.get_playlist_detail_tracks().row_data(0).unwrap().track_id;
+        assert!(!w.get_playlist_detail_tracks().row_data(0).unwrap().favorite);
+        w.invoke_toggle_favorite(first_id.clone());
+        assert!(w.get_playlist_detail_tracks().row_data(0).unwrap().favorite);
+
+        // Reorder track 0 -> 1 inside playlist detail
+        let second_id = w.get_playlist_detail_tracks().row_data(1).unwrap().track_id;
+        w.invoke_move_playlist_track(pl_id.clone(), 0, 1);
+        assert_eq!(w.get_playlist_detail_tracks().row_data(0).unwrap().track_id, second_id);
+        assert_eq!(w.get_playlist_detail_tracks().row_data(1).unwrap().track_id, first_id);
+
+        // Out-of-bounds move/remove safely no-op
+        w.invoke_move_playlist_track(pl_id.clone(), -1, 0);
+        w.invoke_move_playlist_track(pl_id.clone(), 0, 99);
+        w.invoke_remove_playlist_track(pl_id.clone(), -1);
+        w.invoke_remove_playlist_track(pl_id.clone(), 99);
+        assert_eq!(w.get_playlist_detail_tracks().row_count(), 4);
+
+        // Remove track by entry position -> shrinks to 3 tracks and updates subtitle
+        let pos0 = w.get_playlist_detail_tracks().row_data(0).unwrap().row_index;
+        w.invoke_remove_playlist_track(pl_id.clone(), pos0);
+        assert_eq!(w.get_playlist_detail_tracks().row_count(), 3);
+        assert!(w.get_selected_playlist_subtitle().as_str().starts_with("3 tracks"));
+
+        // Deleting currently open playlist clears selected_playlist_id
+        w.invoke_delete_playlist(pl_id.clone());
+        assert_eq!(w.get_selected_playlist_id().as_str(), "");
+        assert_eq!(w.get_playlists_list().row_count(), 0);
+
+        // Opening nonexistent playlist clears state safely
+        w.invoke_open_playlist("ghost-playlist".into());
+        assert_eq!(w.get_selected_playlist_id().as_str(), "");
+
+        // Album drill-down & tab switching resets selected album
+        w.invoke_select_view_mode(1);
+        assert_eq!(w.get_albums_total_rows(), 3);
+        let first_alb_id = w.get_albums_list().row_data(0).unwrap().album_id;
+        w.invoke_open_album(first_alb_id.clone());
+        assert_eq!(w.get_selected_album_id(), first_alb_id);
+        assert!(w.get_album_detail_tracks().row_count() >= 1);
+        w.invoke_select_view_mode(0);
+        assert_eq!(w.get_selected_album_id().as_str(), "");
+        });
+    }
+
+    fn dispatch_key(win: &MainWindow, text: impl Into<SharedString>) {
+        let t: SharedString = text.into();
+        win.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: t.clone() });
+        win.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: t });
+    }
+
+    fn dispatch_ctrl_key(win: &MainWindow, text: impl Into<SharedString>) {
+        let ctrl: SharedString = slint::platform::Key::Control.into();
+        win.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: ctrl.clone() });
+        dispatch_key(win, text);
+        win.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: ctrl });
+    }
+
+    #[test]
+    fn headless_playback_queue_search_settings_and_keyboard_shortcuts() {
+        run_on_slint_test_thread(|| {
+            let app = HeadlessApp::new_with_library(true);
+            let w = &app.win;
+
+        // Initial queue loaded with 4 tracks, stopped
+        assert_eq!(w.get_queue_total_rows(), 4);
+        assert!(!w.get_playing());
+
+        // Space shortcut toggles play/pause via real Slint key dispatch
+        dispatch_key(w, " ");
+        assert!(w.get_playing());
+        dispatch_key(w, " ");
+        assert!(!w.get_playing());
+
+        // Ctrl+Down / Ctrl+Up step volume by 1% via real Slint modifier key dispatch
+        assert_eq!(w.get_volume_text().as_str(), "100%");
+        dispatch_ctrl_key(w, slint::platform::Key::DownArrow);
+        assert_eq!(w.get_volume_text().as_str(), "99%");
+        dispatch_ctrl_key(w, slint::platform::Key::UpArrow);
+        assert_eq!(w.get_volume_text().as_str(), "100%");
+
+        // Ctrl+, toggles Settings dialog open and closed
+        assert!(!w.get_settings_open());
+        dispatch_ctrl_key(w, ",");
+        assert!(w.get_settings_open());
+        dispatch_ctrl_key(w, ",");
+        assert!(!w.get_settings_open());
+
+        // Volume typed, mute, and dB unit toggle (including invalid input ignored)
+        w.invoke_set_volume_typed("50%".into());
+        assert_eq!(w.get_volume_text().as_str(), "50%");
+        w.invoke_set_volume_typed("not-a-volume".into());
+        assert_eq!(w.get_volume_text().as_str(), "50%");
+        w.invoke_toggle_mute();
+        assert!(w.get_muted());
+        assert_eq!(w.get_volume_icon_state(), 0);
+        w.invoke_toggle_mute();
+        assert!(!w.get_muted());
+
+        // Repeat cycle 0 -> 1 -> 2 -> 0 & shuffle toggle
+        assert_eq!(w.get_repeat_mode(), 0);
+        w.invoke_cycle_repeat();
+        assert_eq!(w.get_repeat_mode(), 1);
+        w.invoke_cycle_repeat();
+        assert_eq!(w.get_repeat_mode(), 2);
+        w.invoke_cycle_repeat();
+        assert_eq!(w.get_repeat_mode(), 0);
+        w.invoke_toggle_shuffle();
+        assert!(w.get_shuffle());
+
+        // Queue reorder, remove, and clear (plus out-of-bounds safety)
+        let q0 = w.get_queue_tracks().row_data(0).unwrap().track_id;
+        let q1 = w.get_queue_tracks().row_data(1).unwrap().track_id;
+        w.invoke_move_queue_track(0, 1);
+        assert_eq!(w.get_queue_tracks().row_data(0).unwrap().track_id, q1);
+        assert_eq!(w.get_queue_tracks().row_data(1).unwrap().track_id, q0);
+        w.invoke_move_queue_track(-1, 99);
+        w.invoke_remove_queue_track(99);
+        w.invoke_remove_queue_track(3);
+        assert_eq!(w.get_queue_total_rows(), 3);
+        w.invoke_clear_queue();
+        assert_eq!(w.get_queue_total_rows(), 0);
+        assert_eq!(w.get_track_title().as_str(), "No track loaded");
+
+        // Search & Hi-Res filter in All Songs
+        w.invoke_select_view_mode(2);
+        assert_eq!(w.get_songs_total_rows(), 4);
+        w.set_filter_mode(1); // Hi-Res only
+        w.invoke_filter_changed();
+        assert_eq!(w.get_songs_total_rows(), 2); // Only the 2 Miles Davis 96k/24b tracks
+        w.set_search_query("nonexistent-xyz".into());
+        w.invoke_search_changed("nonexistent-xyz".into());
+        assert_eq!(w.get_songs_total_rows(), 0);
+
+        // Disc skin selection: Jewel case, bundled SVG skin, and invalid skin fallback to Full disc
+        w.invoke_select_disc_skin(JEWEL_CASE_SKIN_ID.into());
+        assert!(w.get_jewel_case_active());
+        assert!(!w.get_skin_active());
+        w.invoke_select_disc_skin("cd-graphite-square".into());
+        assert!(!w.get_jewel_case_active());
+        assert!(w.get_skin_active());
+        w.invoke_select_disc_skin("invalid-skin-id".into());
+        assert!(!w.get_jewel_case_active());
+        assert!(!w.get_skin_active());
+
+        // Settings spin speed clamping & Escape priority chain
+        w.set_spin_speed_rpm(999);
+        w.invoke_settings_changed();
+        assert_eq!(app.settings.borrow().spin_speed_rpm, MAX_SPIN_SPEED_RPM);
+
+        w.set_settings_open(true);
+        w.set_eq_save_open(true);
+        w.set_eq_preset_dropdown_open(true);
+        // Escape 1: closes eq-save-open first (keeps settings open)
+        dispatch_key(w, slint::platform::Key::Escape);
+        assert!(!w.get_eq_save_open());
+        assert!(w.get_settings_open());
+        // Escape 2: closes eq-preset-dropdown-open
+        dispatch_key(w, slint::platform::Key::Escape);
+        assert!(!w.get_eq_preset_dropdown_open());
+        assert!(w.get_settings_open());
+        // Escape 3: closes settings-open
+        dispatch_key(w, slint::platform::Key::Escape);
+        assert!(!w.get_settings_open());
+
+        // Real Down/Escape keys navigate & dismiss Radio suggestions dropdown
+        w.invoke_select_view_mode(5);
+        w.invoke_toggle_radio_facet(1);
+        assert!(w.get_radio_suggestions().row_count() > 0);
+        dispatch_key(w, slint::platform::Key::DownArrow);
+        assert_eq!(w.get_radio_suggestion_index(), 0);
+        dispatch_key(w, slint::platform::Key::Escape);
+        assert_eq!(w.get_radio_suggestions().row_count(), 0);
+        });
     }
 }

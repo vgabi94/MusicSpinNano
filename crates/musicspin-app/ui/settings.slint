@@ -6,7 +6,7 @@ import {
     Hairline, ToggleSwitch, IconButton, ListScrollBar, SettingRow, HorizontalSlider
 } from "components.slint";
 import {
-    IconAppearance, IconFolder, IconVolume, IconEqualizer, IconClose, IconChevronDown
+    IconAppearance, IconFolder, IconVolume, IconEqualizer, IconClose, IconChevronDown, IconTrash
 } from "icons.slint";
 
 export component SettingsDialog inherits Rectangle {
@@ -47,6 +47,8 @@ export component SettingsDialog inherits Rectangle {
     in property <string> eq-preset-label: "Flat";
     in property <[EqPresetItem]> eq-presets: [];
     in-out property <bool> eq-preset-dropdown-open: false;
+    in-out property <bool> eq-save-open: false;
+    in-out property <string> eq-save-name: "";
     in property <[EqBandItem]> eq-bands: [];
 
     in-out property <string> hover-info-text: "";
@@ -63,7 +65,10 @@ export component SettingsDialog inherits Rectangle {
     callback select-output-device(int);
     callback set-eq-band(int, float);
     callback select-eq-preset(string);
+    callback save-eq-preset(string);
+    callback delete-eq-preset(string);
     callback reset-eq();
+    callback focus-main();
 
     background: #06070a55;
     TouchArea { clicked => { root.close(); } }
@@ -834,9 +839,9 @@ export component SettingsDialog inherits Rectangle {
                         Hairline {}
 
                         HorizontalLayout {
-                            spacing: 6px;
+                            spacing: 5px;
 
-                            Text {
+                            if root.queue-open : Text {
                                 horizontal-stretch: 1;
                                 text: "Preset";
                                 color: Palette.fg-secondary;
@@ -845,7 +850,8 @@ export component SettingsDialog inherits Rectangle {
                             }
 
                             Rectangle {
-                                width: root.queue-open ? 118px : 82px;
+                                horizontal-stretch: root.queue-open ? 0 : 1;
+                                width: root.queue-open ? 114px : 82px;
                                 height: 24px;
                                 border-radius: 6px;
                                 background: root.eq-preset-dropdown-open ? Palette.row-active : (eq-dd-ta.has-hover ? Palette.control-hover : Palette.control-well);
@@ -873,7 +879,10 @@ export component SettingsDialog inherits Rectangle {
                                     }
                                 }
                                 eq-dd-ta := TouchArea {
-                                    clicked => { root.eq-preset-dropdown-open = !root.eq-preset-dropdown-open; }
+                                    clicked => {
+                                        root.eq-save-open = false;
+                                        root.eq-preset-dropdown-open = !root.eq-preset-dropdown-open;
+                                    }
                                     changed has-hover => {
                                         root.hover-info-text = self.has-hover ? root.eq-preset-label : "";
                                     }
@@ -881,7 +890,35 @@ export component SettingsDialog inherits Rectangle {
                             }
 
                             Rectangle {
-                                width: 42px; height: 24px;
+                                width: 38px; height: 24px;
+                                border-radius: 6px;
+                                background: root.eq-save-open ? Palette.control-active : (eq-sv-ta.has-hover ? Palette.control-hover : Palette.control-well);
+                                border-width: 1px;
+                                border-color: root.eq-save-open ? root.accent.transparentize(0.4) : Palette.hairline;
+                                Text {
+                                    text: "Save";
+                                    color: root.eq-save-open ? root.accent : Palette.fg-secondary;
+                                    font-size: 10px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: 100%; height: 100%;
+                                }
+                                eq-sv-ta := TouchArea {
+                                    clicked => {
+                                        root.eq-preset-dropdown-open = false;
+                                        root.eq-save-open = !root.eq-save-open;
+                                        if (root.eq-save-open) {
+                                            root.eq-save-name = "";
+                                        }
+                                    }
+                                    changed has-hover => {
+                                        root.hover-info-text = self.has-hover ? "Save current EQ as custom preset" : "";
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 36px; height: 24px;
                                 border-radius: 6px;
                                 background: eq-rst-ta.has-hover ? Palette.control-hover : Palette.control-well;
                                 border-width: 1px; border-color: Palette.hairline;
@@ -896,10 +933,103 @@ export component SettingsDialog inherits Rectangle {
                                 eq-rst-ta := TouchArea {
                                     clicked => {
                                         root.eq-preset-dropdown-open = false;
+                                        root.eq-save-open = false;
                                         root.reset-eq();
                                     }
                                     changed has-hover => {
                                         root.hover-info-text = self.has-hover ? "Reset to 0 dB" : "";
+                                    }
+                                }
+                            }
+                        }
+
+                        // Inline Save Custom EQ Preset bar
+                        if root.eq-save-open : Rectangle {
+                            height: 26px;
+                            border-radius: 6px;
+                            background: Palette.search-bg;
+                            border-width: 1px;
+                            border-color: root.accent.transparentize(0.45);
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 4px;
+                                spacing: 4px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    if root.eq-save-name == "" : Text {
+                                        width: 100%; height: 100%;
+                                        text: "Custom preset name…";
+                                        color: Palette.fg-dim;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    TextInput {
+                                        width: 100%; height: 100%;
+                                        text <=> root.eq-save-name;
+                                        color: Palette.fg-primary;
+                                        font-size: 10.5px;
+                                        single-line: true;
+                                        vertical-alignment: center;
+                                        selection-background-color: root.accent.transparentize(0.6);
+                                        accepted => {
+                                            if (root.eq-save-name != "") {
+                                                root.save-eq-preset(root.eq-save-name);
+                                                root.focus-main();
+                                            }
+                                        }
+                                        key-pressed(ev) => {
+                                            if (ev.text == Key.Escape) {
+                                                root.eq-save-open = false;
+                                                root.focus-main();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 38px; height: 18px;
+                                        border-radius: 4px;
+                                        background: root.accent;
+                                        Text {
+                                            text: "Save";
+                                            color: #ffffff;
+                                            font-size: 9.5px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            width: 100%; height: 100%;
+                                        }
+                                        TouchArea {
+                                            clicked => {
+                                                if (root.eq-save-name != "") {
+                                                    root.save-eq-preset(root.eq-save-name);
+                                                    root.focus-main();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 18px; height: 18px;
+                                        border-radius: 4px;
+                                        background: cancel-eq-ta.has-hover ? Palette.control-hover : transparent;
+                                        IconClose { x: 4px; y: 4px; tint: Palette.fg-muted; }
+                                        cancel-eq-ta := TouchArea {
+                                            clicked => {
+                                                root.eq-save-open = false;
+                                                root.focus-main();
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -914,9 +1044,12 @@ export component SettingsDialog inherits Rectangle {
                             border-color: Palette.hairline;
                             opacity: root.eq-enabled ? 1.0 : 0.45;
 
-                            // 0 dB center reference hairline
+                            // 0 dB center reference hairline (aligned dynamically with band track midpoint)
                             Rectangle {
-                                x: 8px; y: 61px; width: parent.width - 16px; height: 1px;
+                                x: 8px;
+                                y: 14px + max(40px, parent.height - 46px) / 2 - 0.5px;
+                                width: parent.width - 16px;
+                                height: 1px;
                                 background: Palette.slider-track;
                             }
 
@@ -1014,7 +1147,7 @@ export component SettingsDialog inherits Rectangle {
 
                     if root.eq-preset-dropdown-open : Rectangle {
                         property <length> list-h: min(148px, max(28px, root.eq-presets.length * 24px + 8px));
-                        width: 146px;
+                        width: 162px;
                         x: parent.width - self.width - 16px;
                         y: 68px;
                         height: self.list-h;
@@ -1033,13 +1166,15 @@ export component SettingsDialog inherits Rectangle {
                                 horizontal-stretch: 1;
                                 content-height: root.eq-presets.length * 24px;
 
-                                for p[idx] in root.eq-presets : Rectangle {
+                                for p[idx] in root.eq-presets : eqprow := Rectangle {
+                                    property <bool> del-hovered: false;
+                                    property <bool> row-hovered: eqp-ta.has-hover || self.del-hovered;
                                     x: 0;
                                     y: idx * 24px;
                                     width: parent.width;
                                     height: 22px;
                                     border-radius: 5px;
-                                    background: p.selected ? Palette.row-active : (eqp-ta.has-hover ? Palette.control-hover : transparent);
+                                    background: p.selected ? Palette.row-active : (self.row-hovered ? Palette.control-hover : transparent);
 
                                     eqp-ta := TouchArea {
                                         clicked => {
@@ -1050,8 +1185,8 @@ export component SettingsDialog inherits Rectangle {
 
                                     HorizontalLayout {
                                         padding-left: 6px;
-                                        padding-right: 6px;
-                                        spacing: 6px;
+                                        padding-right: 4px;
+                                        spacing: 0px;
 
                                         VerticalLayout {
                                             alignment: center;
@@ -1064,14 +1199,52 @@ export component SettingsDialog inherits Rectangle {
                                             }
                                         }
 
-                                        Text {
+                                        HorizontalLayout {
                                             horizontal-stretch: 1;
-                                            text: p.label;
-                                            color: p.selected ? Palette.fg-primary : Palette.fg-secondary;
-                                            font-size: 10.5px;
-                                            font-weight: p.selected ? 600 : 400;
-                                            vertical-alignment: center;
-                                            overflow: elide;
+                                            padding-left: 6px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: p.label;
+                                                color: p.selected ? Palette.fg-primary : Palette.fg-secondary;
+                                                font-size: 10.5px;
+                                                font-weight: p.selected ? 600 : 400;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        if p.is-user && !eqprow.row-hovered : HorizontalLayout {
+                                            horizontal-stretch: 0;
+                                            padding-left: 4px;
+                                            Text {
+                                                text: "User";
+                                                color: Palette.fg-dim;
+                                                font-size: 8.5px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        if p.is-user : VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: eqprow.row-hovered ? 20px : 0px;
+                                                height: 18px;
+                                                clip: true;
+                                                Rectangle {
+                                                    x: 2px; y: 0; width: 18px; height: 18px;
+                                                    border-radius: 4px;
+                                                    background: eqprow.del-hovered ? Palette.control-active : transparent;
+                                                    IconTrash { x: 3px; y: 3px; tint: eqprow.del-hovered ? Palette.fg-primary : Palette.fg-muted; }
+                                                    TouchArea {
+                                                        enabled: eqprow.row-hovered;
+                                                        clicked => { root.delete-eq-preset(p.id); }
+                                                        changed has-hover => {
+                                                            eqprow.del-hovered = self.has-hover;
+                                                            root.hover-info-text = self.has-hover ? ("Delete preset \"" + p.label + "\"") : "";
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

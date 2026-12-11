@@ -106,6 +106,67 @@ pub fn matching_builtin_preset(gains: &[f64; BAND_COUNT]) -> Option<&'static Equ
     })
 }
 
+pub fn format_preset_label(key: &str) -> String {
+    if let Some(p) = find_builtin_preset(key) {
+        return p.label.to_string();
+    }
+    key.split(['-', '_', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut s = first.to_uppercase().to_string();
+                    s.push_str(chars.as_str());
+                    s
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn list_user_presets(settings: &AppSettings) -> Vec<(String, [f64; BAND_COUNT])> {
+    let Some(map) = settings.equalizer_presets.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in map {
+        let key = normalize_preset_name(k);
+        if key.is_empty() || find_builtin_preset(&key).is_some() || v.len() != BAND_COUNT {
+            continue;
+        }
+        let mut arr = [0.0; BAND_COUNT];
+        for (i, &g) in v.iter().enumerate() {
+            arr[i] = if g.is_finite() {
+                g.clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+            } else {
+                0.0
+            };
+        }
+        if !out.iter().any(|(existing, _)| existing == &key) {
+            out.push((key, arr));
+        }
+    }
+    out
+}
+
+pub fn matching_any_preset(
+    settings: &AppSettings,
+    gains: &[f64; BAND_COUNT],
+) -> Option<String> {
+    if let Some(p) = matching_builtin_preset(gains) {
+        return Some(p.id.to_string());
+    }
+    list_user_presets(settings).into_iter().find_map(|(id, g)| {
+        g.iter()
+            .zip(gains.iter())
+            .all(|(a, b)| (a - b).abs() < 0.05)
+            .then_some(id)
+    })
+}
+
 /// Looks up a built-in OR user-saved preset by name (case/space/dash insensitive).
 pub fn find_any_preset(
     settings: &AppSettings,
@@ -298,6 +359,18 @@ impl EqualizerSettings {
         }
         if let Some(p) = matching_builtin_preset(&self.gains) {
             return p.label.to_string();
+        }
+        "Custom".to_string()
+    }
+
+    pub fn display_preset_label_with_settings(&self, settings: &AppSettings) -> String {
+        if let Some(name) = self.preset.as_deref() {
+            if let Some((id, _)) = find_any_preset(settings, name) {
+                return format_preset_label(&id);
+            }
+        }
+        if let Some(id) = matching_any_preset(settings, &self.gains) {
+            return format_preset_label(&id);
         }
         "Custom".to_string()
     }
@@ -932,5 +1005,37 @@ mod tests {
         let mut mono = vec![0.3_f32; 256];
         proc.process_in_place(&mut mono);
         assert!(mono.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn user_presets_list_match_format_and_protect_builtins() {
+        let mut app = AppSettings::default();
+        let warm = [3.5, 2.5, 1.5, 0.5, 0.0, -0.5, -1.0, -1.5, -2.0, -2.5];
+
+        // Built-in names cannot be overwritten or deleted
+        assert!(save_user_preset(&mut app, "Rock", &warm).is_err());
+        assert!(save_user_preset(&mut app, "  ", &warm).is_err());
+        assert!(delete_user_preset(&mut app, "flat").is_err());
+
+        let saved_key = save_user_preset(&mut app, "Late Night", &warm).unwrap();
+        assert_eq!(saved_key, "late-night");
+        assert_eq!(format_preset_label(&saved_key), "Late Night");
+        assert_eq!(format_preset_label("bass-boost"), "Bass boost");
+
+        let listed = list_user_presets(&app);
+        assert_eq!(listed, vec![("late-night".to_string(), warm)]);
+        assert_eq!(matching_any_preset(&app, &warm).as_deref(), Some("late-night"));
+
+        let eq = EqualizerSettings {
+            enabled: true,
+            gains: warm,
+            preamp_db: 0.0,
+            preset: Some("late-night".into()),
+        };
+        assert_eq!(eq.display_preset_label_with_settings(&app), "Late Night");
+
+        assert!(delete_user_preset(&mut app, "Late Night").unwrap());
+        assert!(list_user_presets(&app).is_empty());
+        assert_eq!(eq.display_preset_label_with_settings(&app), "Custom");
     }
 }

@@ -259,6 +259,15 @@ export component IconSavePlaylist inherits Image {
     image-fit: contain;
 }
 
+export component IconExport inherits Image {
+    in property <color> tint: #9ba2b0;
+    width: 12px;
+    height: 12px;
+    source: @image-url("../../../assets/icons/export.svg");
+    colorize: root.tint;
+    image-fit: contain;
+}
+
 export component IconFilter inherits Image {
     in property <color> tint: #a6adb9;
     width: 14px;

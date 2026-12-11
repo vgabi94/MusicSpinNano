@@ -979,20 +979,35 @@ impl LibraryDb {
     }
 
     pub fn list_playlist_tracks(&self, playlist_id: &str) -> Result<Vec<TrackRecord>> {
+        Ok(self
+            .list_playlist_track_entries(playlist_id)?
+            .into_iter()
+            .map(|(_, track)| track)
+            .collect())
+    }
+
+    pub fn list_playlist_track_entries(
+        &self,
+        playlist_id: &str,
+    ) -> Result<Vec<(usize, TrackRecord)>> {
         let qualified: String = TRACK_COLUMNS
             .split(',')
             .map(|c| format!("t.{}", c.trim()))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT {qualified}
+            "SELECT {qualified}, e.position
              FROM playlist_entries e
              JOIN tracks t ON t.id = e.track_id OR t.path = e.path
              WHERE e.playlist_id = ?1
              ORDER BY e.position ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![playlist_id], map_track)?;
+        let rows = stmt.query_map(params![playlist_id], |r| {
+            let track = map_track(r)?;
+            let pos: i64 = r.get(28)?;
+            Ok((pos.max(0) as usize, track))
+        })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -1804,6 +1819,24 @@ mod tests {
         assert_eq!(pl_tracks.len(), 2);
         assert_eq!(pl_tracks[0].id, tracks[1].id);
         assert_eq!(pl_tracks[1].id, tracks[0].id);
+
+        let entries = db.list_playlist_track_entries(&pl.id).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, 0);
+        assert_eq!(entries[0].1.id, tracks[1].id);
+        assert_eq!(entries[1].0, 1);
+        assert_eq!(entries[1].1.id, tracks[0].id);
+
+        db.move_playlist_entry(&pl.id, 1, 0).unwrap();
+        let moved_entries = db.list_playlist_track_entries(&pl.id).unwrap();
+        assert_eq!(moved_entries[0].1.id, tracks[0].id);
+        assert_eq!(moved_entries[1].1.id, tracks[1].id);
+
+        assert!(db.remove_playlist_entry(&pl.id, moved_entries[0].0).unwrap());
+        let after_rm = db.list_playlist_track_entries(&pl.id).unwrap();
+        assert_eq!(after_rm.len(), 1);
+        assert_eq!(after_rm[0].0, 0);
+        assert_eq!(after_rm[0].1.id, tracks[1].id);
 
         db.toggle_favorite(&tracks[0].id).unwrap();
         db.toggle_favorite(&tracks[1].id).unwrap();

@@ -36,6 +36,7 @@ export component MainWindow inherits Window {
     width: root.queue-open ? 560px : 264px;
     height: 382px;
     background: transparent;
+    forward-focus: key-scope;
 
     in-out property <bool> dark-theme: true;
     in-out property <bool> full-disc-art: true;
@@ -150,6 +151,10 @@ export component MainWindow inherits Window {
     in-out property <length> songs-scroll-y: 0px;
 
     in-out property <[PlaylistListItem]> playlists-list: [];
+    in-out property <string> selected-playlist-id: "";
+    in-out property <string> selected-playlist-title: "";
+    in-out property <string> selected-playlist-subtitle: "";
+    in-out property <[SongListItem]> playlist-detail-tracks: [];
 
     in-out property <[SongListItem]> favorites-list: [];
     in-out property <int> favorites-total-rows: 0;
@@ -182,6 +187,8 @@ export component MainWindow inherits Window {
     in-out property <string> eq-preset-label: "Flat";
     in-out property <string> eq-headroom-text: "";
     in-out property <bool> eq-preset-dropdown-open: false;
+    in-out property <bool> eq-save-open: false;
+    in-out property <string> eq-save-name: "";
     in-out property <[EqPresetItem]> eq-presets: [];
     in-out property <[EqBandItem]> eq-bands: [];
     in-out property <string> output-device-label: "System default";
@@ -221,8 +228,13 @@ export component MainWindow inherits Window {
     callback play-song(string);
     callback add-song-to-queue(string);
     callback toggle-favorite(string);
+    callback open-playlist(string);
+    callback close-playlist();
     callback play-playlist(string);
+    callback play-playlist-track(string, int);
     callback add-playlist-to-queue(string);
+    callback move-playlist-track(string, int, int);
+    callback remove-playlist-track(string, int);
     callback delete-playlist(string);
     callback import-playlist();
     callback export-playlist(string);
@@ -251,6 +263,8 @@ export component MainWindow inherits Window {
     callback select-menu-item(string);
     callback settings-changed();
     callback select-eq-preset(string);
+    callback save-eq-preset(string);
+    callback delete-eq-preset(string);
     callback set-eq-band(int, float);
     callback reset-eq();
     callback add-folder();
@@ -269,6 +283,7 @@ export component MainWindow inherits Window {
     changed settings-tab => {
         root.output-dropdown-open = false;
         root.eq-preset-dropdown-open = false;
+        root.eq-save-open = false;
         root.skin-dropdown-open = false;
     }
 
@@ -278,6 +293,7 @@ export component MainWindow inherits Window {
         } else {
             root.output-dropdown-open = false;
             root.eq-preset-dropdown-open = false;
+            root.eq-save-open = false;
             root.skin-dropdown-open = false;
         }
     }
@@ -313,7 +329,7 @@ export component MainWindow inherits Window {
                     return accept;
                 }
             }
-            if (!root.editing-elapsed && !root.editing-volume && !root.save-playlist-open) {
+            if (!root.editing-elapsed && !root.editing-volume && !root.save-playlist-open && !root.eq-save-open && !root.radio-save-open) {
                 if (event.text == " " && !root.settings-open && !root.about-open) {
                     root.toggle-play();
                     return accept;
@@ -354,6 +370,10 @@ export component MainWindow inherits Window {
                 }
                 if (root.output-dropdown-open) {
                     root.output-dropdown-open = false;
+                    return accept;
+                }
+                if (root.eq-save-open) {
+                    root.eq-save-open = false;
                     return accept;
                 }
                 if (root.eq-preset-dropdown-open) {
@@ -758,6 +778,10 @@ export component MainWindow inherits Window {
                     songs-total-rows: root.songs-total-rows;
                     songs-scroll-y <=> root.songs-scroll-y;
                     playlists-list: root.playlists-list;
+                    selected-playlist-id: root.selected-playlist-id;
+                    selected-playlist-title: root.selected-playlist-title;
+                    selected-playlist-subtitle: root.selected-playlist-subtitle;
+                    playlist-detail-tracks: root.playlist-detail-tracks;
                     favorites-list: root.favorites-list;
                     favorites-total-rows: root.favorites-total-rows;
                     favorites-scroll-y <=> root.favorites-scroll-y;
@@ -793,8 +817,13 @@ export component MainWindow inherits Window {
                     add-album-to-queue(id) => { root.add-album-to-queue(id); }
                     play-song(id) => { root.play-song(id); }
                     add-song-to-queue(id) => { root.add-song-to-queue(id); }
+                    open-playlist(id) => { root.open-playlist(id); }
+                    close-playlist => { root.close-playlist(); }
                     play-playlist(id) => { root.play-playlist(id); }
+                    play-playlist-track(id, idx) => { root.play-playlist-track(id, idx); }
                     add-playlist-to-queue(id) => { root.add-playlist-to-queue(id); }
+                    move-playlist-track(id, from, to) => { root.move-playlist-track(id, from, to); }
+                    remove-playlist-track(id, pos) => { root.remove-playlist-track(id, pos); }
                     delete-playlist(id) => { root.delete-playlist(id); }
                     import-playlist => { root.import-playlist(); }
                     export-playlist(id) => { root.export-playlist(id); }
@@ -970,6 +999,8 @@ export component MainWindow inherits Window {
             eq-preset-label: root.eq-preset-label;
             eq-presets: root.eq-presets;
             eq-preset-dropdown-open <=> root.eq-preset-dropdown-open;
+            eq-save-open <=> root.eq-save-open;
+            eq-save-name <=> root.eq-save-name;
             eq-bands: root.eq-bands;
             hover-info-text <=> root.hover-info-text;
             close => { root.settings-open = false; }
@@ -984,7 +1015,10 @@ export component MainWindow inherits Window {
             select-output-device(i) => { root.select-output-device(i); }
             set-eq-band(i, db) => { root.set-eq-band(i, db); }
             select-eq-preset(id) => { root.select-eq-preset(id); }
+            save-eq-preset(n) => { root.save-eq-preset(n); }
+            delete-eq-preset(id) => { root.delete-eq-preset(id); }
             reset-eq => { root.reset-eq(); }
+            focus-main => { key-scope.focus(); }
         }
 
         // ───────── ABOUT DIALOG (3 PAGES: ABOUT, LICENSE, THIRD-PARTY NOTICES) ─────────
