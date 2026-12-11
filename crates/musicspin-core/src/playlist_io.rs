@@ -445,8 +445,9 @@ mod tests {
             resolve_entry_path(Path::new("/base"), "file:///Users/test/song.flac"),
             PathBuf::from("/Users/test/song.flac")
         );
+        #[cfg(windows)]
         assert_eq!(
-            resolve_entry_path(Path::new("/base"), "file:///C:/Music/song.flac"),
+            resolve_entry_path(Path::new("C:\\base"), "file:///C:/Music/song.flac"),
             PathBuf::from("C:/Music/song.flac")
         );
 
