@@ -31,7 +31,7 @@ souvlaki = "0.8"
 symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v7"] }
-walkdir = "2"
+walkdir = "3"
 wasapi = "0.16"
 
 [profile.dev]
