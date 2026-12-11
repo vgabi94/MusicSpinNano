@@ -1,5 +1,10 @@
 /target
 **/*.rs.bk
+.usrdata/
+ipc.json
+tray.lock
+.env
+.env.*
 *.db
 *.db-wal
 *.db-shm
