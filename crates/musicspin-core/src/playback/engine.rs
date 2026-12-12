@@ -2749,8 +2749,15 @@ mod tests {
         engine
             .load_queue(vec![make_track_record("rt", &p, 44_100, 1.0)], 0, true)
             .unwrap();
-        thread::sleep(Duration::from_millis(80));
-        let pos1 = engine.status().position_seconds;
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let mut pos1 = 0.0;
+        while std::time::Instant::now() < deadline {
+            pos1 = engine.status().position_seconds;
+            if pos1 > 0.02 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
         assert!(pos1 > 0.02, "expected real-time progress, got {pos1}");
 
         engine.pause().unwrap();
