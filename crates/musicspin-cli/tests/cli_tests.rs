@@ -1209,3 +1209,17 @@ fn cli_serve_idle_timeout_exits_cleanly_and_removes_ipc_file() {
     assert!(status.success(), "serve exited with non-zero status: {status}");
     assert!(!data_dir.join("ipc.json").exists(), "ipc.json was not cleaned up on idle exit");
 }
+
+#[test]
+fn cli_version_flag_matches_workspace_package_version() {
+    let out = Command::new(cli_bin())
+        .arg("--version")
+        .output()
+        .expect("failed to run --version");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.trim(),
+        format!("music-spin-nano {}", env!("CARGO_PKG_VERSION"))
+    );
+}

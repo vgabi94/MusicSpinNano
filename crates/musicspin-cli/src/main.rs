@@ -35,6 +35,7 @@ mod mcp;
 #[derive(Parser)]
 #[command(
     name = "music-spin-nano",
+    version,
     about = "Minimalist offline music player CLI (agent-friendly)"
 )]
 struct Cli {
@@ -42,7 +43,7 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// Override data directory (defaults to OS data dir or MUSICSPIN_NANO_DATA_DIR)
+    /// Override data directory (defaults to <exe_dir>/.usrdata or MUSICSPIN_NANO_DATA_DIR)
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 

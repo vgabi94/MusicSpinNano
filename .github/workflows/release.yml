@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_name }})
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_name: windows-x86_64
+            archive_ext: zip
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            archive_ext: tar.gz
+          - os: macos-latest
+            target_name: macos-arm64
+            archive_ext: tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux audio and GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libxkbcommon-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Package Windows portable archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $stage = Join-Path $env:RUNNER_TEMP "stage/musicspin-nano"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/musicspin-nano.exe $stage/
+          Copy-Item target/release/music-spin-nano.exe $stage/
+          Copy-Item -Recurse skins $stage/skins
+          Copy-Item README.md, LICENSE, THIRD-PARTY-NOTICES.md $stage/
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "dist/musicspin-nano-$tag-${{ matrix.target_name }}.zip"
+          Compress-Archive -Path $stage -DestinationPath $archive -Force
+
+      - name: Package Unix portable archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/stage/musicspin-nano"
+          mkdir -p "${STAGE}" dist
+          cp target/release/musicspin-nano target/release/music-spin-nano "${STAGE}/"
+          chmod +x "${STAGE}/musicspin-nano" "${STAGE}/music-spin-nano"
+          cp -R skins "${STAGE}/skins"
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md "${STAGE}/"
+          tar -czf "dist/musicspin-nano-${GITHUB_REF_NAME}-${{ matrix.target_name }}.tar.gz" \
+            -C "${RUNNER_TEMP}/stage" musicspin-nano
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-${{ matrix.target_name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          sha256sum musicspin-nano-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            --title "MusicSpinNano ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --notes "Portable archives include \`musicspin-nano\` (desktop UI & tray), \`music-spin-nano\` (CLI & MCP server), bundled SVG CD skins (\`skins/\`), and license notices. Extract anywhere and run — all state is stored beside the binaries in \`.usrdata/\`. Note: binaries are unsigned, so Windows SmartScreen or macOS Gatekeeper may prompt on first launch." \
+            dist/*
