@@ -4934,14 +4934,14 @@ mod tests {
     }
 
     #[test]
-    fn bundled_inter_fonts_and_svg_icons_are_present_and_well_formed() {
+    fn bundled_ibm_plex_sans_fonts_and_svg_icons_are_present_and_well_formed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fonts_dir = root.join("assets/fonts");
         for file in [
-            "Inter-Regular.ttf",
-            "Inter-Medium.ttf",
-            "Inter-SemiBold.ttf",
-            "Inter-Bold.ttf",
+            "IBMPlexSans-Regular.ttf",
+            "IBMPlexSans-Medium.ttf",
+            "IBMPlexSans-SemiBold.ttf",
+            "IBMPlexSans-Bold.ttf",
             "LICENSE.txt",
         ] {
             let p = fonts_dir.join(file);
@@ -5029,7 +5029,7 @@ mod tests {
         assert!(rows.len() >= 10, "expected full component table, got {}", rows.len());
         assert!(rows.iter().any(|(n, l)| n.contains("Slint") && l.contains("GPL-3.0-only")));
         assert!(rows.iter().any(|(n, l)| n.contains("Symphonia") && l.contains("MPL-2.0")));
-        assert!(rows.iter().any(|(n, l)| n.contains("Inter") && l.contains("SIL Open Font License 1.1")));
+        assert!(rows.iter().any(|(n, l)| n.contains("IBM Plex Sans") && l.contains("SIL Open Font License 1.1")));
         // Markdown links and backticks must be stripped for clean UI display
         for (n, l) in &rows {
             assert!(!n.contains("](") && !n.contains('`'), "unstripped markdown in name: {n}");
