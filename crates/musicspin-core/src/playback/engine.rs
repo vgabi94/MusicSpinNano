@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
@@ -14,8 +14,8 @@ use crate::audio::equalizer::{EqualizerProcessor, EqualizerSettings};
 use crate::audio::normalization::{
     compute_gain, is_album_context, NormalizationSettings, TrackReplayGain,
 };
-use crate::audio::output::{AudioOutputProvider, AudioOutputStream};
-use crate::audio::{OutputNotice, PcmFormat};
+use crate::audio::output::{AudioOutputProvider, AudioOutputStream, DefaultDeviceProbe};
+use crate::audio::{AudioDeviceInfo, OutputNotice, PcmFormat};
 use crate::db::TrackRecord;
 use crate::playback::radio_picker::RadioPicker;
 use crate::playback::seek::parse_seek;
@@ -30,6 +30,7 @@ const CONSUMER_IDLE: usize = 2;
 const FADE_NONE: u8 = 0;
 const FADE_OUT_REQUESTED: u8 = 1;
 const FADE_OUT_DONE: u8 = 2;
+const DEVICE_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(350);
 /// Standard 74-minute Red Book audio CD capacity used as the continuous virtual disc span in radio mode.
 pub const RADIO_VIRTUAL_DISC_SECS: f64 = 74.0 * 60.0;
 
@@ -661,6 +662,13 @@ impl Drop for ActiveSession {
     }
 }
 
+struct PendingDeviceRecovery {
+    queue_index: usize,
+    position_seconds: f64,
+    resume_playing: bool,
+    last_attempt: Instant,
+}
+
 pub struct PlaybackEngine {
     provider: Arc<dyn AudioOutputProvider>,
     nav: Arc<Mutex<QueueNavigator>>,
@@ -675,6 +683,8 @@ pub struct PlaybackEngine {
     exclusive: bool,
     gapless: bool,
     device_name: Option<String>,
+    observed_default_device: Option<Option<AudioDeviceInfo>>,
+    pending_device_recovery: Option<PendingDeviceRecovery>,
     last_notice: Option<OutputNotice>,
     skipped: Vec<SkippedTrack>,
 }
@@ -695,6 +705,8 @@ impl PlaybackEngine {
             exclusive: false,
             gapless: true,
             device_name: None,
+            observed_default_device: None,
+            pending_device_recovery: None,
             last_notice: None,
             skipped: Vec::new(),
         }
@@ -724,7 +736,35 @@ impl PlaybackEngine {
 
     pub fn set_device_name(&mut self, device: Option<String>) -> Result<()> {
         self.device_name = device;
+        self.pending_device_recovery = None;
+        self.sync_observed_default_device();
         self.reopen_current_if_active()
+    }
+
+    pub fn observed_default_device(&self) -> DefaultDeviceProbe {
+        match &self.observed_default_device {
+            None => DefaultDeviceProbe::Unavailable,
+            Some(None) => DefaultDeviceProbe::NoDevice,
+            Some(Some(dev)) => DefaultDeviceProbe::Device(dev.clone()),
+        }
+    }
+
+    fn uses_system_default(&self) -> bool {
+        self.device_name
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    }
+
+    fn sync_observed_default_device(&mut self) {
+        match self.provider.default_device_probe() {
+            DefaultDeviceProbe::Unavailable => {}
+            DefaultDeviceProbe::NoDevice => {
+                self.observed_default_device = Some(None);
+            }
+            DefaultDeviceProbe::Device(dev) => {
+                self.observed_default_device = Some(Some(dev));
+            }
+        }
     }
 
     pub fn set_exclusive(&mut self, exclusive: bool) -> Result<()> {
@@ -1068,6 +1108,20 @@ impl PlaybackEngine {
             return Ok(());
         }
 
+        if let Some(rec) = self.pending_device_recovery.take() {
+            match self.start_or_retarget_index(rec.queue_index, rec.position_seconds, true, true) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    self.pending_device_recovery = Some(PendingDeviceRecovery {
+                        resume_playing: true,
+                        last_attempt: Instant::now(),
+                        ..rec
+                    });
+                    return Err(err);
+                }
+            }
+        }
+
         let start = self.current_index.unwrap_or(0);
         let has_tracks = !self.nav.lock().unwrap().queue.is_empty();
         if has_tracks {
@@ -1088,6 +1142,9 @@ impl PlaybackEngine {
                     .store(true, Ordering::Release);
                 self.state = PlaybackState::Paused;
             }
+        } else if let Some(rec) = &mut self.pending_device_recovery {
+            rec.resume_playing = false;
+            self.state = PlaybackState::Paused;
         }
         Ok(())
     }
@@ -1101,6 +1158,7 @@ impl PlaybackEngine {
 
     pub fn stop(&mut self) {
         let was_playing = self.state == PlaybackState::Playing;
+        self.pending_device_recovery = None;
         if let Some(mut session) = self.session.take() {
             fade_out_and_wait(&session, was_playing);
             self.collect_skipped(&session);
@@ -1232,6 +1290,17 @@ impl PlaybackEngine {
 
         // Fallback if decoder had already advanced to another track or finished EOS:
         // retarget in-place on the SAME open audio device!
+        if self.session.is_none() && self.pending_device_recovery.is_some() {
+            let dur = self.current_duration_seconds();
+            if let Some(rec) = &mut self.pending_device_recovery {
+                rec.position_seconds = if dur > 0.0 {
+                    target.min(dur)
+                } else {
+                    target
+                };
+                return Ok(());
+            }
+        }
         let Some(idx) = self.active_queue_index() else {
             return Ok(());
         };
@@ -1248,6 +1317,8 @@ impl PlaybackEngine {
     }
 
     pub fn poll(&mut self) -> Result<()> {
+        self.check_default_device_changes()?;
+
         let action = if let Some(session) = &self.session {
             let bank = session.shared.active_bank_ref();
             self.current_index = Some(bank.active_queue_index.load(Ordering::Acquire));
@@ -1269,6 +1340,117 @@ impl PlaybackEngine {
                 self.stop();
             }
         }
+        Ok(())
+    }
+
+    fn close_session_for_recovery(&mut self, idx: usize, pos: f64, was_playing: bool) {
+        self.stop();
+        self.current_index = Some(idx);
+        self.state = PlaybackState::Paused;
+        self.pending_device_recovery = Some(PendingDeviceRecovery {
+            queue_index: idx,
+            position_seconds: pos,
+            resume_playing: was_playing,
+            last_attempt: Instant::now(),
+        });
+    }
+
+    fn check_default_device_changes(&mut self) -> Result<()> {
+        let probe = self.provider.default_device_probe();
+        let mut default_changed = false;
+        let mut has_default_device = true;
+
+        match probe {
+            DefaultDeviceProbe::Unavailable => {}
+            DefaultDeviceProbe::NoDevice => {
+                has_default_device = false;
+                match &self.observed_default_device {
+                    None => {
+                        self.observed_default_device = Some(None);
+                    }
+                    Some(prev) => {
+                        if prev.is_some() {
+                            self.observed_default_device = Some(None);
+                            default_changed = true;
+                        }
+                    }
+                }
+            }
+            DefaultDeviceProbe::Device(dev) => match &self.observed_default_device {
+                None => {
+                    let active_differs = self.uses_system_default()
+                        && self
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.stream.device_name())
+                            .is_some_and(|open_name| open_name != dev.name);
+                    self.observed_default_device = Some(Some(dev));
+                    if active_differs {
+                        default_changed = true;
+                    }
+                }
+                Some(prev) => {
+                    let changed = match prev {
+                        Some(old) => old.id != dev.id || old.name != dev.name,
+                        None => true,
+                    };
+                    if changed {
+                        self.observed_default_device = Some(Some(dev));
+                        default_changed = true;
+                    }
+                }
+            },
+        }
+
+        if !self.uses_system_default() {
+            self.pending_device_recovery = None;
+            return Ok(());
+        }
+
+        let stream_invalidated = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.stream.is_invalidated());
+
+        if self.session.is_some() && (default_changed || stream_invalidated) {
+            let Some(idx) = self.active_queue_index() else {
+                return Ok(());
+            };
+            let pos = self.current_position_seconds();
+            let was_playing = self.state == PlaybackState::Playing;
+
+            if !has_default_device {
+                self.close_session_for_recovery(idx, pos, was_playing);
+                return Ok(());
+            }
+
+            if self
+                .start_or_retarget_index(idx, pos, was_playing, true)
+                .is_err()
+            {
+                self.close_session_for_recovery(idx, pos, was_playing);
+            } else {
+                self.pending_device_recovery = None;
+            }
+            return Ok(());
+        }
+
+        if let Some(rec) = self.pending_device_recovery.as_ref() {
+            let should_retry = has_default_device
+                && (default_changed
+                    || rec.last_attempt.elapsed() >= DEVICE_RECOVERY_RETRY_INTERVAL);
+            if should_retry {
+                let idx = rec.queue_index;
+                let pos = rec.position_seconds;
+                let resume = rec.resume_playing;
+                if self.start_or_retarget_index(idx, pos, resume, true).is_ok() {
+                    self.pending_device_recovery = None;
+                } else if let Some(rec_mut) = self.pending_device_recovery.as_mut() {
+                    rec_mut.last_attempt = Instant::now();
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -1376,7 +1558,11 @@ impl PlaybackEngine {
 
     fn current_position_seconds(&self) -> f64 {
         let Some(session) = &self.session else {
-            return 0.0;
+            return self
+                .pending_device_recovery
+                .as_ref()
+                .map(|r| r.position_seconds)
+                .unwrap_or(0.0);
         };
         let bank = session.shared.active_bank_ref();
         let offset = f64::from_bits(bank.track_seek_offset_secs_bits.load(Ordering::Acquire));
@@ -1525,6 +1711,7 @@ impl PlaybackEngine {
 
         // Full fresh session open (first play, device/exclusive switch, or exclusive rate change)
         self.stop();
+        self.sync_observed_default_device();
 
         let initial_duration = decoder.duration_seconds();
         let initial_rg = self.nav.lock().unwrap().replay_gain_for(chosen_idx);
@@ -1809,7 +1996,7 @@ fn fade_out_and_wait(session: &ActiveSession, is_playing: bool) {
         .shared
         .fade_out_state
         .store(FADE_OUT_REQUESTED, Ordering::Release);
-    if !session.stream.supports_fade_wait() {
+    if !session.stream.supports_fade_wait() || session.stream.is_invalidated() {
         return;
     }
     for _ in 0..25 {
@@ -3123,5 +3310,121 @@ mod tests {
         assert_eq!(compute_disc_progress(&[], &[], 0, 10.0, 100.0, false), 0.0);
         assert_eq!(compute_disc_progress(&tracks, &order, 99, 10.0, 100.0, false), 0.0);
         assert_eq!(compute_disc_progress(&tracks, &order, 0, f64::NAN, 180.0, false), 0.0);
+    }
+
+    #[test]
+    fn system_default_follows_os_default_device_changes_preserving_position_and_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p1 = tmp.path().join("long.wav");
+        // 4 seconds at 1000 Hz stereo
+        write_pcm16_wav(&p1, 1000, 2, &vec![8192i16; 8000]);
+
+        let cap = CaptureAudioProvider::new();
+        cap.set_default_device("dev-1", "Speakers");
+
+        let mut engine = PlaybackEngine::new(Arc::new(cap.clone()));
+        engine
+            .load_queue(vec![make_track_record("t1", &p1, 1000, 4.0)], 0, true)
+            .unwrap();
+        wait_for_buffer(&engine);
+
+        // Advance playback to ~1.0 s on initial default device
+        let _ = cap.pull_frames(1000);
+        let st1 = engine.status();
+        assert_eq!(st1.state, PlaybackState::Playing);
+        assert_eq!(st1.output_device_name.as_deref(), Some("Speakers"));
+        assert!((st1.position_seconds - 1.0).abs() < 0.05);
+        assert_eq!(cap.opened_devices().len(), 1);
+
+        // 1. OS default changes while playing -> reopens on new device, stays Playing at ~1.0 s
+        cap.set_default_device("dev-2", "Headphones");
+        let st2 = engine.status();
+        assert_eq!(st2.state, PlaybackState::Playing);
+        assert_eq!(st2.output_device_name.as_deref(), Some("Headphones"));
+        assert!(
+            (st2.position_seconds - 1.0).abs() < 0.1,
+            "expected preserved position ~1.0s, got {}",
+            st2.position_seconds
+        );
+        assert_eq!(
+            cap.opened_devices(),
+            vec![
+                (None, "Speakers".to_string()),
+                (None, "Headphones".to_string()),
+            ]
+        );
+
+        // 2. OS default changes while paused -> reopens paused on new device at preserved position
+        engine.pause().unwrap();
+        cap.set_default_device("dev-3", "USB DAC");
+        let st3 = engine.status();
+        assert_eq!(st3.state, PlaybackState::Paused);
+        assert_eq!(st3.output_device_name.as_deref(), Some("USB DAC"));
+        assert!((st3.position_seconds - 1.0).abs() < 0.1);
+        assert_eq!(cap.opened_devices().len(), 3);
+
+        // 3. Explicit device selected -> OS default change must NOT hijack playback
+        engine.set_device_name(Some("Studio Monitor".into())).unwrap();
+        engine.play().unwrap();
+        assert_eq!(cap.opened_devices().len(), 4);
+        cap.set_default_device("dev-4", "Bluetooth");
+        let st4 = engine.status();
+        assert_eq!(st4.state, PlaybackState::Playing);
+        assert_eq!(st4.output_device_name.as_deref(), Some("Studio Monitor"));
+        assert_eq!(cap.opened_devices().len(), 4);
+
+        // 4. Switching back to System default syncs baseline without double-reopening on next poll
+        engine.set_device_name(None).unwrap();
+        assert_eq!(cap.opened_devices().len(), 5);
+        let st5 = engine.status();
+        assert_eq!(st5.output_device_name.as_deref(), Some("Bluetooth"));
+        assert_eq!(cap.opened_devices().len(), 5);
+    }
+
+    #[test]
+    fn system_default_recovers_from_invalidated_stream_and_temporary_device_loss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p1 = tmp.path().join("long.wav");
+        write_pcm16_wav(&p1, 1000, 2, &vec![8192i16; 8000]);
+
+        let cap = CaptureAudioProvider::new();
+        cap.set_default_device("dev-1", "USB Headphones");
+
+        let mut engine = PlaybackEngine::new(Arc::new(cap.clone()));
+        engine
+            .load_queue(vec![make_track_record("t1", &p1, 1000, 4.0)], 0, true)
+            .unwrap();
+        wait_for_buffer(&engine);
+        let _ = cap.pull_frames(500);
+
+        // Unplug the only device: stream invalidated + no default device available
+        cap.invalidate_active_stream();
+        cap.clear_default_device();
+        let st_lost = engine.status();
+        assert_eq!(st_lost.state, PlaybackState::Paused);
+        assert!((st_lost.position_seconds - 0.5).abs() < 0.05);
+
+        // New default device appears -> automatically recovers and resumes playback at ~0.5 s
+        cap.set_default_device("dev-2", "Built-in Speakers");
+        let st_rec = engine.status();
+        assert_eq!(st_rec.state, PlaybackState::Playing);
+        assert_eq!(st_rec.output_device_name.as_deref(), Some("Built-in Speakers"));
+        assert!((st_rec.position_seconds - 0.5).abs() < 0.1);
+
+        // Stream invalidation with same device still default (e.g. driver reset/format change) reopens cleanly
+        let before_reopens = cap.opened_devices().len();
+        cap.invalidate_active_stream();
+        let st_reset = engine.status();
+        assert_eq!(st_reset.state, PlaybackState::Playing);
+        assert_eq!(cap.opened_devices().len(), before_reopens + 1);
+
+        // If user pauses while waiting for a device, returning device restores paused instead of auto-playing
+        cap.clear_default_device();
+        let _ = engine.status();
+        engine.pause().unwrap();
+        cap.set_default_device("dev-3", "New DAC");
+        let st_paused = engine.status();
+        assert_eq!(st_paused.state, PlaybackState::Paused);
+        assert_eq!(st_paused.output_device_name.as_deref(), Some("New DAC"));
     }
 }

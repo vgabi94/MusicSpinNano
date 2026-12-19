@@ -12,6 +12,17 @@ use crate::{Error, Result};
 
 pub type AudioRenderCallback = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
 
+/// Non-blocking snapshot of the current OS default output device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultDeviceProbe {
+    /// Provider does not monitor dynamic default-device changes, or initial probe is not ready yet.
+    Unavailable,
+    /// Monitoring is active and no default output device is currently available.
+    NoDevice,
+    /// Monitoring is active and this device is the current OS default output device.
+    Device(AudioDeviceInfo),
+}
+
 pub trait AudioOutputStream: Send {
     fn format(&self) -> PcmFormat;
     fn is_exclusive(&self) -> bool;
@@ -19,6 +30,11 @@ pub trait AudioOutputStream: Send {
         None
     }
     fn notice(&self) -> Option<OutputNotice>;
+    /// Whether the underlying audio backend reported a stream error or device loss
+    /// (for example, the active output device was unplugged or invalidated by the OS).
+    fn is_invalidated(&self) -> bool {
+        false
+    }
     /// Whether this stream drives its audio callback asynchronously in real time,
     /// allowing `pause()`/`stop()` to wait briefly for a 5 ms de-click fade-out.
     fn supports_fade_wait(&self) -> bool {
@@ -31,6 +47,10 @@ pub trait AudioOutputStream: Send {
 
 pub trait AudioOutputProvider: Send + Sync {
     fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>>;
+    /// Returns a non-blocking snapshot of the current OS default output device, when supported.
+    fn default_device_probe(&self) -> DefaultDeviceProbe {
+        DefaultDeviceProbe::Unavailable
+    }
     fn open_stream(
         &self,
         requested: PcmFormat,
@@ -44,6 +64,77 @@ pub trait AudioOutputProvider: Send + Sync {
 /// - Shared mode via `cpal` (WASAPI / CoreAudio / ALSA / PipeWire)
 /// - Windows bit-perfect Exclusive mode via `wasapi` with automatic fallback to shared + notice
 pub struct SystemAudioProvider;
+
+struct SystemDefaultDeviceMonitor {
+    latest: Arc<Mutex<DefaultDeviceProbe>>,
+}
+
+impl SystemDefaultDeviceMonitor {
+    fn global() -> &'static Self {
+        static INSTANCE: std::sync::OnceLock<SystemDefaultDeviceMonitor> =
+            std::sync::OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            let latest = Arc::new(Mutex::new(DefaultDeviceProbe::Unavailable));
+            let slot = Arc::clone(&latest);
+            let _ = thread::Builder::new()
+                .name("musicspin-audio-mon".into())
+                .spawn(move || {
+                    #[cfg(target_os = "windows")]
+                    let _ = wasapi::initialize_mta();
+
+                    loop {
+                        let next = match query_system_default_device() {
+                            Some(dev) => DefaultDeviceProbe::Device(dev),
+                            None => DefaultDeviceProbe::NoDevice,
+                        };
+                        if let Ok(mut guard) = slot.lock() {
+                            if *guard != next {
+                                *guard = next;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(300));
+                    }
+                });
+            Self { latest }
+        })
+    }
+
+    fn probe(&self) -> DefaultDeviceProbe {
+        self.latest
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(DefaultDeviceProbe::Unavailable)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_system_default_device() -> Option<AudioDeviceInfo> {
+    if let Ok(dev) = wasapi::get_default_device(&wasapi::Direction::Render) {
+        let id = dev.get_id().ok();
+        let name = dev.get_friendlyname().ok();
+        if let Some(id_or_name) = id.clone().or_else(|| name.clone()) {
+            let display_name = name.unwrap_or_else(|| id_or_name.clone());
+            return Some(AudioDeviceInfo {
+                id: id_or_name,
+                name: display_name,
+                is_default: true,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_system_default_device() -> Option<AudioDeviceInfo> {
+    let host = cpal::default_host();
+    let dev = host.default_output_device()?;
+    let name = dev.name().ok()?;
+    Some(AudioDeviceInfo {
+        id: name.clone(),
+        name,
+        is_default: true,
+    })
+}
 
 impl AudioOutputProvider for SystemAudioProvider {
     fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
@@ -65,6 +156,10 @@ impl AudioOutputProvider for SystemAudioProvider {
             }
         }
         Ok(list)
+    }
+
+    fn default_device_probe(&self) -> DefaultDeviceProbe {
+        SystemDefaultDeviceMonitor::global().probe()
     }
 
     fn open_stream(
@@ -129,6 +224,7 @@ struct CpalStream {
     format: PcmFormat,
     device_name: Option<String>,
     notice: Option<OutputNotice>,
+    invalidated: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     exclusive_requested_failed: bool,
 }
@@ -144,11 +240,14 @@ impl CpalStream {
             mpsc::sync_channel::<Result<(PcmFormat, Option<String>, Option<OutputNotice>)>>(1);
         let (cmd_tx, cmd_rx) = mpsc::channel::<CpalCmd>();
         let dev_name = device_name.map(|s| s.to_string());
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let cb_invalidated = Arc::clone(&invalidated);
 
         let handle = thread::Builder::new()
             .name("musicspin-cpal".into())
             .spawn(move || {
-                let opened = build_cpal_stream(dev_name.as_deref(), callback, notice);
+                let opened =
+                    build_cpal_stream(dev_name.as_deref(), callback, notice, cb_invalidated);
                 let stream = match opened {
                     Ok((stream, fmt, resolved_name, resolved_notice)) => {
                         let _ = ready_tx.send(Ok((fmt, resolved_name, resolved_notice)));
@@ -191,6 +290,7 @@ impl CpalStream {
             format,
             device_name: resolved_name,
             notice: resolved_notice,
+            invalidated,
             #[cfg(target_os = "windows")]
             exclusive_requested_failed: false,
         })
@@ -201,6 +301,7 @@ fn build_cpal_stream(
     device_name: Option<&str>,
     mut callback: AudioRenderCallback,
     mut notice: Option<OutputNotice>,
+    invalidated: Arc<AtomicBool>,
 ) -> Result<(Stream, PcmFormat, Option<String>, Option<OutputNotice>)> {
     let host = cpal::default_host();
     let device = if let Some(target) = device_name.filter(|s| !s.trim().is_empty()) {
@@ -240,8 +341,8 @@ fn build_cpal_stream(
         },
     );
 
-    let err_fn = |err| {
-        let _ = err;
+    let err_fn = move |_err| {
+        invalidated.store(true, Ordering::Release);
     };
 
     let stream = match sample_format {
@@ -321,6 +422,10 @@ impl AudioOutputStream for CpalStream {
 
     fn notice(&self) -> Option<OutputNotice> {
         self.notice.clone()
+    }
+
+    fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
     }
 
     fn play(&mut self) -> Result<()> {
@@ -435,6 +540,7 @@ mod wasapi_exclusive {
         format: PcmFormat,
         device_name: Option<String>,
         notice: Option<OutputNotice>,
+        invalidated: Arc<AtomicBool>,
         tx: Option<mpsc::Sender<Cmd>>,
         thread: Option<JoinHandle<()>>,
     }
@@ -449,6 +555,8 @@ mod wasapi_exclusive {
                 mpsc::sync_channel::<Result<(PcmFormat, Option<String>, Option<OutputNotice>)>>(1);
             let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
             let dev_name = device_name.map(|s| s.to_string());
+            let invalidated = Arc::new(AtomicBool::new(false));
+            let loop_invalidated = Arc::clone(&invalidated);
 
             let handle = thread::Builder::new()
                 .name("musicspin-wasapi-excl".into())
@@ -482,6 +590,7 @@ mod wasapi_exclusive {
                         initial_client,
                         callback,
                         cmd_rx,
+                        loop_invalidated,
                     );
                 })
                 .map_err(|e| Error::Audio(format!("cannot spawn wasapi thread: {e}")))?;
@@ -494,6 +603,7 @@ mod wasapi_exclusive {
                 format,
                 device_name: resolved_name,
                 notice,
+                invalidated,
                 tx: Some(cmd_tx),
                 thread: Some(handle),
             })
@@ -702,9 +812,11 @@ mod wasapi_exclusive {
         initial_client: ActiveClient,
         mut callback: AudioRenderCallback,
         cmd_rx: mpsc::Receiver<Cmd>,
+        invalidated: Arc<AtomicBool>,
     ) {
         let mut active: Option<ActiveClient> = Some(initial_client);
         let mut playing = false;
+        let mut consecutive_timeouts: u32 = 0;
         let mut float_buf = Vec::<f32>::new();
         let mut byte_buf = Vec::<u8>::new();
         let mut dither = TpdfDither::default();
@@ -738,6 +850,7 @@ mod wasapi_exclusive {
             if let Some(c) = cmd {
                 match c {
                     Cmd::Play => {
+                        consecutive_timeouts = 0;
                         if active.is_none() {
                             if let Ok((dev, _)) = find_wasapi_device(device_name.as_deref()) {
                                 active = init_exclusive_client(&dev, &wave_fmt).ok();
@@ -746,18 +859,26 @@ mod wasapi_exclusive {
                         if let Some(ac) = active.as_mut() {
                             if !ac.started {
                                 // WASAPI event-driven exclusive mode requires pre-rolling one full buffer before Start()
-                                fill_and_write(ac, &mut callback, &mut float_buf, &mut byte_buf, &mut dither);
-                                if ac.client.start_stream().is_ok() {
+                                if fill_and_write(ac, &mut callback, &mut float_buf, &mut byte_buf, &mut dither)
+                                    && ac.client.start_stream().is_ok()
+                                {
                                     ac.started = true;
                                     playing = true;
+                                } else {
+                                    invalidated.store(true, Ordering::Release);
+                                    playing = false;
+                                    active = None;
                                 }
                             } else {
                                 playing = true;
                             }
+                        } else {
+                            invalidated.store(true, Ordering::Release);
                         }
                     }
                     Cmd::Pause => {
                         playing = false;
+                        consecutive_timeouts = 0;
                         // Stop and release the exclusive client so other apps can use the DAC while paused
                         if let Some(ac) = active.take() {
                             if ac.started {
@@ -777,15 +898,29 @@ mod wasapi_exclusive {
             }
 
             if playing {
+                let mut device_lost = false;
                 if let Some(ac) = active.as_ref() {
                     if ac.event.wait_for_event(50).is_ok() {
+                        consecutive_timeouts = 0;
                         if !fill_and_write(ac, &mut callback, &mut float_buf, &mut byte_buf, &mut dither) {
-                            // Device lost/error — stop cleanly
-                            playing = false;
-                            if let Some(dropped) = active.take() {
-                                let _ = dropped.client.stop_stream();
+                            device_lost = true;
+                        }
+                    } else {
+                        consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                        if consecutive_timeouts >= 10 {
+                            consecutive_timeouts = 0;
+                            if ac.client.get_current_padding().is_err() {
+                                device_lost = true;
                             }
                         }
+                    }
+                }
+                if device_lost {
+                    // Device lost/error — mark invalidated and stop cleanly
+                    invalidated.store(true, Ordering::Release);
+                    playing = false;
+                    if let Some(dropped) = active.take() {
+                        let _ = dropped.client.stop_stream();
                     }
                 }
             }
@@ -807,6 +942,10 @@ mod wasapi_exclusive {
 
         fn notice(&self) -> Option<OutputNotice> {
             self.notice.clone()
+        }
+
+        fn is_invalidated(&self) -> bool {
+            self.invalidated.load(Ordering::Acquire)
         }
 
         fn play(&mut self) -> Result<()> {
@@ -948,15 +1087,36 @@ pub struct CaptureAudioProvider {
     state: Arc<Mutex<CaptureState>>,
 }
 
-#[derive(Default)]
 struct CaptureState {
     force_shared_rate: Option<u32>,
     refuse_exclusive: bool,
     opened_formats: Vec<(PcmFormat, bool)>,
+    opened_devices: Vec<(Option<String>, String)>,
+    default_device: DefaultDeviceProbe,
+    active_invalidated: Option<Arc<AtomicBool>>,
+    fail_next_opens: usize,
     active_callback: Option<AudioRenderCallback>,
     active_format: Option<PcmFormat>,
     playing: bool,
     captured: Vec<f32>,
+}
+
+impl Default for CaptureState {
+    fn default() -> Self {
+        Self {
+            force_shared_rate: None,
+            refuse_exclusive: false,
+            opened_formats: Vec::new(),
+            opened_devices: Vec::new(),
+            default_device: DefaultDeviceProbe::Unavailable,
+            active_invalidated: None,
+            fail_next_opens: 0,
+            active_callback: None,
+            active_format: None,
+            playing: false,
+            captured: Vec::new(),
+        }
+    }
 }
 
 impl CaptureAudioProvider {
@@ -973,6 +1133,32 @@ impl CaptureAudioProvider {
     pub fn with_refuse_exclusive(self) -> Self {
         self.state.lock().unwrap().refuse_exclusive = true;
         self
+    }
+
+    pub fn set_default_device(&self, id: &str, name: &str) {
+        self.state.lock().unwrap().default_device = DefaultDeviceProbe::Device(AudioDeviceInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            is_default: true,
+        });
+    }
+
+    pub fn clear_default_device(&self) {
+        self.state.lock().unwrap().default_device = DefaultDeviceProbe::NoDevice;
+    }
+
+    pub fn invalidate_active_stream(&self) {
+        if let Some(flag) = self.state.lock().unwrap().active_invalidated.as_ref() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn fail_next_opens(&self, count: usize) {
+        self.state.lock().unwrap().fail_next_opens = count;
+    }
+
+    pub fn opened_devices(&self) -> Vec<(Option<String>, String)> {
+        self.state.lock().unwrap().opened_devices.clone()
     }
 
     /// Deterministically pulls `frames` interleaved frames from the active stream if playing.
@@ -1007,21 +1193,46 @@ impl CaptureAudioProvider {
 
 impl AudioOutputProvider for CaptureAudioProvider {
     fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
-        Ok(vec![AudioDeviceInfo {
-            id: "capture".into(),
-            name: "Capture Test Device".into(),
-            is_default: true,
-        }])
+        let st = self.state.lock().unwrap();
+        match &st.default_device {
+            DefaultDeviceProbe::Device(dev) => Ok(vec![dev.clone()]),
+            DefaultDeviceProbe::NoDevice => Ok(Vec::new()),
+            DefaultDeviceProbe::Unavailable => Ok(vec![AudioDeviceInfo {
+                id: "capture".into(),
+                name: "Capture Test Device".into(),
+                is_default: true,
+            }]),
+        }
+    }
+
+    fn default_device_probe(&self) -> DefaultDeviceProbe {
+        self.state.lock().unwrap().default_device.clone()
     }
 
     fn open_stream(
         &self,
         requested: PcmFormat,
-        _device_name: Option<&str>,
+        device_name: Option<&str>,
         exclusive: bool,
         callback: AudioRenderCallback,
     ) -> Result<Box<dyn AudioOutputStream>> {
         let mut st = self.state.lock().unwrap();
+        if st.fail_next_opens > 0 {
+            st.fail_next_opens -= 1;
+            return Err(Error::Audio("simulated device open failure".into()));
+        }
+        let resolved_name = if let Some(target) = device_name.filter(|s| !s.trim().is_empty()) {
+            target.to_string()
+        } else {
+            match &st.default_device {
+                DefaultDeviceProbe::Device(dev) => dev.name.clone(),
+                DefaultDeviceProbe::NoDevice => {
+                    return Err(Error::Audio("no default output audio device".into()));
+                }
+                DefaultDeviceProbe::Unavailable => "Capture Test Device".to_string(),
+            }
+        };
+
         let (is_excl, notice) = if exclusive && st.refuse_exclusive {
             (
                 false,
@@ -1043,7 +1254,11 @@ impl AudioOutputProvider for CaptureAudioProvider {
             requested
         };
 
+        let invalidated = Arc::new(AtomicBool::new(false));
         st.opened_formats.push((opened, is_excl));
+        st.opened_devices
+            .push((device_name.map(str::to_string), resolved_name.clone()));
+        st.active_invalidated = Some(Arc::clone(&invalidated));
         st.active_format = Some(opened);
         st.active_callback = Some(callback);
         st.playing = false;
@@ -1051,8 +1266,10 @@ impl AudioOutputProvider for CaptureAudioProvider {
         Ok(Box::new(CaptureStream {
             state: Arc::clone(&self.state),
             format: opened,
+            device_name: resolved_name,
             is_exclusive: is_excl,
             notice,
+            invalidated,
         }))
     }
 }
@@ -1060,8 +1277,10 @@ impl AudioOutputProvider for CaptureAudioProvider {
 struct CaptureStream {
     state: Arc<Mutex<CaptureState>>,
     format: PcmFormat,
+    device_name: String,
     is_exclusive: bool,
     notice: Option<OutputNotice>,
+    invalidated: Arc<AtomicBool>,
 }
 
 impl AudioOutputStream for CaptureStream {
@@ -1074,11 +1293,15 @@ impl AudioOutputStream for CaptureStream {
     }
 
     fn device_name(&self) -> Option<&str> {
-        Some("Capture Test Device")
+        Some(self.device_name.as_str())
     }
 
     fn notice(&self) -> Option<OutputNotice> {
         self.notice.clone()
+    }
+
+    fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
     }
 
     fn supports_fade_wait(&self) -> bool {

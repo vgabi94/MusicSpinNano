@@ -16,7 +16,7 @@ use musicspin_core::audio::equalizer::{
 };
 use musicspin_core::audio::loudness::measure_file_loudness;
 use musicspin_core::audio::normalization::NormalizationSettings;
-use musicspin_core::audio::output::{AudioOutputProvider, SystemAudioProvider};
+use musicspin_core::audio::output::{AudioOutputProvider, DefaultDeviceProbe, SystemAudioProvider};
 use musicspin_core::audio::TrackFormat;
 use musicspin_core::covers;
 use musicspin_core::db::{AlbumSummary, LibraryDb, PlaylistSummary, ScanReport, TrackRecord};
@@ -100,6 +100,7 @@ enum LibraryScanEvent {
 }
 
 struct UiState {
+    audio_provider: Arc<dyn AudioOutputProvider>,
     engine: PlaybackEngine,
     current_accent: AccentPalette,
     last_track_id: Option<String>,
@@ -514,7 +515,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_devices: Vec<Option<String>> = vec![None];
     let default_device_name = "System default".to_string();
 
-    let mut engine = PlaybackEngine::new(provider);
+    let mut engine = PlaybackEngine::new(Arc::clone(&provider));
     let (
         configured_device,
         initial_volume_pct,
@@ -618,6 +619,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         covers::decode_rgba_bytes(include_bytes!("../../../assets/app-icon.png"));
 
     let ui_state = Rc::new(RefCell::new(UiState {
+        audio_provider: provider,
         engine,
         current_accent: AccentPalette::default(),
         last_track_id: None,
@@ -1411,8 +1413,13 @@ fn wire_window_callbacks(
             }
             let mut st = ui_state.borrow_mut();
             let _ = st.engine.load_queue(tracks, 0, true);
+            save_persisted_queue(&mut st);
             sync_playback_to_ui(&win, &mut st);
             refresh_active_view(&win, &mut st);
+            let open_album = win.get_selected_album_id().to_string();
+            if !open_album.is_empty() {
+                refresh_album_detail_ui(&win, &db.borrow(), &st, &open_album);
+            }
         });
     }
     {
@@ -1434,10 +1441,38 @@ fn wire_window_callbacks(
     // Song & Favorites actions
     {
         let weak = window.as_weak();
+        let db = Rc::clone(&db);
         let ui_state = Rc::clone(&ui_state);
         window.on_play_song(move |track_id| {
             let Some(win) = weak.upgrade() else { return };
             let mut st = ui_state.borrow_mut();
+            if st.view_mode == 1 {
+                let selected_album_id = win.get_selected_album_id().to_string();
+                let track = if !selected_album_id.is_empty() {
+                    db.borrow()
+                        .list_album_tracks(&selected_album_id)
+                        .ok()
+                        .and_then(|tracks| tracks.into_iter().find(|t| t.id == track_id.as_str()))
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    st.all_tracks
+                        .iter()
+                        .find(|t| t.id == track_id.as_str())
+                        .cloned()
+                });
+                if let Some(track) = track {
+                    let _ = st.engine.load_queue(vec![track], 0, true);
+                    save_persisted_queue(&mut st);
+                    sync_playback_to_ui(&win, &mut st);
+                    refresh_active_view(&win, &mut st);
+                    if !selected_album_id.is_empty() {
+                        refresh_album_detail_ui(&win, &db.borrow(), &st, &selected_album_id);
+                    }
+                }
+                return;
+            }
             let source_list: Vec<TrackRecord> = if st.view_mode == 4 {
                 prepare_tracks(
                     &st.favorite_tracks,
@@ -1455,6 +1490,7 @@ fn wire_window_callbacks(
             };
             if let Some(pos) = source_list.iter().position(|t| t.id == track_id.as_str()) {
                 let _ = st.engine.load_queue(source_list, pos, true);
+                save_persisted_queue(&mut st);
                 sync_playback_to_ui(&win, &mut st);
                 refresh_active_view(&win, &mut st);
             }
@@ -1491,6 +1527,10 @@ fn wire_window_callbacks(
                 let open_pl = win.get_selected_playlist_id().to_string();
                 if !open_pl.is_empty() {
                     refresh_playlist_detail_ui(&win, &db.borrow(), &st, &open_pl);
+                }
+                let open_album = win.get_selected_album_id().to_string();
+                if !open_album.is_empty() {
+                    refresh_album_detail_ui(&win, &db.borrow(), &st, &open_album);
                 }
             }
         });
@@ -1680,29 +1720,7 @@ fn wire_window_callbacks(
         window.on_open_album(move |album_id| {
             let Some(win) = weak.upgrade() else { return };
             let st = ui_state.borrow();
-            let Some(album) = st.all_albums.iter().find(|a| a.album_id == album_id.as_str()) else {
-                return;
-            };
-            let tracks = db.borrow().list_album_tracks(&album.album_id).unwrap_or_default();
-            let active_id = st.last_track_id.as_deref();
-            let items: Vec<SongListItem> = tracks
-                .iter()
-                .enumerate()
-                .map(|(i, t)| SongListItem {
-                    row_index: i as i32,
-                    track_id: SharedString::from(t.id.as_str()),
-                    title: SharedString::from(t.title.as_str()),
-                    subtitle: SharedString::from(t.artist.as_str()),
-                    duration: SharedString::from(format_duration(t.duration_seconds)),
-                    active: active_id == Some(t.id.as_str()),
-                    favorite: st.favorite_ids.contains(&t.id),
-                    is_header: false,
-                })
-                .collect();
-            win.set_selected_album_id(SharedString::from(album.album_id.as_str()));
-            win.set_selected_album_title(SharedString::from(album.title.as_str()));
-            win.set_selected_album_artist(SharedString::from(album.album_artist.as_str()));
-            win.set_album_detail_tracks(ModelRc::new(VecModel::from(items)));
+            refresh_album_detail_ui(&win, &db.borrow(), &st, album_id.as_str());
         });
     }
     {
@@ -2553,6 +2571,39 @@ fn move_playlist_track_by_visual_index(
     db.move_playlist_entry(playlist_id, *from_pos, *to_pos).is_ok()
 }
 
+fn refresh_album_detail_ui(
+    win: &MainWindow,
+    db: &LibraryDb,
+    state: &UiState,
+    album_id: &str,
+) {
+    let Some(album) = state.all_albums.iter().find(|a| a.album_id == album_id) else {
+        win.set_selected_album_id(SharedString::new());
+        win.set_album_detail_tracks(ModelRc::new(VecModel::from(Vec::<SongListItem>::new())));
+        return;
+    };
+    let tracks = db.list_album_tracks(&album.album_id).unwrap_or_default();
+    let active_id = state.last_track_id.as_deref();
+    let items: Vec<SongListItem> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| SongListItem {
+            row_index: i as i32,
+            track_id: SharedString::from(t.id.as_str()),
+            title: SharedString::from(t.title.as_str()),
+            subtitle: SharedString::from(t.artist.as_str()),
+            duration: SharedString::from(format_duration(t.duration_seconds)),
+            active: active_id == Some(t.id.as_str()),
+            favorite: state.favorite_ids.contains(&t.id),
+            is_header: false,
+        })
+        .collect();
+    win.set_selected_album_id(SharedString::from(album.album_id.as_str()));
+    win.set_selected_album_title(SharedString::from(album.title.as_str()));
+    win.set_selected_album_artist(SharedString::from(album.album_artist.as_str()));
+    win.set_album_detail_tracks(ModelRc::new(VecModel::from(items)));
+}
+
 fn refresh_playlist_detail_ui(
     win: &MainWindow,
     db: &LibraryDb,
@@ -2904,12 +2955,13 @@ fn start_output_devices_refresh(state: &mut UiState) {
         return;
     }
     let (tx, rx) = mpsc::sync_channel::<(Vec<Option<String>>, String)>(1);
+    let provider = Arc::clone(&state.audio_provider);
     if thread::Builder::new()
         .name("musicspin-audio-devs".into())
         .spawn(move || {
             let mut devices: Vec<Option<String>> = vec![None];
             let mut default_name = "System default".to_string();
-            if let Ok(devs) = SystemAudioProvider.list_devices() {
+            if let Ok(devs) = provider.list_devices() {
                 for d in devs {
                     if d.is_default {
                         default_name = d.name.clone();
@@ -3257,6 +3309,21 @@ fn apply_empty_deck(win: &MainWindow, state: &UiState) {
 
 fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
     let status = state.engine.status();
+    match state.engine.observed_default_device() {
+        DefaultDeviceProbe::Device(dev) => {
+            if state.default_device_name != dev.name {
+                state.default_device_name = dev.name;
+                start_output_devices_refresh(state);
+            }
+        }
+        DefaultDeviceProbe::NoDevice => {
+            if state.default_device_name != "System default" {
+                state.default_device_name = "System default".to_string();
+                start_output_devices_refresh(state);
+            }
+        }
+        DefaultDeviceProbe::Unavailable => {}
+    }
     if let Some(tray) = &state.tray {
         let is_playing = status.state == PlaybackState::Playing;
         if state.last_tray_playing != is_playing {
@@ -5371,6 +5438,16 @@ mod tests {
 
     impl HeadlessApp {
         fn new_with_library(populate_tracks: bool) -> Self {
+            Self::new_with_provider(
+                populate_tracks,
+                Arc::new(musicspin_core::audio::output::NullAudioProvider),
+            )
+        }
+
+        fn new_with_provider(
+            populate_tracks: bool,
+            provider: Arc<dyn AudioOutputProvider>,
+        ) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let data_dir = DataDirectory::resolve(Some(tmp.path().join("data")));
             data_dir.ensure_exists().unwrap();
@@ -5433,14 +5510,13 @@ mod tests {
             }
 
             let settings = Rc::new(RefCell::new(AppSettings::default()));
-            let provider: Arc<dyn AudioOutputProvider> =
-                Arc::new(musicspin_core::audio::output::NullAudioProvider);
-            let engine = PlaybackEngine::new(provider);
+            let engine = PlaybackEngine::new(Arc::clone(&provider));
             let (thumb_tx, thumb_rx) = mpsc::channel::<ThumbReq>();
             let (_thumb_res_tx, thumb_res_rx) = mpsc::channel::<ThumbRes>();
             drop(thumb_rx);
 
             let ui_state = Rc::new(RefCell::new(UiState {
+                audio_provider: provider,
                 engine,
                 current_accent: AccentPalette::default(),
                 last_track_id: None,
@@ -5939,6 +6015,113 @@ mod tests {
         assert_eq!(w.get_radio_suggestion_index(), 0);
         dispatch_key(w, slint::platform::Key::Escape);
         assert_eq!(w.get_radio_suggestions().row_count(), 0);
+        });
+    }
+
+    #[test]
+    fn headless_album_song_playback_queues_only_clicked_song() {
+        run_on_slint_test_thread(|| {
+            let app = HeadlessApp::new_with_library(true);
+            let w = &app.win;
+
+            // Open Albums view and drill into "Kind of Blue" (2 tracks)
+            w.invoke_select_view_mode(1);
+            let kob_album_id = (0..w.get_albums_list().row_count())
+                .filter_map(|i| w.get_albums_list().row_data(i))
+                .find(|a| a.title.as_str() == "Kind of Blue")
+                .expect("Kind of Blue album present")
+                .album_id;
+            w.invoke_open_album(kob_album_id.clone());
+            assert_eq!(w.get_album_detail_tracks().row_count(), 2);
+
+            // Play the second song directly from album view -> queue must contain ONLY that single song
+            let second_track = w.get_album_detail_tracks().row_data(1).unwrap();
+            assert_eq!(second_track.title.as_str(), "Blue in Green");
+            w.invoke_play_song(second_track.track_id.clone());
+
+            assert!(w.get_playing());
+            assert_eq!(w.get_track_title().as_str(), "Blue in Green");
+            assert!(w.get_album_detail_tracks().row_data(1).unwrap().active);
+            assert!(!w.get_album_detail_tracks().row_data(0).unwrap().active);
+
+            // Toggling favorite inside album detail updates heart live
+            assert!(!w.get_album_detail_tracks().row_data(1).unwrap().favorite);
+            w.invoke_toggle_favorite(second_track.track_id.clone());
+            assert!(w.get_album_detail_tracks().row_data(1).unwrap().favorite);
+
+            // Switch to Queue view -> only 1 song in queue, not the whole 4-track library
+            w.invoke_select_view_mode(0);
+            assert_eq!(w.get_queue_total_rows(), 1);
+            assert_eq!(
+                w.get_queue_tracks().row_data(0).unwrap().title.as_str(),
+                "Blue in Green"
+            );
+
+            // Playing the whole album via Play button still queues all 2 tracks of the album
+            w.invoke_select_view_mode(1);
+            w.invoke_open_album(kob_album_id.clone());
+            w.invoke_play_album(kob_album_id);
+            assert!(w.get_album_detail_tracks().row_data(0).unwrap().active);
+            w.invoke_select_view_mode(0);
+            assert_eq!(w.get_queue_total_rows(), 2);
+
+            // Playing a song from All Songs still queues the full All Songs list
+            w.invoke_select_view_mode(2);
+            let first_song_id = w.get_songs_list().row_data(0).unwrap().track_id;
+            w.invoke_play_song(first_song_id);
+            w.invoke_select_view_mode(0);
+            assert_eq!(w.get_queue_total_rows(), 4);
+        });
+    }
+
+    #[test]
+    fn headless_system_default_audio_device_change_updates_playback_and_ui() {
+        run_on_slint_test_thread(|| {
+            let cap = musicspin_core::audio::output::CaptureAudioProvider::new();
+            cap.set_default_device("dev-1", "Speakers");
+            let app = HeadlessApp::new_with_provider(true, Arc::new(cap.clone()));
+            let w = &app.win;
+
+            // Start playback with Output set to System default (None)
+            w.invoke_toggle_play();
+            assert!(w.get_playing());
+            assert!(
+                w.get_format_details_and_device()
+                    .as_str()
+                    .contains("Speakers"),
+                "expected Speakers in status bar, got {}",
+                w.get_format_details_and_device()
+            );
+
+            // OS default changes to Headphones -> UI sync switches stream & updates status bar
+            cap.set_default_device("dev-2", "Headphones");
+            sync_playback_to_ui(w, &mut app.ui_state.borrow_mut());
+            assert!(w.get_playing());
+            assert!(
+                w.get_format_details_and_device()
+                    .as_str()
+                    .contains("Headphones"),
+                "expected Headphones in status bar, got {}",
+                w.get_format_details_and_device()
+            );
+
+            // Selecting an explicit device pins output so OS default changes do not override it
+            {
+                let mut st = app.ui_state.borrow_mut();
+                st.output_devices = vec![None, Some("Studio DAC".to_string())];
+            }
+            w.invoke_select_output_device(1);
+            assert!(w
+                .get_format_details_and_device()
+                .as_str()
+                .contains("Studio DAC"));
+
+            cap.set_default_device("dev-3", "Bluetooth");
+            sync_playback_to_ui(w, &mut app.ui_state.borrow_mut());
+            assert!(w
+                .get_format_details_and_device()
+                .as_str()
+                .contains("Studio DAC"));
         });
     }
 }
