@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 cpal.workspace = true
+flate2.workspace = true
 image.workspace = true
 lofty.workspace = true
 notify.workspace = true
@@ -16,11 +17,15 @@ rubato.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 souvlaki.workspace = true
 symphonia.workspace = true
+tar.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 wasapi.workspace = true

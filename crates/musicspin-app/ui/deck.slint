@@ -272,7 +272,7 @@ export component PlayerDeck inherits Rectangle {
                 Text {
                     text: root.track-title;
                     color: Palette.fg-primary;
-                    font-size: 12.5px;
+                    font-size: 13.5px;
                     font-weight: 600;
                     horizontal-alignment: center;
                     overflow: elide;
@@ -280,7 +280,7 @@ export component PlayerDeck inherits Rectangle {
                 Text {
                     text: root.track-artist;
                     color: Palette.fg-muted;
-                    font-size: 10.5px;
+                    font-size: 11.5px;
                     horizontal-alignment: center;
                     overflow: elide;
                 }
@@ -344,7 +344,7 @@ export component PlayerDeck inherits Rectangle {
                                 ? (progress-row.preview-mins + ":" + (progress-row.preview-rem < 10 ? "0" : "") + progress-row.preview-rem)
                                 : root.elapsed-text;
                             color: elapsed-ta.has-hover ? Palette.fg-primary : Palette.fg-muted;
-                            font-size: 9.5px;
+                            font-size: 10.5px;
                             vertical-alignment: center;
                         }
                     }
@@ -375,7 +375,7 @@ export component PlayerDeck inherits Rectangle {
                         TextInput {
                             text <=> root.elapsed-draft;
                             color: Palette.fg-primary;
-                            font-size: 9.5px;
+                            font-size: 10.5px;
                             single-line: true;
                             vertical-alignment: center;
                             selection-background-color: root.accent.transparentize(0.6);
@@ -399,7 +399,7 @@ export component PlayerDeck inherits Rectangle {
                 Text {
                     text: root.total-text;
                     color: Palette.fg-muted;
-                    font-size: 9.5px;
+                    font-size: 10.5px;
                     vertical-alignment: center;
                     horizontal-alignment: right;
                 }
@@ -575,7 +575,7 @@ export component PlayerDeck inherits Rectangle {
                             color: root.volume-icon-state == 0
                                 ? Palette.fg-dim
                                 : (vol-box-ta.has-hover ? Palette.fg-primary : Palette.fg-muted);
-                            font-size: 9.5px;
+                            font-size: 10.5px;
                             font-weight: root.volume-is-bit-perfect && root.volume-icon-state != 0 ? 500 : 400;
                             horizontal-alignment: right;
                             vertical-alignment: center;
@@ -620,7 +620,7 @@ export component PlayerDeck inherits Rectangle {
                         TextInput {
                             text <=> root.volume-draft;
                             color: Palette.fg-primary;
-                            font-size: 9.5px;
+                            font-size: 10.5px;
                             single-line: true;
                             horizontal-alignment: right;
                             vertical-alignment: center;

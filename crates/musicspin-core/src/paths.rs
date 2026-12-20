@@ -86,6 +86,10 @@ impl DataDirectory {
         self.root.join("queue.json")
     }
 
+    pub fn updates_dir(&self) -> PathBuf {
+        self.root.join("updates")
+    }
+
     /// Skins folder for portable CD player skins.
     /// When running from the default `<exe_dir>/.usrdata`, skins live right next to the
     /// executable at `<exe_dir>/skins`. When using an explicit `--data-dir`, skins live inside

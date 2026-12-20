@@ -6,7 +6,7 @@ import {
     Hairline, ToggleSwitch, IconButton, ListScrollBar, SettingRow, HorizontalSlider
 } from "components.slint";
 import {
-    IconAppearance, IconFolder, IconVolume, IconEqualizer, IconClose, IconChevronDown, IconTrash
+    IconAppearance, IconFolder, IconVolume, IconEqualizer, IconDownload, IconClose, IconChevronDown, IconTrash
 } from "icons.slint";
 
 export component SettingsDialog inherits Rectangle {
@@ -51,6 +51,15 @@ export component SettingsDialog inherits Rectangle {
     in-out property <string> eq-save-name: "";
     in property <[EqBandItem]> eq-bands: [];
 
+    // Updates
+    in-out property <bool> check-updates-at-startup: true;
+    in property <string> current-version-label: "Version 1.0.2  ·  GitHub Releases";
+    in property <bool> update-check-busy: false;
+    in property <int> update-status-kind: 0; // 0=idle, 1=checking, 2=up-to-date, 3=available, 4=error, 5=installed
+    in property <string> update-status-title: "No checks yet";
+    in property <string> update-status-subtitle: "You can also check manually at any time.";
+    in property <string> update-action-label: "Check for updates";
+
     in-out property <string> hover-info-text: "";
 
     callback close();
@@ -68,6 +77,8 @@ export component SettingsDialog inherits Rectangle {
     callback save-eq-preset(string);
     callback delete-eq-preset(string);
     callback reset-eq();
+    callback check-for-updates();
+    callback open-update-action();
     callback focus-main();
 
     background: #06070a55;
@@ -137,7 +148,15 @@ export component SettingsDialog inherits Rectangle {
                             width: 34px; height: 32px;
                             active: root.settings-tab == 3;
                             clicked => { root.settings-tab = 3; }
+                            hovered(h) => { root.hover-info-text = h ? "Settings · Equalizer" : ""; }
                             IconEqualizer { x: 9.5px; y: 8.5px; tint: root.settings-tab == 3 ? Palette.fg-primary : Palette.icon-default; }
+                        }
+                        IconButton {
+                            width: 34px; height: 32px;
+                            active: root.settings-tab == 4;
+                            clicked => { root.settings-tab = 4; }
+                            hovered(h) => { root.hover-info-text = h ? "Settings · Updates" : ""; }
+                            IconDownload { x: 9.5px; y: 8.5px; tint: root.settings-tab == 4 ? Palette.fg-primary : Palette.icon-default; }
                         }
                     }
 
@@ -205,9 +224,10 @@ export component SettingsDialog inherits Rectangle {
                                 text: root.settings-tab == 0 ? "Appearance"
                                     : root.settings-tab == 1 ? "Library"
                                     : root.settings-tab == 2 ? "Audio"
-                                    : "Equalizer";
+                                    : root.settings-tab == 3 ? "Equalizer"
+                                    : "Updates";
                                 color: Palette.fg-primary;
-                                font-size: 12.5px;
+                                font-size: 13.5px;
                                 font-weight: 600;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -256,14 +276,14 @@ export component SettingsDialog inherits Rectangle {
                                         horizontal-stretch: 1;
                                         border-radius: 5px;
                                         background: root.dark-theme ? Palette.row-active : transparent;
-                                        Text { text: "Dark"; color: root.dark-theme ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                        Text { text: "Dark"; color: root.dark-theme ? Palette.fg-primary : Palette.fg-muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
                                         TouchArea { clicked => { root.dark-theme = true; root.settings-changed(); } }
                                     }
                                     Rectangle {
                                         horizontal-stretch: 1;
                                         border-radius: 5px;
                                         background: !root.dark-theme ? Palette.row-active : transparent;
-                                        Text { text: "Light"; color: !root.dark-theme ? Palette.fg-primary : Palette.fg-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                        Text { text: "Light"; color: !root.dark-theme ? Palette.fg-primary : Palette.fg-muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
                                         TouchArea { clicked => { root.dark-theme = false; root.settings-changed(); } }
                                     }
                                 }
@@ -294,7 +314,7 @@ export component SettingsDialog inherits Rectangle {
                                             horizontal-stretch: 1;
                                             text: root.skin-selected-label;
                                             color: Palette.fg-primary;
-                                            font-size: 10.5px;
+                                            font-size: 11.5px;
                                             vertical-alignment: center;
                                             overflow: elide;
                                         }
@@ -341,7 +361,7 @@ export component SettingsDialog inherits Rectangle {
                                     Text {
                                         text: "↻";
                                         color: sk-rld-ta.has-hover ? Palette.fg-primary : Palette.icon-default;
-                                        font-size: 12px;
+                                        font-size: 13px;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                         width: 100%; height: 100%;
@@ -383,13 +403,13 @@ export component SettingsDialog inherits Rectangle {
                                 Text {
                                     text: "Spin speed";
                                     color: Palette.fg-secondary;
-                                    font-size: 12px;
+                                    font-size: 13px;
                                     opacity: (root.spin-enabled && !root.jewel-case-active) ? 1.0 : 0.4;
                                 }
                                 Text {
                                     text: root.spin-speed-rpm + " RPM";
                                     color: Palette.fg-muted;
-                                    font-size: 11px;
+                                    font-size: 12px;
                                     horizontal-alignment: right;
                                     opacity: (root.spin-enabled && !root.jewel-case-active) ? 1.0 : 0.4;
                                 }
@@ -487,7 +507,7 @@ export component SettingsDialog inherits Rectangle {
                                             horizontal-stretch: 1;
                                             text: opt.label;
                                             color: opt.selected ? Palette.fg-primary : Palette.fg-secondary;
-                                            font-size: 10.5px;
+                                            font-size: 11.5px;
                                             font-weight: opt.selected ? 600 : 400;
                                             vertical-alignment: center;
                                             overflow: elide;
@@ -520,8 +540,8 @@ export component SettingsDialog inherits Rectangle {
                         VerticalLayout {
                             horizontal-stretch: 1;
                             spacing: 2px;
-                            Text { text: "Music folders"; color: Palette.fg-secondary; font-size: 12px; overflow: elide; }
-                            Text { text: root.folders-summary; color: Palette.fg-muted; font-size: 10px; overflow: elide; }
+                            Text { text: "Music folders"; color: Palette.fg-secondary; font-size: 13px; overflow: elide; }
+                            Text { text: root.folders-summary; color: Palette.fg-muted; font-size: 11px; overflow: elide; }
                         }
 
                         VerticalLayout {
@@ -529,19 +549,19 @@ export component SettingsDialog inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 4px;
                                 Rectangle {
-                                    width: root.queue-open ? 68px : 44px;
+                                    width: root.queue-open ? 74px : 44px;
                                     height: 24px;
                                     border-radius: 6px; background: Palette.control-well;
                                     border-width: 1px; border-color: Palette.hairline;
-                                    Text { text: root.queue-open ? "Add folder" : "Add"; color: Palette.fg-secondary; font-size: 10.5px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                    Text { text: root.queue-open ? "Add folder" : "Add"; color: Palette.fg-secondary; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
                                     TouchArea { clicked => { root.add-folder(); } }
                                 }
                                 Rectangle {
-                                    width: root.queue-open ? 58px : 46px;
+                                    width: root.queue-open ? 60px : 50px;
                                     height: 24px;
                                     border-radius: 6px; background: Palette.control-well;
                                     border-width: 1px; border-color: Palette.hairline;
-                                    Text { text: "Rescan"; color: Palette.fg-secondary; font-size: 10.5px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
+                                    Text { text: "Rescan"; color: Palette.fg-secondary; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; width: 100%; height: 100%; }
                                     TouchArea { clicked => { root.rescan-library(); } }
                                 }
                             }
@@ -572,7 +592,7 @@ export component SettingsDialog inherits Rectangle {
                                     horizontal-stretch: 1;
                                     text: f.path;
                                     color: Palette.fg-secondary;
-                                    font-size: 10px;
+                                    font-size: 11px;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
@@ -580,7 +600,7 @@ export component SettingsDialog inherits Rectangle {
                                     horizontal-stretch: 0;
                                     text: f.track-count + "";
                                     color: Palette.fg-dim;
-                                    font-size: 9.5px;
+                                    font-size: 10.5px;
                                     vertical-alignment: center;
                                 }
                                 VerticalLayout {
@@ -657,7 +677,7 @@ export component SettingsDialog inherits Rectangle {
                                         horizontal-stretch: 1;
                                         text: root.output-device-label;
                                         color: Palette.fg-primary;
-                                        font-size: 11px;
+                                        font-size: 12px;
                                         vertical-alignment: center;
                                         overflow: elide;
                                     }
@@ -786,7 +806,7 @@ export component SettingsDialog inherits Rectangle {
                                             horizontal-stretch: 1;
                                             text: dev.label;
                                             color: dev.selected ? Palette.fg-primary : Palette.fg-secondary;
-                                            font-size: 10.5px;
+                                            font-size: 11.5px;
                                             font-weight: dev.selected ? 600 : 400;
                                             vertical-alignment: center;
                                             overflow: elide;
@@ -817,12 +837,12 @@ export component SettingsDialog inherits Rectangle {
 
                         HorizontalLayout {
                             spacing: 8px;
-                            Text { text: "Equalizer"; color: Palette.fg-secondary; font-size: 12px; vertical-alignment: center; }
+                            Text { text: "Equalizer"; color: Palette.fg-secondary; font-size: 13px; vertical-alignment: center; }
                             Text {
                                 horizontal-stretch: 1;
                                 text: root.eq-headroom-text;
                                 color: Palette.fg-dim;
-                                font-size: 9.5px;
+                                font-size: 10.5px;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
@@ -845,7 +865,7 @@ export component SettingsDialog inherits Rectangle {
                                 horizontal-stretch: 1;
                                 text: "Preset";
                                 color: Palette.fg-secondary;
-                                font-size: 11.5px;
+                                font-size: 12.5px;
                                 vertical-alignment: center;
                             }
 
@@ -866,7 +886,7 @@ export component SettingsDialog inherits Rectangle {
                                         horizontal-stretch: 1;
                                         text: root.eq-preset-label;
                                         color: Palette.fg-primary;
-                                        font-size: 10.5px;
+                                        font-size: 11.5px;
                                         vertical-alignment: center;
                                         overflow: elide;
                                     }
@@ -890,7 +910,7 @@ export component SettingsDialog inherits Rectangle {
                             }
 
                             Rectangle {
-                                width: 38px; height: 24px;
+                                width: 42px; height: 24px;
                                 border-radius: 6px;
                                 background: root.eq-save-open ? Palette.control-active : (eq-sv-ta.has-hover ? Palette.control-hover : Palette.control-well);
                                 border-width: 1px;
@@ -898,7 +918,7 @@ export component SettingsDialog inherits Rectangle {
                                 Text {
                                     text: "Save";
                                     color: root.eq-save-open ? root.accent : Palette.fg-secondary;
-                                    font-size: 10px;
+                                    font-size: 11px;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                     width: 100%; height: 100%;
@@ -918,14 +938,14 @@ export component SettingsDialog inherits Rectangle {
                             }
 
                             Rectangle {
-                                width: 36px; height: 24px;
+                                width: 40px; height: 24px;
                                 border-radius: 6px;
                                 background: eq-rst-ta.has-hover ? Palette.control-hover : Palette.control-well;
                                 border-width: 1px; border-color: Palette.hairline;
                                 Text {
                                     text: "Flat";
                                     color: Palette.fg-muted;
-                                    font-size: 10px;
+                                    font-size: 11px;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                     width: 100%; height: 100%;
@@ -962,7 +982,7 @@ export component SettingsDialog inherits Rectangle {
                                         width: 100%; height: 100%;
                                         text: "Custom preset name…";
                                         color: Palette.fg-dim;
-                                        font-size: 10px;
+                                        font-size: 11px;
                                         vertical-alignment: center;
                                         overflow: elide;
                                     }
@@ -970,7 +990,7 @@ export component SettingsDialog inherits Rectangle {
                                         width: 100%; height: 100%;
                                         text <=> root.eq-save-name;
                                         color: Palette.fg-primary;
-                                        font-size: 10.5px;
+                                        font-size: 11.5px;
                                         single-line: true;
                                         vertical-alignment: center;
                                         selection-background-color: root.accent.transparentize(0.6);
@@ -1000,7 +1020,7 @@ export component SettingsDialog inherits Rectangle {
                                         Text {
                                             text: "Save";
                                             color: #ffffff;
-                                            font-size: 9.5px;
+                                            font-size: 10.5px;
                                             font-weight: 600;
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
@@ -1098,7 +1118,7 @@ export component SettingsDialog inherits Rectangle {
                                         x: 0; y: parent.height - 18px; width: parent.width;
                                         text: band.label;
                                         color: band-ta.has-hover ? Palette.fg-primary : Palette.fg-dim;
-                                        font-size: 8.5px;
+                                        font-size: 9.5px;
                                         horizontal-alignment: center;
                                     }
 
@@ -1206,7 +1226,7 @@ export component SettingsDialog inherits Rectangle {
                                                 horizontal-stretch: 1;
                                                 text: p.label;
                                                 color: p.selected ? Palette.fg-primary : Palette.fg-secondary;
-                                                font-size: 10.5px;
+                                                font-size: 11.5px;
                                                 font-weight: p.selected ? 600 : 400;
                                                 vertical-alignment: center;
                                                 overflow: elide;
@@ -1219,7 +1239,7 @@ export component SettingsDialog inherits Rectangle {
                                             Text {
                                                 text: "User";
                                                 color: Palette.fg-dim;
-                                                font-size: 8.5px;
+                                                font-size: 9.5px;
                                                 vertical-alignment: center;
                                             }
                                         }
@@ -1255,6 +1275,229 @@ export component SettingsDialog inherits Rectangle {
                                 content-height: eqp-flick.content-height;
                                 view-height: eqp-flick.height;
                             }
+                        }
+                    }
+                }
+
+                // ── TAB 4: UPDATES ──
+                if root.settings-tab == 4 : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    spacing: 0px;
+
+                    // Startup checks toggle row
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: root.queue-open ? "Check for updates at startup" : "Startup checks";
+                                color: Palette.fg-primary;
+                                font-size: 13px;
+                                font-weight: 500;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: root.queue-open
+                                    ? "Look for new releases when MusicSpinNano opens."
+                                    : "Check when app opens.";
+                                color: Palette.fg-muted;
+                                font-size: 11.5px;
+                                overflow: elide;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: start;
+                            padding-top: 1px;
+                            ToggleSwitch {
+                                checked <=> root.check-updates-at-startup;
+                                accent: root.accent;
+                                toggled => { root.settings-changed(); }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 13px; }
+                    Hairline {}
+                    Rectangle { height: root.queue-open ? 18px : 10px; }
+
+                    // Expanded layout: app version left, primary Check for updates button right
+                    if root.queue-open : HorizontalLayout {
+                        spacing: 10px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            alignment: center;
+
+                            Text {
+                                text: "MusicSpinNano";
+                                color: Palette.fg-primary;
+                                font-size: 13px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: root.current-version-label;
+                                color: Palette.fg-muted;
+                                font-size: 11.5px;
+                                overflow: elide;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: max(120px, upd-btn-txt.preferred-width + 20px);
+                                height: 28px;
+                                border-radius: 6px;
+                                opacity: root.update-check-busy ? 0.55 : 1.0;
+                                background: upd-btn-ta.has-hover && !root.update-check-busy
+                                    ? root.accent.brighter(0.08)
+                                    : root.accent;
+
+                                upd-btn-txt := Text {
+                                    text: root.update-action-label;
+                                    color: Palette.accent-fg;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    width: 100%;
+                                    height: 100%;
+                                }
+
+                                upd-btn-ta := TouchArea {
+                                    enabled: !root.update-check-busy;
+                                    mouse-cursor: !root.update-check-busy ? pointer : default;
+                                    clicked => { root.check-for-updates(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Compact layout: stack version info above full-width action button
+                    if !root.queue-open : VerticalLayout {
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            spacing: 1px;
+                            Text {
+                                text: "MusicSpinNano";
+                                color: Palette.fg-primary;
+                                font-size: 13px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.current-version-label;
+                                color: Palette.fg-muted;
+                                font-size: 11.5px;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 26px;
+                            border-radius: 6px;
+                            opacity: root.update-check-busy ? 0.55 : 1.0;
+                            background: upd-btn-c-ta.has-hover && !root.update-check-busy
+                                ? root.accent.brighter(0.08)
+                                : root.accent;
+
+                            Text {
+                                text: root.update-action-label;
+                                color: Palette.accent-fg;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            upd-btn-c-ta := TouchArea {
+                                enabled: !root.update-check-busy;
+                                mouse-cursor: !root.update-check-busy ? pointer : default;
+                                clicked => { root.check-for-updates(); }
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    // Check status card
+                    Rectangle {
+                        height: root.queue-open ? 60px : 52px;
+                        border-radius: 7px;
+                        background: (root.update-status-kind == 3 || root.update-status-kind == 5) && upd-card-ta.has-hover
+                            ? Palette.control-hover
+                            : Palette.control-well;
+                        border-width: 1px;
+                        border-color: Palette.hairline;
+
+                        HorizontalLayout {
+                            padding-left: 13px;
+                            padding-right: 12px;
+                            padding-top: root.queue-open ? 12px : 9px;
+                            padding-bottom: root.queue-open ? 10px : 8px;
+                            spacing: 10px;
+                            alignment: stretch;
+
+                            VerticalLayout {
+                                alignment: start;
+                                padding-top: 5px;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    background: root.update-status-kind == 2 || root.update-status-kind == 5
+                                        ? Palette.status-ok
+                                        : root.update-status-kind == 4
+                                            ? Palette.radio-active-fg
+                                            : root.update-status-kind == 1 || root.update-status-kind == 3
+                                                ? root.accent
+                                                : Palette.status-idle;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                alignment: start;
+
+                                Text {
+                                    text: root.update-status-title;
+                                    color: Palette.fg-primary;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: root.update-status-subtitle;
+                                    color: Palette.fg-muted;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        upd-card-ta := TouchArea {
+                            enabled: root.update-status-kind == 3 || root.update-status-kind == 5;
+                            mouse-cursor: self.enabled ? pointer : default;
+                            clicked => { root.open-update-action(); }
                         }
                     }
                 }

@@ -24,6 +24,7 @@ import { LibraryPanel } from "library.slint";
 import { FilterPopover, MenuPopover } from "popovers.slint";
 import { SettingsDialog } from "settings.slint";
 import { AboutDialog } from "about.slint";
+import { UpdateDialog } from "update_dialog.slint";
 import {
     IconHamburger, IconSettings, IconQueue, IconClose, IconMin, IconSearch, IconFilter
 } from "icons.slint";
@@ -100,7 +101,7 @@ export component MainWindow inherits Window {
     in-out property <length> hover-marquee-offset: 0px;
     out property <length> hover-marquee-overflow: max(0px, hover-txt.preferred-width - hover-clip.width);
 
-    in-out property <int> settings-tab: 0; // 0=Appearance, 1=Library, 2=Audio, 3=Equalizer
+    in-out property <int> settings-tab: 0; // 0=Appearance, 1=Library, 2=Audio, 3=Equalizer, 4=Updates
     in-out property <int> view-mode: 0;    // 0=Queue, 1=Albums, 2=AllSongs, 3=Playlists, 4=Favorites, 5=Radio
     in-out property <bool> radio-on-air: false;
 
@@ -196,6 +197,25 @@ export component MainWindow inherits Window {
     in-out property <bool> output-dropdown-open: false;
     in-out property <string> folders-summary: "No folders added";
 
+    // Automatic updates state
+    in-out property <bool> check-updates-at-startup: true;
+    in-out property <string> update-current-version: "1.0.2";
+    in-out property <string> update-version-label: "Version 1.0.2  ·  GitHub Releases";
+    in-out property <bool> update-check-busy: false;
+    in-out property <int> update-status-kind: 0; // 0=idle, 1=checking, 2=up-to-date, 3=available, 4=error, 5=installed
+    in-out property <string> update-status-title: "No checks yet";
+    in-out property <string> update-status-subtitle: "You can also check manually at any time.";
+    in-out property <string> update-action-label: "Check for updates";
+    in-out property <int> update-dialog-mode: 0; // 0=Hidden, 1=Available, 2=Downloading/Installing, 3=Failed, 4=Installed
+    in-out property <string> update-available-version: "";
+    in-out property <int> update-download-percent: 0;
+    in-out property <string> update-progress-line-1: "Downloading from GitHub Releases…";
+    in-out property <string> update-progress-line-2: "Installation starts automatically when ready.";
+    in-out property <bool> update-can-cancel: true;
+    in-out property <string> update-error-title: "Check failed";
+    in-out property <string> update-error-headline: "Couldn’t reach GitHub Releases.";
+    in-out property <string> update-error-detail: "Check your internet connection and try again.";
+
     callback window-close();
     callback window-minimize();
     callback window-drag();
@@ -275,6 +295,13 @@ export component MainWindow inherits Window {
     callback select-disc-skin(string);
     callback reload-skins();
     callback open-skins-folder();
+    callback check-for-updates();
+    callback open-update-action();
+    callback dismiss-update-dialog();
+    callback confirm-update();
+    callback cancel-update();
+    callback retry-update();
+    callback restart-for-update();
 
     changed dark-theme => {
         Palette.dark = root.dark-theme;
@@ -290,6 +317,9 @@ export component MainWindow inherits Window {
     changed settings-open => {
         if (root.settings-open) {
             root.about-open = false;
+            if (root.update-dialog-mode != 2) {
+                root.update-dialog-mode = 0;
+            }
         } else {
             root.output-dropdown-open = false;
             root.eq-preset-dropdown-open = false;
@@ -303,6 +333,9 @@ export component MainWindow inherits Window {
             root.settings-open = false;
             root.menu-open = false;
             root.filter-open = false;
+            if (root.update-dialog-mode != 2) {
+                root.update-dialog-mode = 0;
+            }
         }
     }
 
@@ -330,7 +363,7 @@ export component MainWindow inherits Window {
                 }
             }
             if (!root.editing-elapsed && !root.editing-volume && !root.save-playlist-open && !root.eq-save-open && !root.radio-save-open) {
-                if (event.text == " " && !root.settings-open && !root.about-open) {
+                if (event.text == " " && !root.settings-open && !root.about-open && root.update-dialog-mode == 0) {
                     root.toggle-play();
                     return accept;
                 }
@@ -382,6 +415,12 @@ export component MainWindow inherits Window {
                 }
                 if (root.skin-dropdown-open) {
                     root.skin-dropdown-open = false;
+                    return accept;
+                }
+                if (root.update-dialog-mode != 0) {
+                    if (root.update-dialog-mode != 2) {
+                        root.dismiss-update-dialog();
+                    }
                     return accept;
                 }
                 if (root.settings-open) {
@@ -537,7 +576,7 @@ export component MainWindow inherits Window {
                                                 : root.view-mode == 5 ? "Search radio…"
                                                 : "Search queue…";
                                             color: Palette.fg-dim;
-                                            font-size: 11px;
+                                            font-size: 12px;
                                             vertical-alignment: center;
                                             overflow: elide;
                                         }
@@ -546,7 +585,7 @@ export component MainWindow inherits Window {
                                             height: 100%;
                                             text <=> root.search-query;
                                             color: Palette.fg-primary;
-                                            font-size: 11px;
+                                            font-size: 12px;
                                             single-line: true;
                                             vertical-alignment: center;
                                             selection-background-color: root.accent.transparentize(0.6);
@@ -622,7 +661,7 @@ export component MainWindow inherits Window {
                                     color: root.exclusive-mode
                                         ? (root.exclusive-refused ? Palette.hires-fg : root.accent)
                                         : Palette.icon-default;
-                                    font-size: 11px;
+                                    font-size: 12px;
                                     font-weight: root.exclusive-mode ? 700 : 600;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -860,7 +899,7 @@ export component MainWindow inherits Window {
                             if root.is-hi-res : VerticalLayout {
                                 alignment: center;
                                 Rectangle {
-                                    width: 38px;
+                                    width: 40px;
                                     height: 15px;
                                     border-radius: 4px;
                                     background: Palette.hires-bg;
@@ -869,7 +908,7 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: "HI-RES";
                                         color: Palette.hires-fg;
-                                        font-size: 8px;
+                                        font-size: 9px;
                                         font-weight: 700;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
@@ -882,7 +921,7 @@ export component MainWindow inherits Window {
                             Text {
                                 text: root.format-name;
                                 color: Palette.fg-primary;
-                                font-size: 9.5px;
+                                font-size: 10.5px;
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
@@ -890,7 +929,7 @@ export component MainWindow inherits Window {
                             Text {
                                 text: root.format-details-and-device;
                                 color: Palette.fg-muted;
-                                font-size: 9.5px;
+                                font-size: 10.5px;
                                 vertical-alignment: center;
                                 overflow: elide;
                                 horizontal-stretch: 1;
@@ -900,7 +939,7 @@ export component MainWindow inherits Window {
                         Text {
                             text: root.queue-open ? root.queue-runtime-text : root.queue-runtime-compact;
                             color: Palette.fg-muted;
-                            font-size: 9.5px;
+                            font-size: 10.5px;
                             font-weight: 500;
                             vertical-alignment: center;
                             horizontal-alignment: right;
@@ -937,7 +976,7 @@ export component MainWindow inherits Window {
                                 height: parent.height;
                                 text: root.hover-info-text != "" ? root.hover-info-text : root.status-notice-text;
                                 color: root.hover-info-text != "" ? Palette.fg-secondary : root.accent;
-                                font-size: 9.5px;
+                                font-size: 10.5px;
                                 vertical-alignment: center;
                             }
                         }
@@ -1002,6 +1041,13 @@ export component MainWindow inherits Window {
             eq-save-open <=> root.eq-save-open;
             eq-save-name <=> root.eq-save-name;
             eq-bands: root.eq-bands;
+            check-updates-at-startup <=> root.check-updates-at-startup;
+            current-version-label: root.update-version-label;
+            update-check-busy: root.update-check-busy;
+            update-status-kind: root.update-status-kind;
+            update-status-title: root.update-status-title;
+            update-status-subtitle: root.update-status-subtitle;
+            update-action-label: root.update-action-label;
             hover-info-text <=> root.hover-info-text;
             close => { root.settings-open = false; }
             settings-changed => { root.settings-changed(); }
@@ -1018,6 +1064,8 @@ export component MainWindow inherits Window {
             save-eq-preset(n) => { root.save-eq-preset(n); }
             delete-eq-preset(id) => { root.delete-eq-preset(id); }
             reset-eq => { root.reset-eq(); }
+            check-for-updates => { root.check-for-updates(); }
+            open-update-action => { root.open-update-action(); }
             focus-main => { key-scope.focus(); }
         }
 
@@ -1034,6 +1082,28 @@ export component MainWindow inherits Window {
             close => { root.about-open = false; }
             open-about(p) => { root.open-about(p); }
             open-external-url(u) => { root.open-external-url(u); }
+        }
+
+        // ───────── UPDATE DIALOG (AVAILABLE · DOWNLOAD · FAILED · INSTALLED) ─────────
+        if root.update-dialog-mode != 0 : UpdateDialog {
+            x: 0; y: 0; width: parent.width; height: parent.height;
+            queue-open: root.queue-open;
+            accent: root.accent;
+            mode: root.update-dialog-mode;
+            installed-version: root.update-current-version;
+            available-version: root.update-available-version;
+            download-percent: root.update-download-percent;
+            progress-line-1: root.update-progress-line-1;
+            progress-line-2: root.update-progress-line-2;
+            can-cancel: root.update-can-cancel;
+            error-title: root.update-error-title;
+            error-headline: root.update-error-headline;
+            error-detail: root.update-error-detail;
+            dismiss => { root.dismiss-update-dialog(); }
+            confirm-update => { root.confirm-update(); }
+            cancel-update => { root.cancel-update(); }
+            retry-update => { root.retry-update(); }
+            restart-now => { root.restart-for-update(); }
         }
     }
 }
