@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -33,6 +34,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDLER_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IPC_WORKERS: usize = 8;
+const MAX_IPC_QUEUED_CONNECTIONS: usize = 16;
 const MIN_VOLUME_DB: f64 = -60.0;
 
 fn default_true() -> bool {
@@ -333,14 +336,186 @@ impl PendingIpcCall {
     }
 }
 
+struct IpcPoolQueue {
+    pending: VecDeque<TcpStream>,
+    spawned_workers: usize,
+    idle_workers: usize,
+    busy_workers: usize,
+    closed: bool,
+}
+
+struct IpcWorkerPool {
+    queue: Mutex<IpcPoolQueue>,
+    cvar: Condvar,
+    max_workers: usize,
+    max_queued: usize,
+}
+
+impl IpcWorkerPool {
+    fn new(max_workers: usize, max_queued: usize) -> Arc<Self> {
+        let max_workers = max_workers.max(1);
+        Arc::new(Self {
+            queue: Mutex::new(IpcPoolQueue {
+                pending: VecDeque::with_capacity(max_queued),
+                spawned_workers: 0,
+                idle_workers: 0,
+                busy_workers: 0,
+                closed: false,
+            }),
+            cvar: Condvar::new(),
+            max_workers,
+            max_queued,
+        })
+    }
+
+    fn dispatch<F>(self: &Arc<Self>, stream: TcpStream, token: &Arc<String>, handler: &Arc<F>)
+    where
+        F: Fn(IpcCommand) -> IpcResponse + Send + Sync + 'static,
+    {
+        let (should_spawn, should_notify) = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed {
+                return;
+            }
+            let max_in_flight = self.max_workers.saturating_add(self.max_queued);
+            if q.busy_workers.saturating_add(q.pending.len()) >= max_in_flight {
+                drop(q);
+                reject_busy(stream);
+                return;
+            }
+            q.pending.push_back(stream);
+            let need_spawn =
+                q.pending.len() > q.idle_workers && q.spawned_workers < self.max_workers;
+            if need_spawn {
+                q.spawned_workers += 1;
+            }
+            let notify = q.idle_workers > 0;
+            (need_spawn, notify)
+        };
+
+        if should_notify {
+            self.cvar.notify_one();
+        }
+        if should_spawn {
+            let pool = Arc::clone(self);
+            let token_c = Arc::clone(token);
+            let handler_c = Arc::clone(handler);
+            if thread::Builder::new()
+                .name("musicspin-ipc-worker".into())
+                .spawn(move || {
+                    worker_loop(pool, token_c, handler_c);
+                })
+                .is_err()
+            {
+                let orphan = {
+                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.spawned_workers = q.spawned_workers.saturating_sub(1);
+                    if q.spawned_workers == 0 {
+                        q.pending.pop_back()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(s) = orphan {
+                    reject_busy(s);
+                }
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        q.pending.clear();
+        self.cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spawned_workers
+    }
+}
+
+struct WorkerGuard {
+    pool: Arc<IpcWorkerPool>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let mut q = self.pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.spawned_workers = q.spawned_workers.saturating_sub(1);
+    }
+}
+
+struct BusyGuard<'a> {
+    pool: &'a IpcWorkerPool,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        let mut q = self.pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.busy_workers = q.busy_workers.saturating_sub(1);
+    }
+}
+
+fn worker_loop<F>(pool: Arc<IpcWorkerPool>, expected_token: Arc<String>, handler: Arc<F>)
+where
+    F: Fn(IpcCommand) -> IpcResponse + Send + Sync + 'static,
+{
+    let _worker_guard = WorkerGuard {
+        pool: Arc::clone(&pool),
+    };
+    loop {
+        let stream = {
+            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(s) = q.pending.pop_front() {
+                    q.busy_workers += 1;
+                    break Some(s);
+                }
+                if q.closed {
+                    break None;
+                }
+                q.idle_workers += 1;
+                q = pool.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                q.idle_workers = q.idle_workers.saturating_sub(1);
+            }
+        };
+        let Some(stream) = stream else {
+            break;
+        };
+        let _busy_guard = BusyGuard { pool: &pool };
+        handle_connection(stream, &expected_token, &*handler);
+    }
+}
+
+fn reject_busy(mut stream: TcpStream) {
+    use std::io::Read as _;
+    let _ = stream.set_nonblocking(true);
+    let mut discard = [0u8; 4096];
+    let _ = stream.read(&mut discard);
+    let resp = IpcResponse::err("server_busy", "too many concurrent IPC connections");
+    if let Ok(encoded) = serde_json::to_string(&resp) {
+        let mut buf = encoded.into_bytes();
+        buf.push(b'\n');
+        let _ = stream.write_all(&buf);
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
 /// Loopback-only authenticated JSON-Lines IPC server.
 ///
-/// Automatically cleans up its `<data_dir>/ipc.json` endpoint file on drop (only when the file on
-/// disk still matches this server's token).
+/// Uses a bounded worker pool and bounded pending connection queue so incoming connection floods
+/// cannot spawn unbounded OS threads. Automatically cleans up its `<data_dir>/ipc.json` endpoint
+/// file on drop (only when the file on disk still matches this server's token).
 pub struct IpcServer {
     endpoint: IpcEndpoint,
     endpoint_path: PathBuf,
     stop: Arc<AtomicBool>,
+    pool: Arc<IpcWorkerPool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -380,6 +555,23 @@ impl IpcServer {
     where
         F: Fn(IpcCommand) -> IpcResponse + Send + Sync + 'static,
     {
+        Self::start_with_handler_and_limits(
+            endpoint_path,
+            MAX_IPC_WORKERS,
+            MAX_IPC_QUEUED_CONNECTIONS,
+            handler,
+        )
+    }
+
+    fn start_with_handler_and_limits<F>(
+        endpoint_path: PathBuf,
+        max_workers: usize,
+        max_queued: usize,
+        handler: F,
+    ) -> Result<Self>
+    where
+        F: Fn(IpcCommand) -> IpcResponse + Send + Sync + 'static,
+    {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let port = listener.local_addr()?.port();
         let endpoint = IpcEndpoint {
@@ -393,6 +585,8 @@ impl IpcServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
+        let pool = IpcWorkerPool::new(max_workers, max_queued);
+        let pool_clone = Arc::clone(&pool);
         let token = Arc::new(endpoint.token.clone());
         let handler = Arc::new(handler);
 
@@ -412,13 +606,7 @@ impl IpcServer {
                     if stop_clone.load(Ordering::Acquire) {
                         break;
                     }
-                    let token_c = Arc::clone(&token);
-                    let handler_c = Arc::clone(&handler);
-                    let _ = thread::Builder::new()
-                        .name("musicspin-ipc-conn".into())
-                        .spawn(move || {
-                            handle_connection(stream, &token_c, &*handler_c);
-                        });
+                    pool_clone.dispatch(stream, &token, &handler);
                 }
             })
             .map_err(Error::Io)?;
@@ -427,6 +615,7 @@ impl IpcServer {
             endpoint,
             endpoint_path,
             stop,
+            pool,
             accept_thread: Some(accept_thread),
         })
     }
@@ -449,6 +638,7 @@ impl Drop for IpcServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        self.pool.close();
         // Only remove ipc.json if it still belongs to this server instance.
         if let Ok(Some(current)) = IpcEndpoint::load(&self.endpoint_path) {
             if current.token == self.endpoint.token {
@@ -576,9 +766,9 @@ impl IpcClient {
             token: endpoint.token.clone(),
             command,
         };
-        let encoded = serde_json::to_string(&req)?;
+        let mut encoded = serde_json::to_string(&req)?;
+        encoded.push('\n');
         stream.write_all(encoded.as_bytes())?;
-        stream.write_all(b"\n")?;
         stream.flush()?;
 
         let mut reader = BufReader::new(stream);
@@ -1866,5 +2056,156 @@ mod tests {
         );
         assert!(host.lock().unwrap().quit_called, "previous player must receive Quit");
         drop(server);
+    }
+
+    #[test]
+    fn ipc_server_bounds_worker_threads_and_rejects_excess_connections() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ep_path = tmp.path().join("ipc.json");
+
+        let max_workers = 2;
+        let max_queued = 1;
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let active_c = Arc::clone(&active);
+        let max_seen_c = Arc::clone(&max_seen);
+        let gate_c = Arc::clone(&gate);
+
+        let server = IpcServer::start_with_handler_and_limits(
+            ep_path.clone(),
+            max_workers,
+            max_queued,
+            move |_cmd| {
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen_c.fetch_max(cur, Ordering::SeqCst);
+
+                let (lock, cvar) = &*gate_c;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cvar.wait(open).unwrap();
+                }
+                drop(open);
+
+                active_c.fetch_sub(1, Ordering::SeqCst);
+                IpcResponse::ok(json!({ "ok": true }))
+            },
+        )
+        .unwrap();
+
+        let ep = server.endpoint().clone();
+        let pool_ref = Arc::clone(&server.pool);
+
+        // Zero workers spawned before the first connection arrives.
+        assert_eq!(pool_ref.spawned_workers(), 0);
+
+        // Occupy both workers with blocked authenticated requests.
+        let mut occupied_handles = Vec::new();
+        for _ in 0..max_workers {
+            let ep_c = ep.clone();
+            occupied_handles.push(thread::spawn(move || {
+                IpcClient::send_to_endpoint(&ep_c, IpcCommand::Ping).unwrap()
+            }));
+        }
+
+        // Wait until both workers are actively inside the handler.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while active.load(Ordering::SeqCst) < max_workers {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "workers did not become active in time"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pool_ref.spawned_workers(), max_workers);
+
+        // Fill the single pending queue slot with one more authenticated request.
+        let ep_queued = ep.clone();
+        let queued_handle = thread::spawn(move || {
+            IpcClient::send_to_endpoint(&ep_queued, IpcCommand::Ping).unwrap()
+        });
+        let queue_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pool_ref.queue.lock().unwrap().pending.len() < max_queued {
+            assert!(
+                std::time::Instant::now() < queue_deadline,
+                "queued request did not enter pending queue in time"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Excess connections beyond max_workers + max_queued must be rejected immediately as busy
+        // without spawning additional worker threads.
+        {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, ep.port));
+            let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let parsed: IpcResponse = serde_json::from_str(&line).unwrap();
+            assert!(!parsed.ok);
+            assert_eq!(parsed.error_code.as_deref(), Some("server_busy"));
+        }
+        for _ in 0..5 {
+            match IpcClient::send_to_endpoint(&ep, IpcCommand::Ping) {
+                Ok(resp) => {
+                    assert!(!resp.ok);
+                    assert_eq!(resp.error_code.as_deref(), Some("server_busy"));
+                }
+                Err(Error::Io(_)) => {
+                    // On loopback, closing an overloaded socket before the client's write arrives
+                    // can surface as an immediate reset/abort instead of reading the busy banner.
+                }
+                Err(other) => panic!("unexpected error on busy server: {other:?}"),
+            }
+        }
+        assert_eq!(pool_ref.spawned_workers(), max_workers);
+
+        // Release the gate and confirm all in-flight + queued requests complete cleanly.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        for h in occupied_handles {
+            assert!(h.join().unwrap().ok);
+        }
+        assert!(queued_handle.join().unwrap().ok);
+
+        // A burst of subsequent requests reuses the existing bounded worker pool.
+        let mut burst = Vec::new();
+        for _ in 0..20 {
+            let ep_c = ep.clone();
+            burst.push(thread::spawn(move || {
+                IpcClient::send_to_endpoint(&ep_c, IpcCommand::Ping)
+            }));
+        }
+        let mut succeeded = 0usize;
+        for h in burst {
+            if let Ok(resp) = h.join().unwrap() {
+                if resp.ok {
+                    succeeded += 1;
+                } else {
+                    assert_eq!(resp.error_code.as_deref(), Some("server_busy"));
+                }
+            }
+        }
+        assert!(succeeded > 0);
+        assert!(max_seen.load(Ordering::SeqCst) <= max_workers);
+        assert!(pool_ref.spawned_workers() <= max_workers);
+
+        // Dropping the server closes the pool and lets all idle workers exit.
+        drop(server);
+        let exit_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pool_ref.spawned_workers() > 0 {
+            assert!(
+                std::time::Instant::now() < exit_deadline,
+                "idle workers did not exit on server drop"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
