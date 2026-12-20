@@ -47,12 +47,14 @@ use slint::{
 };
 
 mod playback_controls;
+mod taskbar_controls;
 
 use playback_controls::{
     bar_fraction_to_volume_pct, format_volume, next_repeat_mode, parse_typed_volume,
     previous_restarts, repeat_mode_to_int, round_for_unit, step_volume_pct, volume_icon_state,
     volume_to_bar_fraction, UNMUTE_LEVEL_PCT,
 };
+use taskbar_controls::{TaskbarCommand, TaskbarMediaState, TaskbarToolbar};
 
 slint::include_modules!();
 
@@ -119,6 +121,8 @@ struct UiState {
     ipc_rx: Option<mpsc::Receiver<PendingIpcCall>>,
     media_controls: Option<OsMediaControls>,
     media_rx: Option<mpsc::Receiver<MediaCommand>>,
+    taskbar_toolbar: Option<TaskbarToolbar>,
+    taskbar_attach_attempted: bool,
     current_cover_path: Option<PathBuf>,
     fallback_cover_rgba: Option<(Vec<u8>, u32, u32)>,
     current_cover_rgba: Option<(Vec<u8>, u32, u32)>,
@@ -638,6 +642,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ipc_rx,
         media_controls,
         media_rx,
+        taskbar_toolbar: None,
+        taskbar_attach_attempted: false,
         current_cover_path: None,
         fallback_cover_rgba,
         current_cover_rgba: None,
@@ -866,6 +872,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut st,
             );
             drain_media_commands(&win, &mut settings.borrow_mut(), &settings_path, &mut st);
+            ensure_taskbar_toolbar(&win, &mut st);
+            drain_taskbar_commands(&win, &mut st);
             poll_library_watcher(&win, &db.borrow(), &mut st);
             drain_ready_output_devices(&win, &mut st);
             drain_ready_thumbs(&win, &mut st);
@@ -1035,11 +1043,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     wire_window_callbacks(&window, &db, &settings, &ui_state, &data_dir, &settings_path);
 
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        Timer::single_shot(Duration::ZERO, move || {
+            if let Some(win) = weak.upgrade() {
+                let mut st = ui_state.borrow_mut();
+                ensure_taskbar_toolbar(&win, &mut st);
+            }
+        });
+    }
+
     window.run()?;
     {
         let mut st = ui_state.borrow_mut();
         save_persisted_queue(&mut st);
         st.engine.stop();
+        st.taskbar_toolbar = None;
         st.tray = None;
     }
     drop(_ipc_server);
@@ -2431,6 +2451,65 @@ fn spawn_background_loudness_pass(state: &mut UiState) {
         });
 }
 
+fn extract_window_hwnd(win: &MainWindow) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        win.window()
+            .with_winit_window(|w| {
+                let handle = w.window_handle().ok()?;
+                match handle.as_raw() {
+                    RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                    _ => None,
+                }
+            })
+            .flatten()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win;
+        None
+    }
+}
+
+fn ensure_taskbar_toolbar(win: &MainWindow, state: &mut UiState) {
+    if state.taskbar_toolbar.is_some() || state.taskbar_attach_attempted {
+        return;
+    }
+    let Some(hwnd) = extract_window_hwnd(win) else {
+        return;
+    };
+    state.taskbar_attach_attempted = true;
+    let status = state.engine.status();
+    let initial = TaskbarMediaState {
+        playing: status.state == PlaybackState::Playing,
+        has_track: status.current_track.is_some(),
+    };
+    state.taskbar_toolbar = TaskbarToolbar::attach(hwnd, initial);
+}
+
+fn drain_taskbar_commands(win: &MainWindow, state: &mut UiState) {
+    let cmds = match &mut state.taskbar_toolbar {
+        Some(tb) => tb.poll_commands(),
+        None => return,
+    };
+    let mut changed = false;
+    for cmd in cmds {
+        let res = match cmd {
+            TaskbarCommand::Previous => state.engine.prev(),
+            TaskbarCommand::TogglePlay => state.engine.toggle_play(),
+            TaskbarCommand::Next => state.engine.next(),
+        };
+        if res.is_ok() {
+            changed = true;
+        }
+    }
+    if changed {
+        save_persisted_queue(state);
+        sync_playback_to_ui(win, state);
+    }
+}
+
 fn drain_media_commands(
     win: &MainWindow,
     settings: &mut AppSettings,
@@ -3335,6 +3414,12 @@ fn sync_playback_to_ui(win: &MainWindow, state: &mut UiState) {
             tray.set_tray_tooltip(SharedString::from(tip.as_str()));
             state.last_tray_tooltip = tip;
         }
+    }
+    if let Some(tb) = &mut state.taskbar_toolbar {
+        tb.sync_state(TaskbarMediaState {
+            playing: status.state == PlaybackState::Playing,
+            has_track: status.current_track.is_some(),
+        });
     }
     win.set_exclusive_refused(status.is_exclusive_refused());
 
@@ -5535,6 +5620,8 @@ mod tests {
                 ipc_rx: None,
                 media_controls: None,
                 media_rx: None,
+                taskbar_toolbar: None,
+                taskbar_attach_attempted: true,
                 current_cover_path: None,
                 fallback_cover_rgba: None,
                 current_cover_rgba: None,
