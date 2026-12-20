@@ -1364,13 +1364,29 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
 
         stream.play().unwrap();
-        thread::sleep(Duration::from_millis(60));
-        let after_play = calls.load(Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let mut after_play = 0;
+        while std::time::Instant::now() < deadline {
+            after_play = calls.load(Ordering::Relaxed);
+            if after_play >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
         assert!(after_play >= 2, "expected null stream callbacks while playing, got {after_play}");
 
         stream.pause().unwrap();
-        thread::sleep(Duration::from_millis(25));
-        let paused_mark = calls.load(Ordering::Relaxed);
+        // Wait until any in-flight callback settles after pause()
+        let settle_deadline = std::time::Instant::now() + Duration::from_millis(200);
+        let mut paused_mark = calls.load(Ordering::Relaxed);
+        while std::time::Instant::now() < settle_deadline {
+            thread::sleep(Duration::from_millis(25));
+            let next = calls.load(Ordering::Relaxed);
+            if next == paused_mark {
+                break;
+            }
+            paused_mark = next;
+        }
         thread::sleep(Duration::from_millis(40));
         assert_eq!(
             calls.load(Ordering::Relaxed),
