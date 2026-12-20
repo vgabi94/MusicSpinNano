@@ -6,7 +6,8 @@ import {
 import { Hairline, IconButton, ListScrollBar } from "components.slint";
 import {
     IconQueueList, IconAlbum, IconAllSongs, IconPlaylist, IconHeart, IconHeartFilled,
-    IconRadio, IconSavePlaylist, IconExport, IconTrash, IconPlus, IconClose, IconPlay
+    IconRadio, IconSavePlaylist, IconExport, IconTrash, IconPlus, IconClose, IconPlay,
+    IconChevronDown
 } from "icons.slint";
 
 export component LibraryPanel inherits Rectangle {
@@ -593,10 +594,10 @@ export component LibraryPanel inherits Rectangle {
                             spacing: 4px;
 
                             for facet in [
-                                { id: 1, label: "Genre ▾", tip: "Browse library genres" },
-                                { id: 2, label: "Artist ▾", tip: "Browse library artists" },
-                                { id: 3, label: "Decade ▾", tip: "Browse library decades" },
-                                { id: 4, label: "Format ▾", tip: "Browse audio formats" },
+                                { id: 1, label: "Genre", tip: "Browse library genres" },
+                                { id: 2, label: "Artist", tip: "Browse library artists" },
+                                { id: 3, label: "Decade", tip: "Browse library decades" },
+                                { id: 4, label: "Format", tip: "Browse audio formats" },
                             ] : Rectangle {
                                 horizontal-stretch: 1;
                                 height: 21px;
@@ -606,14 +607,26 @@ export component LibraryPanel inherits Rectangle {
                                     : (ft-ta.has-hover ? Palette.control-hover : Palette.control-well);
                                 border-width: 1px;
                                 border-color: root.radio-active-facet == facet.id ? root.accent : Palette.hairline;
-                                Text {
-                                    text: facet.label;
-                                    color: root.radio-active-facet == facet.id ? root.accent : Palette.fg-secondary;
-                                    font-size: 9.5px;
-                                    font-weight: 500;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                    width: 100%; height: 100%;
+                                HorizontalLayout {
+                                    width: 100%;
+                                    height: 100%;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: facet.label;
+                                        color: root.radio-active-facet == facet.id ? root.accent : Palette.fg-secondary;
+                                        font-size: 9.5px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        IconChevronDown {
+                                            width: 9px;
+                                            height: 9px;
+                                            tint: root.radio-active-facet == facet.id ? root.accent : Palette.fg-muted;
+                                        }
+                                    }
                                 }
                                 ft-ta := TouchArea {
                                     clicked => { root.toggle-radio-facet(facet.id); }

@@ -11,6 +11,22 @@ Every interface shares the same SQLite library, settings, queue, and live playba
 
 ---
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/player-dark-queue.png" alt="MusicSpinNano dark theme with rotating full-disc cover art and Queue panel" width="560" />
+</p>
+
+| Albums & CNC Aluminium CD Skin | Light Theme · Offline Radio & Jewel Case |
+| :---: | :---: |
+| <img src="docs/screenshots/player-dark-albums-skin.png" alt="Albums library view with CNC Aluminium SVG CD player skin" width="420" /> | <img src="docs/screenshots/player-light-radio-jewel.png" alt="Light theme with Hybrid Offline Radio builder and built-in Jewel case" width="420" /> |
+
+| 10-Band Graphic Equalizer | Compact Mode · Titanium & Brass Skin |
+| :---: | :---: |
+| <img src="docs/screenshots/player-dark-equalizer.png" alt="10-band graphic equalizer overlay with automatic headroom" width="420" /> | <img src="docs/screenshots/player-compact-skin.png" alt="Compact mini-player mode with Titanium and Brass CD player skin" height="287" /> |
+
+---
+
 ## Highlights
 
 ### Audio & Playback
