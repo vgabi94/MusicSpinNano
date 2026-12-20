@@ -1,0 +1,351 @@
+import { Palette } from "theme.slint";
+import { Hairline } from "components.slint";
+
+component DialogActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <color> accent: #e86a3c;
+    callback clicked();
+
+    height: 28px;
+    width: max(76px, btn-txt.preferred-width + 20px);
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.primary
+        ? (ta.has-hover && root.enabled ? root.accent.brighter(0.08) : root.accent)
+        : (ta.has-hover && root.enabled ? Palette.button-secondary-hover : Palette.button-secondary-bg);
+
+    btn-txt := Text {
+        text: root.label;
+        color: root.primary ? Palette.accent-fg : Palette.fg-primary;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component UpdateDialog inherits Rectangle {
+    in property <bool> queue-open: true;
+    in property <color> accent: #e86a3c;
+
+    // 0=Hidden, 1=Available, 2=Downloading/Installing, 3=Failed, 4=Installed
+    in property <int> mode: 0;
+    in property <string> installed-version: "1.0.2";
+    in property <string> available-version: "";
+    in property <int> download-percent: 0;
+    in property <string> progress-line-1: "Downloading from GitHub Releases…";
+    in property <string> progress-line-2: "Installation starts automatically when ready.";
+    in property <bool> can-cancel: true;
+    in property <string> error-title: "Check failed";
+    in property <string> error-headline: "Couldn’t reach GitHub Releases.";
+    in property <string> error-detail: "Check your internet connection and try again.";
+
+    callback dismiss();
+    callback confirm-update();
+    callback cancel-update();
+    callback retry-update();
+    callback restart-now();
+
+    background: #06070a88;
+    TouchArea {
+        clicked => {
+            if (root.mode != 2) {
+                root.dismiss();
+            }
+        }
+    }
+
+    Rectangle {
+        width: root.queue-open ? 360px : 244px;
+        height: root.queue-open ? 224px : 244px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 10px;
+        clip: true;
+        background: Palette.surface-elevated;
+        border-width: 1px;
+        border-color: Palette.chassis-border;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #00000070;
+
+        TouchArea {}
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+
+            // Header (50px + 1px divider)
+            Rectangle {
+                height: 50px;
+                vertical-stretch: 0;
+
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        padding-left: 20px;
+                        padding-right: 20px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.mode == 1 ? "Update available"
+                                : root.mode == 2 ? "Automatic download"
+                                : root.mode == 3 ? root.error-title
+                                : "Update installed";
+                            color: Palette.fg-primary;
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    Hairline {}
+                }
+            }
+
+            // Body
+            Rectangle {
+                vertical-stretch: 1;
+
+                // ── MODE 1: UPDATE AVAILABLE ──
+                if root.mode == 1 : VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 17px;
+                    padding-bottom: 10px;
+                    spacing: 4px;
+                    alignment: start;
+
+                    Text {
+                        text: "MusicSpinNano " + root.available-version;
+                        color: Palette.fg-primary;
+                        font-size: 14px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: "Installed version  " + root.installed-version;
+                        color: Palette.fg-muted;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+
+                    Rectangle { height: 8px; }
+
+                    Text {
+                        text: "Update now to download the latest GitHub release and install it automatically.";
+                        color: Palette.fg-primary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // ── MODE 2: AUTOMATIC DOWNLOAD & INSTALL ──
+                if root.mode == 2 : VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 20px;
+                    padding-bottom: 10px;
+                    spacing: 0px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "MusicSpinNano " + root.available-version;
+                            color: Palette.fg-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.download-percent + "%";
+                            color: Palette.fg-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    Rectangle { height: 12px; }
+
+                    Rectangle {
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: Palette.slider-track;
+                        clip: true;
+
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width * clamp(root.download-percent / 100.0, 0.0, 1.0);
+                            height: parent.height;
+                            border-radius: 2.5px;
+                            background: root.accent;
+                        }
+                    }
+
+                    Rectangle { height: 15px; }
+
+                    Text {
+                        text: root.progress-line-1;
+                        color: Palette.fg-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { height: 2px; }
+
+                    Text {
+                        text: root.progress-line-2;
+                        color: Palette.fg-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // ── MODE 3: CHECK / UPDATE FAILED ──
+                if root.mode == 3 : VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 22px;
+                    padding-bottom: 10px;
+                    spacing: 0px;
+                    alignment: start;
+
+                    Text {
+                        text: root.error-headline;
+                        color: Palette.fg-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { height: 9px; }
+
+                    Text {
+                        text: root.error-detail;
+                        color: Palette.fg-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { height: 5px; }
+
+                    Text {
+                        text: "MusicSpinNano " + root.installed-version + " is still installed.";
+                        color: Palette.fg-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // ── MODE 4: UPDATE INSTALLED ──
+                if root.mode == 4 : VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 22px;
+                    padding-bottom: 10px;
+                    spacing: 0px;
+                    alignment: start;
+
+                    Text {
+                        text: "MusicSpinNano " + root.available-version + " is ready.";
+                        color: Palette.fg-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { height: 9px; }
+
+                    Text {
+                        text: "Restart the app to use the new version.";
+                        color: Palette.fg-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { height: 5px; }
+
+                    Text {
+                        text: "Restarting will interrupt playback.";
+                        color: Palette.fg-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Footer buttons
+            HorizontalLayout {
+                vertical-stretch: 0;
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-bottom: 18px;
+                spacing: 8px;
+                alignment: end;
+
+                if root.mode == 1 : DialogActionButton {
+                    label: "Later";
+                    clicked => { root.dismiss(); }
+                }
+                if root.mode == 1 : DialogActionButton {
+                    label: "Update now";
+                    primary: true;
+                    accent: root.accent;
+                    clicked => { root.confirm-update(); }
+                }
+
+                if root.mode == 2 : DialogActionButton {
+                    label: "Cancel";
+                    enabled: root.can-cancel;
+                    clicked => { root.cancel-update(); }
+                }
+
+                if root.mode == 3 : DialogActionButton {
+                    label: "Close";
+                    clicked => { root.dismiss(); }
+                }
+                if root.mode == 3 : DialogActionButton {
+                    label: "Try again";
+                    primary: true;
+                    accent: root.accent;
+                    clicked => { root.retry-update(); }
+                }
+
+                if root.mode == 4 : DialogActionButton {
+                    label: "Later";
+                    clicked => { root.dismiss(); }
+                }
+                if root.mode == 4 : DialogActionButton {
+                    label: "Restart now";
+                    primary: true;
+                    accent: root.accent;
+                    clicked => { root.restart-now(); }
+                }
+            }
+        }
+    }
+}

@@ -41,6 +41,7 @@ pub struct AppSettings {
     pub equalizer_preamp_db: f64,
     pub equalizer_preset: Option<String>,
     pub equalizer_presets: Option<BTreeMap<String, Vec<f64>>>,
+    pub check_updates_at_startup: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -75,6 +76,7 @@ impl Default for AppSettings {
             equalizer_preamp_db: 0.0,
             equalizer_preset: Some("flat".to_string()),
             equalizer_presets: None,
+            check_updates_at_startup: true,
             extra: BTreeMap::new(),
         }
     }
@@ -221,6 +223,7 @@ mod tests {
         s.equalizer_preamp_db = -2.0;
         s.equalizer_preset = Some("rock".to_string());
         s.watch_library = true;
+        s.check_updates_at_startup = false;
         s.save(&file).unwrap();
 
         let raw = std::fs::read_to_string(&file).unwrap();
@@ -228,6 +231,7 @@ mod tests {
         assert!(raw.contains("\"VolumeInDecibels\": true"));
         assert!(raw.contains("\"EqualizerEnabled\": true"));
         assert!(raw.contains("\"WatchLibrary\": true"));
+        assert!(raw.contains("\"CheckUpdatesAtStartup\": false"));
 
         let loaded = AppSettings::load(&file).unwrap();
         assert_eq!(loaded, s);
@@ -244,5 +248,6 @@ mod tests {
         assert_eq!(l.normalization, "off");
         assert!(!l.equalizer_enabled);
         assert!(!l.watch_library);
+        assert!(l.check_updates_at_startup);
     }
 }

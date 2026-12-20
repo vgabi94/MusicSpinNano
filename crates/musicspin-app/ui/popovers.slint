@@ -34,7 +34,7 @@ component MenuRow inherits Rectangle {
             horizontal-stretch: 1;
             text: root.label;
             color: Palette.fg-secondary;
-            font-size: 12px;
+            font-size: 13px;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -43,7 +43,7 @@ component MenuRow inherits Rectangle {
             horizontal-stretch: 0;
             text: root.badge;
             color: Palette.fg-muted;
-            font-size: 10.5px;
+            font-size: 11.5px;
             vertical-alignment: center;
             horizontal-alignment: right;
         }
@@ -88,7 +88,7 @@ export component FilterPopover inherits Rectangle {
                 Text {
                     text: "Sort, Group & Filter";
                     color: Palette.fg-primary;
-                    font-size: 11px;
+                    font-size: 12px;
                     font-weight: 600;
                     vertical-alignment: center;
                 }
@@ -100,7 +100,7 @@ export component FilterPopover inherits Rectangle {
                     Text {
                         text: "Reset";
                         color: root.accent;
-                        font-size: 9.5px;
+                        font-size: 10.5px;
                         font-weight: 600;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -125,7 +125,7 @@ export component FilterPopover inherits Rectangle {
                 spacing: 4px;
                 HorizontalLayout {
                     alignment: space-between;
-                    Text { text: "Sort by"; color: Palette.fg-muted; font-size: 9.5px; font-weight: 500; vertical-alignment: center; }
+                    Text { text: "Sort by"; color: Palette.fg-muted; font-size: 10.5px; font-weight: 500; vertical-alignment: center; }
                     FilterChip {
                         width: 58px;
                         label: root.sort-desc ? "↓ Desc" : "↑ Asc";
@@ -147,7 +147,7 @@ export component FilterPopover inherits Rectangle {
             // GROUP BY
             VerticalLayout {
                 spacing: 4px;
-                Text { text: "Group by"; color: Palette.fg-muted; font-size: 9.5px; font-weight: 500; }
+                Text { text: "Group by"; color: Palette.fg-muted; font-size: 10.5px; font-weight: 500; }
                 HorizontalLayout {
                     spacing: 4px;
                     FilterChip { label: "None"; active: root.group-by == 0; accent: root.accent; horizontal-stretch: 1; clicked => { root.group-by = 0; root.filter-changed(); } }
@@ -161,7 +161,7 @@ export component FilterPopover inherits Rectangle {
             // FILTER
             VerticalLayout {
                 spacing: 4px;
-                Text { text: "Filter"; color: Palette.fg-muted; font-size: 9.5px; font-weight: 500; }
+                Text { text: "Filter"; color: Palette.fg-muted; font-size: 10.5px; font-weight: 500; }
                 HorizontalLayout {
                     spacing: 4px;
                     FilterChip { label: "All"; active: root.filter-mode == 0; accent: root.accent; horizontal-stretch: 1; clicked => { root.filter-mode = 0; root.filter-changed(); } }

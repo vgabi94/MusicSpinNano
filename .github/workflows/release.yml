@@ -124,9 +124,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          RELEASE_FLAGS=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            RELEASE_FLAGS+=(--prerelease)
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             --verify-tag \
             --title "MusicSpinNano ${GITHUB_REF_NAME}" \
             --generate-notes \
             --notes "Portable archives include \`musicspin-nano\` (desktop UI & tray), \`music-spin-nano\` (CLI & MCP server), bundled SVG CD skins (\`skins/\`), and license notices. Extract anywhere and run — all state is stored beside the binaries in \`.usrdata/\`. Note: binaries are unsigned, so Windows SmartScreen or macOS Gatekeeper may prompt on first launch." \
+            "${RELEASE_FLAGS[@]}" \
             dist/*

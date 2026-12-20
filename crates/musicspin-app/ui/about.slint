@@ -68,7 +68,7 @@ export component AboutDialog inherits Rectangle {
                                 : root.about-page == 2 ? "Third-party notices"
                                 : "About MusicSpinNano";
                             color: Palette.fg-primary;
-                            font-size: 12.5px;
+                            font-size: 13.5px;
                             font-weight: 600;
                             vertical-alignment: center;
                             overflow: elide;
@@ -91,16 +91,18 @@ export component AboutDialog inherits Rectangle {
             // PAGE 0: About
             if root.about-page == 0 : VerticalLayout {
                 vertical-stretch: 1;
-                padding: 20px;
-                padding-top: 16px;
-                spacing: 6px;
+                padding-left: root.queue-open ? 20px : 16px;
+                padding-right: root.queue-open ? 20px : 16px;
+                padding-top: root.queue-open ? 14px : 10px;
+                padding-bottom: root.queue-open ? 14px : 10px;
+                spacing: root.queue-open ? 5px : 4px;
                 alignment: center;
 
                 HorizontalLayout {
                     alignment: center;
                     Image {
-                        width: 48px;
-                        height: 48px;
+                        width: root.queue-open ? 48px : 42px;
+                        height: root.queue-open ? 48px : 42px;
                         source: @image-url("../../../assets/app-icon.png");
                         image-fit: contain;
                     }
@@ -109,7 +111,7 @@ export component AboutDialog inherits Rectangle {
                 Text {
                     text: "MusicSpinNano";
                     color: Palette.fg-primary;
-                    font-size: 15px;
+                    font-size: 16px;
                     font-weight: 600;
                     horizontal-alignment: center;
                 }
@@ -117,7 +119,7 @@ export component AboutDialog inherits Rectangle {
                 Text {
                     text: root.about-version-text;
                     color: Palette.fg-muted;
-                    font-size: 11px;
+                    font-size: 12px;
                     horizontal-alignment: center;
                 }
 
@@ -126,7 +128,7 @@ export component AboutDialog inherits Rectangle {
                 Text {
                     text: "A lightweight desktop music player for hi-res audio, with a command line and MCP server that people and AI agents can script. Free and open source under the GNU GPL, version 3 or later.";
                     color: Palette.fg-secondary;
-                    font-size: 11px;
+                    font-size: 12px;
                     wrap: word-wrap;
                     horizontal-alignment: center;
                 }
@@ -136,7 +138,7 @@ export component AboutDialog inherits Rectangle {
                 Text {
                     text: "Copyright © 2026 Gabriel-Eugen Vaduva";
                     color: Palette.fg-dim;
-                    font-size: 10.5px;
+                    font-size: 11.5px;
                     horizontal-alignment: center;
                 }
 
@@ -152,7 +154,7 @@ export component AboutDialog inherits Rectangle {
                         gh-txt := Text {
                             text: "GitHub";
                             color: gh-ta.has-hover ? Palette.fg-primary : root.accent;
-                            font-size: 11.5px;
+                            font-size: 12.5px;
                             font-weight: 500;
                             vertical-alignment: center;
                             height: 100%;
@@ -169,7 +171,7 @@ export component AboutDialog inherits Rectangle {
                         lic-link-txt := Text {
                             text: "License";
                             color: lic-ta.has-hover ? Palette.fg-primary : root.accent;
-                            font-size: 11.5px;
+                            font-size: 12.5px;
                             font-weight: 500;
                             vertical-alignment: center;
                             height: 100%;
@@ -186,7 +188,7 @@ export component AboutDialog inherits Rectangle {
                         not-link-txt := Text {
                             text: root.queue-open ? "Third-party notices" : "Notices";
                             color: not-ta.has-hover ? Palette.fg-primary : root.accent;
-                            font-size: 11.5px;
+                            font-size: 12.5px;
                             font-weight: 500;
                             vertical-alignment: center;
                             height: 100%;
@@ -216,7 +218,7 @@ export component AboutDialog inherits Rectangle {
                         width: parent.width - 4px;
                         text: root.about-license-text;
                         color: Palette.fg-secondary;
-                        font-size: 9.5px;
+                        font-size: 10.5px;
                         wrap: word-wrap;
                     }
                 }
@@ -237,73 +239,81 @@ export component AboutDialog inherits Rectangle {
                 padding-bottom: 10px;
                 spacing: 4px;
 
-                not-flick := Flickable {
+                Rectangle {
                     horizontal-stretch: 1;
-                    content-height: not-col.preferred-height + 16px;
 
-                    not-col := VerticalLayout {
-                        width: parent.width - 4px;
-                        spacing: 6px;
+                    not-flick := Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-height: not-col.preferred-height + 16px;
 
-                        Text {
-                            text: root.about-notices-intro;
-                            color: Palette.fg-secondary;
-                            font-size: 10.5px;
-                            wrap: word-wrap;
-                        }
+                        not-col := VerticalLayout {
+                            width: not-flick.width - 4px;
+                            spacing: 6px;
 
-                        Rectangle { height: 2px; }
+                            Text {
+                                text: root.about-notices-intro;
+                                color: Palette.fg-secondary;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
 
-                        for item in root.about-notices : VerticalLayout {
-                            spacing: 0px;
+                            Rectangle { height: 2px; }
+
+                            for item in root.about-notices : VerticalLayout {
+                                spacing: 0px;
+                                HorizontalLayout {
+                                    padding-top: 5px;
+                                    padding-bottom: 5px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: item.name;
+                                        color: Palette.fg-primary;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        width: root.queue-open ? 132px : 84px;
+                                        text: item.license;
+                                        color: Palette.fg-muted;
+                                        font-size: 10.5px;
+                                        horizontal-alignment: right;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                Hairline {}
+                            }
+
+                            Rectangle { height: 4px; }
+
+                            Text {
+                                text: "Full packaging details and license notes are in THIRD-PARTY-NOTICES.md.";
+                                color: Palette.fg-muted;
+                                font-size: 10.5px;
+                                wrap: word-wrap;
+                            }
+
                             HorizontalLayout {
-                                padding-top: 5px;
-                                padding-bottom: 5px;
-                                spacing: 10px;
-
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: item.name;
-                                    color: Palette.fg-primary;
-                                    font-size: 10px;
-                                    wrap: word-wrap;
+                                alignment: start;
+                                Rectangle {
+                                    height: 20px;
+                                    width: not-gh-txt.preferred-width + 4px;
+                                    not-gh-txt := Text {
+                                        text: "THIRD-PARTY-NOTICES.md on GitHub";
+                                        color: not-gh-ta.has-hover ? Palette.fg-primary : root.accent;
+                                        font-size: 11px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                        height: 100%;
+                                    }
+                                    not-gh-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-external-url("https://github.com/vgabi94/MusicSpinNano/blob/main/THIRD-PARTY-NOTICES.md"); }
+                                    }
                                 }
-
-                                Text {
-                                    width: root.queue-open ? 132px : 84px;
-                                    text: item.license;
-                                    color: Palette.fg-muted;
-                                    font-size: 9.5px;
-                                    horizontal-alignment: right;
-                                    wrap: word-wrap;
-                                }
-                            }
-                            Hairline {}
-                        }
-
-                        Rectangle { height: 4px; }
-
-                        Text {
-                            text: "Full packaging details and license notes are in THIRD-PARTY-NOTICES.md.";
-                            color: Palette.fg-muted;
-                            font-size: 9.5px;
-                            wrap: word-wrap;
-                        }
-
-                        Rectangle {
-                            height: 20px;
-                            width: not-gh-txt.preferred-width + 4px;
-                            not-gh-txt := Text {
-                                text: "THIRD-PARTY-NOTICES.md on GitHub";
-                                color: not-gh-ta.has-hover ? Palette.fg-primary : root.accent;
-                                font-size: 10px;
-                                font-weight: 500;
-                                vertical-alignment: center;
-                                height: 100%;
-                            }
-                            not-gh-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.open-external-url("https://github.com/vgabi94/MusicSpinNano/blob/main/THIRD-PARTY-NOTICES.md"); }
                             }
                         }
                     }

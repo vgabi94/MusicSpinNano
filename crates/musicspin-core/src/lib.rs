@@ -13,6 +13,7 @@ pub mod settings;
 pub mod skins;
 pub mod tags;
 pub mod tray;
+pub mod updater;
 pub mod watcher;
 
 use thiserror::Error;

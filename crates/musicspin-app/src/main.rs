@@ -39,6 +39,7 @@ use musicspin_core::skins::{
     discover_skins_from_dirs, find_skin_by_id, DiscSkin, JEWEL_CASE_SKIN_ID,
 };
 use musicspin_core::tray::{format_tray_tooltip, is_no_tray_env, TrayLock, APP_TRAY_NAME, TRAY_ARG};
+use musicspin_core::updater::{is_auto_update_disabled_env, spawn_restarted_app};
 use musicspin_core::watcher::{LibraryWatcher, DEFAULT_WATCH_DEBOUNCE};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{
@@ -48,6 +49,7 @@ use slint::{
 
 mod playback_controls;
 mod taskbar_controls;
+mod updater_ui;
 
 use playback_controls::{
     bar_fraction_to_volume_pct, format_volume, next_repeat_mode, parse_typed_volume,
@@ -55,6 +57,7 @@ use playback_controls::{
     volume_to_bar_fraction, UNMUTE_LEVEL_PCT,
 };
 use taskbar_controls::{TaskbarCommand, TaskbarMediaState, TaskbarToolbar};
+use updater_ui::UpdateController;
 
 slint::include_modules!();
 
@@ -169,6 +172,8 @@ struct UiState {
     available_skins: Vec<DiscSkin>,
     radio_builder: RadioBuilderState,
     recent_stations_cache: Vec<RecentStation>,
+    updater: UpdateController,
+    restart_exe_on_exit: Option<PathBuf>,
 }
 
 const RADIO_SUGGESTION_LIMIT: usize = 16;
@@ -690,6 +695,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         available_skins: discover_skins_from_dirs(&skin_search_dirs(&data_dir)),
         radio_builder: RadioBuilderState::default(),
         recent_stations_cache: Vec::new(),
+        updater: UpdateController::new(&data_dir),
+        restart_exe_on_exit: None,
     }));
 
     let window = MainWindow::new()?;
@@ -697,6 +704,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     apply_volume_to_ui(&window, &ui_state.borrow());
     {
         let mut st = ui_state.borrow_mut();
+        st.updater.sync_to_ui(&window);
         apply_disc_skin_to_ui(&window, &st, settings.borrow().disc_skin.as_deref());
         sync_eq_to_ui(&window, &st.eq_settings, &settings.borrow());
         sync_output_devices_to_ui(&window, &st);
@@ -877,6 +885,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             poll_library_watcher(&win, &db.borrow(), &mut st);
             drain_ready_output_devices(&win, &mut st);
             drain_ready_thumbs(&win, &mut st);
+            st.updater.poll(&win);
             sync_playback_to_ui(&win, &mut st);
 
             let window_active = is_window_active_for_animation(&win);
@@ -1054,16 +1063,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    window.run()?;
+    if settings.borrow().check_updates_at_startup
+        && !is_auto_update_disabled_env(|k| std::env::var(k).ok())
     {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(&ui_state);
+        Timer::single_shot(Duration::from_millis(800), move || {
+            if let Some(win) = weak.upgrade() {
+                let mut st = ui_state.borrow_mut();
+                st.updater.start_check(&win, false);
+            }
+        });
+    }
+
+    window.run()?;
+    let restart_exe = {
         let mut st = ui_state.borrow_mut();
         save_persisted_queue(&mut st);
         st.engine.stop();
         st.taskbar_toolbar = None;
         st.tray = None;
-    }
+        st.restart_exe_on_exit.take()
+    };
     drop(_ipc_server);
     drop(_tray_lock);
+    if let Some(exe_path) = restart_exe {
+        if let Err(err) = spawn_restarted_app(&exe_path, std::env::args_os().skip(1)) {
+            eprintln!("warning: failed to restart updated MusicSpinNano: {err}");
+        }
+    }
     Ok(())
 }
 
@@ -2248,6 +2276,7 @@ fn wire_window_callbacks(
             s.watch_library = win.get_watch_library();
             s.tray_icon = win.get_tray_icon_enabled();
             s.equalizer_enabled = win.get_eq_enabled();
+            s.check_updates_at_startup = win.get_check_updates_at_startup();
             let norm = NormalizationSettings::from_app_settings(&s);
             let _ = s.save(&path);
 
@@ -2417,6 +2446,79 @@ fn wire_window_callbacks(
             st.eq_settings.preamp_db = 0.0;
             st.eq_settings.preset = Some("flat".to_string());
             apply_eq_and_save(&win, &mut st, &mut settings.borrow_mut(), &path);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(ui_state);
+        window.on_check_for_updates(move || {
+            let Some(win) = weak.upgrade() else { return };
+            ui_state.borrow_mut().updater.start_check(&win, true);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(ui_state);
+        window.on_open_update_action(move || {
+            let Some(win) = weak.upgrade() else { return };
+            ui_state
+                .borrow_mut()
+                .updater
+                .open_action_from_settings(&win);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(ui_state);
+        window.on_dismiss_update_dialog(move || {
+            let Some(win) = weak.upgrade() else { return };
+            ui_state.borrow_mut().updater.dismiss_dialog(&win);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(ui_state);
+        window.on_confirm_update(move || {
+            let Some(win) = weak.upgrade() else { return };
+            ui_state
+                .borrow_mut()
+                .updater
+                .start_download_and_install(&win);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(ui_state);
+        window.on_cancel_update(move || {
+            let Some(win) = weak.upgrade() else { return };
+            ui_state.borrow_mut().updater.cancel_download(&win);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(ui_state);
+        window.on_retry_update(move || {
+            let Some(win) = weak.upgrade() else { return };
+            ui_state.borrow_mut().updater.retry(&win);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let ui_state = Rc::clone(ui_state);
+        window.on_restart_for_update(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = ui_state.borrow_mut();
+            let Some(exe_path) = st.updater.installed_binary_for_restart() else {
+                return;
+            };
+            st.restart_exe_on_exit = Some(exe_path);
+            save_persisted_queue(&mut st);
+            st.engine.stop();
+            if let Some(t) = &st.tray {
+                let _ = t.hide();
+            }
+            let _ = win.hide();
+            let _ = slint::quit_event_loop();
         });
     }
 }
@@ -2991,6 +3093,7 @@ fn apply_settings_to_ui(win: &MainWindow, s: &AppSettings) {
     win.set_watch_library(s.watch_library);
     win.set_tray_icon_enabled(s.tray_icon);
     win.set_eq_enabled(s.equalizer_enabled);
+    win.set_check_updates_at_startup(s.check_updates_at_startup);
     win.set_spin_speed_rpm(
         (s.effective_spin_speed_rpm().round() as i32)
             .clamp(MIN_SPIN_SPEED_RPM as i32, MAX_SPIN_SPEED_RPM as i32),
@@ -5669,6 +5772,8 @@ mod tests {
                     .join("../../skins")]),
                 radio_builder: RadioBuilderState::default(),
                 recent_stations_cache: Vec::new(),
+                updater: UpdateController::new(&data_dir),
+                restart_exe_on_exit: None,
             }));
 
             let win = MainWindow::new().unwrap();
@@ -5676,6 +5781,7 @@ mod tests {
             apply_volume_to_ui(&win, &ui_state.borrow());
             {
                 let st = ui_state.borrow();
+                st.updater.sync_to_ui(&win);
                 apply_disc_skin_to_ui(&win, &st, settings.borrow().disc_skin.as_deref());
                 sync_eq_to_ui(&win, &st.eq_settings, &settings.borrow());
                 sync_output_devices_to_ui(&win, &st);
@@ -6209,6 +6315,294 @@ mod tests {
                 .get_format_details_and_device()
                 .as_str()
                 .contains("Studio DAC"));
+        });
+    }
+
+    #[test]
+    fn headless_updates_settings_toggle_and_full_update_flow() {
+        use musicspin_core::updater::PlatformTarget;
+        use sha2::{Digest, Sha256};
+        use std::io::{BufRead, BufReader, Cursor, Write};
+        use std::net::TcpListener;
+
+        run_on_slint_test_thread(|| {
+            let app = HeadlessApp::new_with_library(false);
+            let w = &app.win;
+
+            // Default startup checks setting is enabled and persists when toggled
+            assert!(w.get_check_updates_at_startup());
+            assert_eq!(w.get_update_status_kind(), 0);
+            assert_eq!(w.get_update_status_title().as_str(), "No checks yet");
+
+            w.set_check_updates_at_startup(false);
+            w.invoke_settings_changed();
+            assert!(!app.settings.borrow().check_updates_at_startup);
+            let persisted = AppSettings::load(&app.settings_path).unwrap();
+            assert!(!persisted.check_updates_at_startup);
+
+            // Set up a mock portable install dir with user data and custom skin
+            let portable = app._tmp.path().join("portable-install");
+            let usrdata = portable.join(".usrdata");
+            let custom_skin = portable.join("skins").join("custom-vinyl");
+            std::fs::create_dir_all(&usrdata).unwrap();
+            std::fs::create_dir_all(&custom_skin).unwrap();
+            std::fs::write(portable.join("musicspin-nano.exe"), b"old-binary-1.0.2").unwrap();
+            std::fs::write(usrdata.join("settings.json"), r#"{"Theme":"dark"}"#).unwrap();
+            std::fs::write(custom_skin.join("base.svg"), b"<svg>custom</svg>").unwrap();
+
+            // Build mock ZIP release archive
+            let mut zip_buf = Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut zip_buf);
+                let opts = zip::write::SimpleFileOptions::default();
+                zw.start_file(r"musicspin-nano\musicspin-nano.exe", opts)
+                    .unwrap();
+                zw.write_all(b"new-binary-1.0.3").unwrap();
+                zw.finish().unwrap();
+            }
+            let zip_bytes = zip_buf.into_inner();
+            let digest: String = Sha256::digest(&zip_bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let asset_name = "musicspin-nano-v1.0.3-windows-x86_64.zip";
+            let sums = format!("{digest}  {asset_name}\n");
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let release_json = format!(
+                r#"{{
+                    "tag_name": "v1.0.3",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        {{
+                            "name": "{asset_name}",
+                            "browser_download_url": "{base}/{asset_name}",
+                            "size": {}
+                        }},
+                        {{
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": "{base}/SHA256SUMS.txt",
+                            "size": {}
+                        }}
+                    ]
+                }}"#,
+                zip_bytes.len(),
+                sums.len()
+            );
+
+            let routes = [
+                (
+                    "/latest".to_string(),
+                    "application/json".to_string(),
+                    release_json.into_bytes(),
+                ),
+                (
+                    "/SHA256SUMS.txt".to_string(),
+                    "text/plain".to_string(),
+                    sums.into_bytes(),
+                ),
+                (
+                    format!("/{asset_name}"),
+                    "application/zip".to_string(),
+                    zip_bytes,
+                ),
+            ];
+            let server = thread::spawn(move || {
+                for _ in 0..3 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line).unwrap();
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (_, ct, body) = routes.iter().find(|(p, _, _)| p == path).unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(body).unwrap();
+                }
+            });
+
+            {
+                let mut st = app.ui_state.borrow_mut();
+                st.updater = UpdateController::with_test_config(
+                    "1.0.2",
+                    format!("{base}/latest"),
+                    PlatformTarget::WINDOWS_X86_64,
+                    portable.clone(),
+                    usrdata.join("updates"),
+                );
+                st.updater.sync_to_ui(w);
+            }
+
+            // Trigger manual check from Settings -> opens Update available dialog
+            w.set_settings_open(true);
+            w.set_settings_tab(4);
+            w.invoke_check_for_updates();
+            assert!(w.get_update_check_busy());
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while w.get_update_check_busy() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+                app.ui_state.borrow_mut().updater.poll(w);
+            }
+            assert!(!w.get_update_check_busy());
+            assert_eq!(w.get_update_dialog_mode(), 1);
+            assert_eq!(w.get_update_available_version().as_str(), "1.0.3");
+            assert!(!w.get_settings_open());
+
+            // Clicking Later closes dialog but keeps available status in Settings
+            w.invoke_dismiss_update_dialog();
+            assert_eq!(w.get_update_dialog_mode(), 0);
+            assert_eq!(w.get_update_status_kind(), 3);
+            w.invoke_open_update_action();
+            assert_eq!(w.get_update_dialog_mode(), 1);
+
+            // Confirming update downloads, verifies, installs and shows Update installed dialog
+            w.invoke_confirm_update();
+            assert_eq!(w.get_update_dialog_mode(), 2);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while w.get_update_dialog_mode() == 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+                app.ui_state.borrow_mut().updater.poll(w);
+            }
+            server.join().unwrap();
+
+            assert_eq!(w.get_update_dialog_mode(), 4);
+            assert_eq!(w.get_update_status_kind(), 5);
+            assert_eq!(
+                std::fs::read(portable.join("musicspin-nano.exe")).unwrap(),
+                b"new-binary-1.0.3"
+            );
+            assert_eq!(
+                std::fs::read_to_string(usrdata.join("settings.json")).unwrap(),
+                r#"{"Theme":"dark"}"#
+            );
+            assert_eq!(
+                std::fs::read(custom_skin.join("base.svg")).unwrap(),
+                b"<svg>custom</svg>"
+            );
+
+            // Clicking Restart now queues restart executable cleanly
+            w.invoke_restart_for_update();
+            assert_eq!(
+                app.ui_state.borrow().restart_exe_on_exit.as_deref(),
+                Some(portable.join("musicspin-nano.exe").as_path())
+            );
+        });
+    }
+
+    #[test]
+    fn headless_updates_startup_failure_is_quiet_and_manual_check_handles_error_and_up_to_date() {
+        use musicspin_core::updater::PlatformTarget;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        run_on_slint_test_thread(|| {
+            let app = HeadlessApp::new_with_library(false);
+            let w = &app.win;
+
+            // Bind and immediately drop a listener to get a guaranteed refused port
+            let closed_port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            {
+                let mut st = app.ui_state.borrow_mut();
+                st.updater = UpdateController::with_test_config(
+                    "1.0.2",
+                    format!("http://127.0.0.1:{closed_port}/latest"),
+                    PlatformTarget::WINDOWS_X86_64,
+                    app._tmp.path().to_path_buf(),
+                    app._tmp.path().join("updates"),
+                );
+                st.updater.sync_to_ui(w);
+                st.updater.start_check(w, false);
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while w.get_update_check_busy() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+                app.ui_state.borrow_mut().updater.poll(w);
+            }
+            // Startup check failure stays quiet (no modal) but records error in Settings
+            assert_eq!(w.get_update_dialog_mode(), 0);
+            assert_eq!(w.get_update_status_kind(), 4);
+
+            // Manual check failure opens the Check failed dialog and Escape dismisses it
+            w.invoke_check_for_updates();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while w.get_update_check_busy() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+                app.ui_state.borrow_mut().updater.poll(w);
+            }
+            assert_eq!(w.get_update_dialog_mode(), 3);
+            assert_eq!(w.get_update_error_title().as_str(), "Check failed");
+            dispatch_key(w, slint::platform::Key::Escape);
+            assert_eq!(w.get_update_dialog_mode(), 0);
+
+            // Manual check against same version reports up to date without modal
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = r#"{"tag_name":"v1.0.2","draft":false,"prerelease":false,"assets":[]}"#;
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).is_err() || hdr.trim().is_empty() {
+                        break;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(body.as_bytes()).unwrap();
+            });
+
+            {
+                let mut st = app.ui_state.borrow_mut();
+                st.updater = UpdateController::with_test_config(
+                    "1.0.2",
+                    format!("http://{addr}/latest"),
+                    PlatformTarget::WINDOWS_X86_64,
+                    app._tmp.path().to_path_buf(),
+                    app._tmp.path().join("updates"),
+                );
+                st.updater.sync_to_ui(w);
+            }
+            w.invoke_check_for_updates();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while w.get_update_check_busy() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+                app.ui_state.borrow_mut().updater.poll(w);
+            }
+            server.join().unwrap();
+
+            assert_eq!(w.get_update_dialog_mode(), 0);
+            assert_eq!(w.get_update_status_kind(), 2);
+            assert_eq!(w.get_update_status_title().as_str(), "You’re up to date");
+            assert_eq!(
+                w.get_update_status_subtitle().as_str(),
+                "Last checked just now"
+            );
         });
     }
 }
