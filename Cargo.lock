@@ -3274,7 +3274,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "musicspin-app"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "i-slint-backend-testing",
  "image",
@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "musicspin-cli"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "clap",
  "musicspin-core",
@@ -3302,7 +3302,7 @@ dependencies = [
 
 [[package]]
 name = "musicspin-core"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "cpal",
