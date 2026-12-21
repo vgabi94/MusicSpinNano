@@ -19,7 +19,7 @@ MusicSpinNano itself is licensed under the GNU GPL, version 3 or later (see `LIC
 | [clap](https://github.com/clap-rs/clap) 4 | MIT OR Apache-2.0 | Compiled into `music-spin-nano` (command-line parser) |
 | [serde](https://serde.rs) / [serde_json](https://github.com/serde-rs/json) 1 | MIT OR Apache-2.0 | Compiled into `musicspin-nano` and `music-spin-nano` (settings, IPC, MCP) |
 | [chrono](https://github.com/chronotope/chrono) 0.4, [rand](https://github.com/rust-random/rand) 0.9, [thiserror](https://github.com/dtolnay/thiserror) 2, [uuid](https://github.com/uuid-rs/uuid) 1, [walkdir](https://github.com/BurntSushi/walkdir) 2 | MIT OR Apache-2.0 (walkdir: Unlicense/MIT) | Compiled into `musicspin-nano` and `music-spin-nano` |
-| [ureq](https://github.com/algesten/ureq) 3, [rustls](https://github.com/rustls/rustls) 0.23, [sha2](https://github.com/RustCrypto/hashes) 0.10, [flate2](https://github.com/rust-lang/flate2-rs) 1, [tar](https://github.com/alexcrichton/tar-rs) 0.4, [zip](https://github.com/zip-rs/zip2) 2 | MIT OR Apache-2.0 (rustls: Apache-2.0 OR ISC OR MIT; zip: MIT) | Compiled into `musicspin-nano` (GitHub Releases auto-updater & SHA-256 verification) |
+| [ureq](https://github.com/algesten/ureq) 3, [rustls](https://github.com/rustls/rustls) 0.23, [sha2](https://github.com/RustCrypto/hashes) 0.10, [flate2](https://github.com/rust-lang/flate2-rs) 1, [tar](https://github.com/alexcrichton/tar-rs) 0.4, [zip](https://github.com/zip-rs/zip2) 9 | MIT OR Apache-2.0 (rustls: Apache-2.0 OR ISC OR MIT; zip: MIT) | Compiled into `musicspin-nano` (GitHub Releases auto-updater & SHA-256 verification) |
 
 ## Licensing notes
 
