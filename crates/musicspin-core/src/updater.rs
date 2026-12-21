@@ -860,14 +860,18 @@ fn extract_zip_safely(archive_path: &Path, staging_dir: &Path) -> Result<(), Upd
             .by_index(i)
             .map_err(|e| UpdateError::ExtractionFailed(e.to_string()))?;
 
+        let entry_name = entry
+            .name()
+            .map_err(|e| UpdateError::ExtractionFailed(e.to_string()))?
+            .into_owned();
+
         if entry.is_symlink() {
             return Err(UpdateError::ExtractionFailed(format!(
-                "archive contains disallowed symlink '{}'",
-                entry.name()
+                "archive contains disallowed symlink '{entry_name}'"
             )));
         }
 
-        let Some(rel_path) = normalize_archive_rel_path(entry.name())? else {
+        let Some(rel_path) = normalize_archive_rel_path(&entry_name)? else {
             continue;
         };
         let dest = staging_dir.join(&rel_path);
