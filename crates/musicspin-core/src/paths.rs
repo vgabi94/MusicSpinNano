@@ -2,17 +2,22 @@ use std::path::{Path, PathBuf};
 
 /// Portable data directory stored alongside the executable (`<exe_dir>/.usrdata`).
 pub const PORTABLE_DATA_DIR_NAME: &str = ".usrdata";
-/// Portable skins directory stored alongside the executable (`<exe_dir>/skins`).
+/// Skins subfolder name, used for bundled stock skins (`<exe_dir>/skins`) and
+/// user custom skins (`<data_dir>/skins`, i.e. `<exe_dir>/.usrdata/skins` by default).
 pub const SKINS_DIR_NAME: &str = "skins";
 
 #[derive(Debug, Clone)]
 pub struct DataDirectory {
     root: PathBuf,
+    exe_dir: Option<PathBuf>,
 }
 
 impl DataDirectory {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            exe_dir: None,
+        }
     }
 
     /// Resolves the active data directory (strictly portable — never writes to OS AppData):
@@ -34,19 +39,19 @@ impl DataDirectory {
         env_dir: Option<&str>,
         exe_dir: Option<&Path>,
     ) -> Self {
-        if let Some(path) = override_path {
-            return Self::new(path);
+        let root = if let Some(path) = override_path {
+            path
+        } else if let Some(raw_env) = env_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            PathBuf::from(raw_env)
+        } else if let Some(dir) = exe_dir {
+            dir.join(PORTABLE_DATA_DIR_NAME)
+        } else {
+            PathBuf::from(PORTABLE_DATA_DIR_NAME)
+        };
+        Self {
+            root,
+            exe_dir: exe_dir.map(Path::to_path_buf),
         }
-        if let Some(raw_env) = env_dir {
-            let trimmed = raw_env.trim();
-            if !trimmed.is_empty() {
-                return Self::new(PathBuf::from(trimmed));
-            }
-        }
-        if let Some(dir) = exe_dir {
-            return Self::new(dir.join(PORTABLE_DATA_DIR_NAME));
-        }
-        Self::new(PathBuf::from(PORTABLE_DATA_DIR_NAME))
     }
 
     pub fn root(&self) -> &Path {
@@ -90,19 +95,27 @@ impl DataDirectory {
         self.root.join("updates")
     }
 
-    /// Skins folder for portable CD player skins.
-    /// When running from the default `<exe_dir>/.usrdata`, skins live right next to the
-    /// executable at `<exe_dir>/skins`. When using an explicit `--data-dir`, skins live inside
-    /// `<data_dir>/skins`.
-    pub fn skins_dir(&self) -> PathBuf {
-        if self.root.file_name().and_then(|n| n.to_str()) == Some(PORTABLE_DATA_DIR_NAME) {
-            if let Some(parent) = self.root.parent() {
-                if !parent.as_os_str().is_empty() {
-                    return parent.join(SKINS_DIR_NAME);
-                }
-            }
-        }
+    /// User-owned custom skins folder inside the active data directory
+    /// (`<exe_dir>/.usrdata/skins` in default portable mode, or `<data_dir>/skins`
+    /// when `--data-dir` / `MUSICSPIN_NANO_DATA_DIR` is used).
+    pub fn user_skins_dir(&self) -> PathBuf {
         self.root.join(SKINS_DIR_NAME)
+    }
+
+    /// App-owned bundled stock skins folder next to the executable (`<exe_dir>/skins`).
+    /// Falls back cleanly to `<parent_of_.usrdata>/skins` or relative `skins` when no
+    /// executable directory was provided.
+    pub fn bundled_skins_dir(&self) -> PathBuf {
+        if let Some(exe_dir) = &self.exe_dir {
+            return exe_dir.join(SKINS_DIR_NAME);
+        }
+        if self.root.file_name().and_then(|n| n.to_str()) == Some(PORTABLE_DATA_DIR_NAME)
+            && let Some(parent) = self.root.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            return parent.join(SKINS_DIR_NAME);
+        }
+        PathBuf::from(SKINS_DIR_NAME)
     }
 }
 
@@ -117,36 +130,59 @@ mod tests {
         let explicit = tmp.path().join("explicit-override");
         let env_custom = tmp.path().join("from-env");
 
-        // 1. Explicit override wins over env and exe_dir
+        // 1. Explicit override wins over env and exe_dir; bundled skins still resolve next to exe
         let d1 = DataDirectory::resolve_with_inputs(
             Some(explicit.clone()),
             Some(env_custom.to_str().unwrap()),
             Some(&exe_dir),
         );
         assert_eq!(d1.root(), explicit.as_path());
-        assert_eq!(d1.skins_dir(), explicit.join("skins"));
+        assert_eq!(d1.user_skins_dir(), explicit.join(SKINS_DIR_NAME));
+        assert_eq!(d1.bundled_skins_dir(), exe_dir.join(SKINS_DIR_NAME));
 
-        // 2. Non-empty env var wins over exe_dir
+        // 2. Non-empty env var wins over exe_dir; bundled skins still resolve next to exe
         let d2 = DataDirectory::resolve_with_inputs(
             None,
             Some(&format!("  {}  ", env_custom.display())),
             Some(&exe_dir),
         );
         assert_eq!(d2.root(), env_custom.as_path());
+        assert_eq!(d2.user_skins_dir(), env_custom.join(SKINS_DIR_NAME));
+        assert_eq!(d2.bundled_skins_dir(), exe_dir.join(SKINS_DIR_NAME));
 
         // 3. Whitespace-only env falls through directly to <exe_dir>/.usrdata (never OS AppData!)
         let d3 = DataDirectory::resolve_with_inputs(None, Some("   "), Some(&exe_dir));
         assert_eq!(d3.root(), exe_dir.join(PORTABLE_DATA_DIR_NAME).as_path());
-        assert_eq!(d3.skins_dir(), exe_dir.join(SKINS_DIR_NAME));
+        assert_eq!(
+            d3.user_skins_dir(),
+            exe_dir.join(PORTABLE_DATA_DIR_NAME).join(SKINS_DIR_NAME)
+        );
+        assert_eq!(d3.bundled_skins_dir(), exe_dir.join(SKINS_DIR_NAME));
 
         // 4. Plain default with no env/override uses <exe_dir>/.usrdata even before folder exists
         let d4 = DataDirectory::resolve_with_inputs(None, None, Some(&exe_dir));
         assert_eq!(d4.root(), exe_dir.join(PORTABLE_DATA_DIR_NAME).as_path());
-        assert_eq!(d4.skins_dir(), exe_dir.join(SKINS_DIR_NAME));
+        assert_eq!(
+            d4.user_skins_dir(),
+            exe_dir.join(PORTABLE_DATA_DIR_NAME).join(SKINS_DIR_NAME)
+        );
+        assert_eq!(d4.bundled_skins_dir(), exe_dir.join(SKINS_DIR_NAME));
 
-        // 5. Fallback when exe_dir is unavailable is relative .usrdata
+        // 5. Fallback when exe_dir is unavailable is relative .usrdata and relative skins
         let d5 = DataDirectory::resolve_with_inputs(None, None, None);
         assert_eq!(d5.root(), Path::new(PORTABLE_DATA_DIR_NAME));
-        assert_eq!(d5.skins_dir(), PathBuf::from(PORTABLE_DATA_DIR_NAME).join(SKINS_DIR_NAME));
+        assert_eq!(
+            d5.user_skins_dir(),
+            PathBuf::from(PORTABLE_DATA_DIR_NAME).join(SKINS_DIR_NAME)
+        );
+        assert_eq!(d5.bundled_skins_dir(), PathBuf::from(SKINS_DIR_NAME));
+
+        // 6. Direct construction from <exe_dir>/.usrdata derives bundled_skins_dir from parent
+        let d6 = DataDirectory::new(exe_dir.join(PORTABLE_DATA_DIR_NAME));
+        assert_eq!(
+            d6.user_skins_dir(),
+            exe_dir.join(PORTABLE_DATA_DIR_NAME).join(SKINS_DIR_NAME)
+        );
+        assert_eq!(d6.bundled_skins_dir(), exe_dir.join(SKINS_DIR_NAME));
     }
 }

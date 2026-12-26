@@ -348,7 +348,7 @@ export component SettingsDialog inherits Rectangle {
                                     sk-dir-ta := TouchArea {
                                         clicked => { root.open-skins-folder(); }
                                         changed has-hover => {
-                                            root.hover-info-text = self.has-hover ? "Open portable skins folder" : "";
+                                            root.hover-info-text = self.has-hover ? "Open custom skins folder (.usrdata/skins)" : "";
                                         }
                                     }
                                 }
@@ -369,7 +369,7 @@ export component SettingsDialog inherits Rectangle {
                                     sk-rld-ta := TouchArea {
                                         clicked => { root.reload-skins(); }
                                         changed has-hover => {
-                                            root.hover-info-text = self.has-hover ? "Reload skins from skins/ folder" : "";
+                                            root.hover-info-text = self.has-hover ? "Reload skins from .usrdata/skins & skins/" : "";
                                         }
                                     }
                                 }

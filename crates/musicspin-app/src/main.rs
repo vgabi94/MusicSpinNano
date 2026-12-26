@@ -691,7 +691,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cached_fav_rows: Vec::new(),
         favs_window: (0, 0),
         favs_scroll_y: 0.0,
-        skins_dir: data_dir.skins_dir(),
+        skins_dir: data_dir.user_skins_dir(),
         available_skins: discover_skins_from_dirs(&skin_search_dirs(&data_dir)),
         radio_builder: RadioBuilderState::default(),
         recent_stations_cache: Vec::new(),
@@ -4537,17 +4537,32 @@ fn format_duration_long(seconds: f64) -> String {
     }
 }
 
+fn same_skin_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn push_skin_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    dirs.retain(|existing| !same_skin_dir(existing, &dir));
+    dirs.push(dir);
+}
+
 fn skin_search_dirs(data_dir: &DataDirectory) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let portable_skins = data_dir.skins_dir();
     #[cfg(debug_assertions)]
     {
         let repo_skins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skins");
-        if repo_skins.is_dir() && repo_skins != portable_skins {
-            dirs.push(repo_skins);
+        if repo_skins.is_dir() {
+            push_skin_dir(&mut dirs, repo_skins);
         }
     }
-    dirs.push(portable_skins);
+    push_skin_dir(&mut dirs, data_dir.bundled_skins_dir());
+    push_skin_dir(&mut dirs, data_dir.user_skins_dir());
     dirs
 }
 
@@ -5273,6 +5288,116 @@ mod tests {
     }
 
     #[test]
+    fn skin_search_dirs_discovers_and_prioritizes_user_skins_over_bundled() {
+        const MINIMAL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 264 170"><rect width="264" height="170"/></svg>"#;
+
+        let write_skin = |root: &Path, id: &str, name: &str, diameter: f32| {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("skin.json"),
+                format!(
+                    r#"{{
+                        "schema_version": 1,
+                        "id": "{id}",
+                        "name": "{name}",
+                        "disc": {{ "center_x": 132, "center_y": 85, "diameter": {diameter} }},
+                        "layers": {{ "base": "base.svg" }}
+                    }}"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join("base.svg"), MINIMAL_SVG).unwrap();
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_dir = tmp.path().join("app");
+        let bundled_dir = exe_dir.join("skins");
+        let user_dir = exe_dir.join(".usrdata").join("skins");
+
+        write_skin(&bundled_dir, "stock-only", "Stock Only Deck", 120.0);
+        write_skin(&bundled_dir, "shared-deck", "Stock Shared Deck", 120.0);
+        write_skin(&user_dir, "user-only", "User Custom Deck", 126.0);
+        write_skin(&user_dir, "shared-deck", "User Override Deck", 132.0);
+
+        let data_dir = DataDirectory::resolve_with_inputs(None, None, Some(&exe_dir));
+        let dirs = skin_search_dirs(&data_dir);
+
+        let bundled_pos = dirs
+            .iter()
+            .position(|d| d == &bundled_dir)
+            .expect("bundled_skins_dir missing");
+        let user_pos = dirs
+            .iter()
+            .position(|d| d == &user_dir)
+            .expect("user_skins_dir missing");
+        assert!(
+            bundled_pos < user_pos,
+            "user_skins_dir must have higher precedence than bundled_skins_dir"
+        );
+
+        let skins = discover_skins_from_dirs(&dirs);
+        let stock_only = find_skin_by_id(&skins, "stock-only").expect("missing bundled skin");
+        assert_eq!(stock_only.name(), "Stock Only Deck");
+
+        let user_only = find_skin_by_id(&skins, "user-only").expect("missing user skin");
+        assert_eq!(user_only.name(), "User Custom Deck");
+
+        let overridden = find_skin_by_id(&skins, "shared-deck").expect("missing overridden skin");
+        assert_eq!(overridden.name(), "User Override Deck");
+        assert_eq!(overridden.manifest.disc.diameter, 132.0);
+
+        // With explicit --data-dir, bundled skins next to exe are still discovered while
+        // custom skins from <data_dir>/skins take highest precedence
+        let custom_data = tmp.path().join("custom-data");
+        let custom_user_dir = custom_data.join("skins");
+        write_skin(
+            &custom_user_dir,
+            "custom-dir-skin",
+            "Custom Data Skin",
+            124.0,
+        );
+        write_skin(
+            &custom_user_dir,
+            "stock-only",
+            "Custom Data Override",
+            130.0,
+        );
+
+        let custom_dd = DataDirectory::resolve_with_inputs(Some(custom_data), None, Some(&exe_dir));
+        let custom_dirs = skin_search_dirs(&custom_dd);
+        let custom_skins = discover_skins_from_dirs(&custom_dirs);
+        assert_eq!(
+            find_skin_by_id(&custom_skins, "custom-dir-skin")
+                .expect("missing --data-dir skin")
+                .name(),
+            "Custom Data Skin"
+        );
+        assert_eq!(
+            find_skin_by_id(&custom_skins, "stock-only")
+                .expect("missing overridden bundled skin")
+                .name(),
+            "Custom Data Override"
+        );
+        assert_eq!(
+            find_skin_by_id(&custom_skins, "shared-deck")
+                .expect("bundled skin should still load under --data-dir")
+                .name(),
+            "Stock Shared Deck"
+        );
+
+        // Deduplication when --data-dir equals <exe_dir> (user_skins_dir == bundled_skins_dir)
+        let same_dd =
+            DataDirectory::resolve_with_inputs(Some(exe_dir.clone()), None, Some(&exe_dir));
+        let same_dirs = skin_search_dirs(&same_dd);
+        assert_eq!(
+            same_dirs.iter().filter(|d| *d == &bundled_dir).count(),
+            1,
+            "duplicate skin dir should be deduplicated"
+        );
+    }
+
+    #[test]
     fn radio_builder_state_workflow_chips_facets_flags_and_errors() {
         let mk = |id: &str, title: &str, artist: &str, genre: &str, year: i32, fmt: &str, hi_res: bool| {
             let path = format!("/music/{id}.{fmt}");
@@ -5767,7 +5892,7 @@ mod tests {
                 cached_fav_rows: Vec::new(),
                 favs_window: (0, 0),
                 favs_scroll_y: 0.0,
-                skins_dir: data_dir.skins_dir(),
+                skins_dir: data_dir.user_skins_dir(),
                 available_skins: discover_skins_from_dirs(&[Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../skins")]),
                 radio_builder: RadioBuilderState::default(),
@@ -6340,15 +6465,18 @@ mod tests {
             let persisted = AppSettings::load(&app.settings_path).unwrap();
             assert!(!persisted.check_updates_at_startup);
 
-            // Set up a mock portable install dir with user data and custom skin
+            // Set up a mock portable install dir with user data, bundled skin, and custom skin in .usrdata/skins
             let portable = app._tmp.path().join("portable-install");
             let usrdata = portable.join(".usrdata");
-            let custom_skin = portable.join("skins").join("custom-vinyl");
+            let bundled_skin = portable.join("skins").join("cd-graphite-square");
+            let user_custom_skin = usrdata.join("skins").join("custom-vinyl");
             std::fs::create_dir_all(&usrdata).unwrap();
-            std::fs::create_dir_all(&custom_skin).unwrap();
+            std::fs::create_dir_all(&bundled_skin).unwrap();
+            std::fs::create_dir_all(&user_custom_skin).unwrap();
             std::fs::write(portable.join("musicspin-nano.exe"), b"old-binary-1.0.2").unwrap();
+            std::fs::write(bundled_skin.join("base.svg"), b"<svg>old-bundled</svg>").unwrap();
             std::fs::write(usrdata.join("settings.json"), r#"{"Theme":"dark"}"#).unwrap();
-            std::fs::write(custom_skin.join("base.svg"), b"<svg>custom</svg>").unwrap();
+            std::fs::write(user_custom_skin.join("base.svg"), b"<svg>custom</svg>").unwrap();
 
             // Build mock ZIP release archive
             let mut zip_buf = Cursor::new(Vec::new());
@@ -6358,6 +6486,9 @@ mod tests {
                 zw.start_file(r"musicspin-nano\musicspin-nano.exe", opts)
                     .unwrap();
                 zw.write_all(b"new-binary-1.0.3").unwrap();
+                zw.start_file(r"musicspin-nano\skins\cd-graphite-square\base.svg", opts)
+                    .unwrap();
+                zw.write_all(b"<svg>new-bundled</svg>").unwrap();
                 zw.finish().unwrap();
             }
             let zip_bytes = zip_buf.into_inner();
@@ -6486,11 +6617,15 @@ mod tests {
                 b"new-binary-1.0.3"
             );
             assert_eq!(
+                std::fs::read(bundled_skin.join("base.svg")).unwrap(),
+                b"<svg>new-bundled</svg>"
+            );
+            assert_eq!(
                 std::fs::read_to_string(usrdata.join("settings.json")).unwrap(),
                 r#"{"Theme":"dark"}"#
             );
             assert_eq!(
-                std::fs::read(custom_skin.join("base.svg")).unwrap(),
+                std::fs::read(user_custom_skin.join("base.svg")).unwrap(),
                 b"<svg>custom</svg>"
             );
 

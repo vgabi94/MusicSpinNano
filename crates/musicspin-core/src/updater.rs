@@ -993,7 +993,8 @@ enum AppliedOp {
 }
 
 /// Applies all files from `staging_dir` into `install_dir` transactionally.
-/// - Preserves `<install_dir>/.usrdata/` and any custom user files in `<install_dir>/skins/`.
+/// - Preserves `<install_dir>/.usrdata/` (including `.usrdata/skins/`) and any legacy
+///   custom user files in `<install_dir>/skins/`.
 /// - Uses same-filesystem backup inside `<install_dir>/.musicspin-update-backup/` so running
 ///   Windows executables can be atomically renamed aside and replaced.
 /// - Rolls back every applied file in reverse order if any step fails.
@@ -1423,6 +1424,9 @@ mod tests {
         assert!(normalize_archive_rel_path("/etc/passwd").is_err());
         assert!(normalize_archive_rel_path("C:\\Windows\\evil.exe").is_err());
         assert!(normalize_archive_rel_path("musicspin-nano/.usrdata/settings.json").is_err());
+        assert!(
+            normalize_archive_rel_path("musicspin-nano/.usrdata/skins/custom/base.svg").is_err()
+        );
         assert!(normalize_archive_rel_path(".usrdata/library.db").is_err());
     }
 
@@ -1432,19 +1436,33 @@ mod tests {
         let install_dir = tmp.path().join("portable");
         let usrdata = install_dir.join(".usrdata");
         let updates_dir = usrdata.join("updates");
-        let custom_skin_dir = install_dir.join("skins").join("my-custom-skin");
+        let user_custom_skin_dir = usrdata.join("skins").join("my-custom-skin");
+        let user_override_skin_dir = usrdata.join("skins").join("cd-graphite-square");
+        let legacy_custom_skin_dir = install_dir.join("skins").join("legacy-custom-skin");
         let bundled_skin_dir = install_dir.join("skins").join("cd-graphite-square");
 
         fs::create_dir_all(&usrdata).unwrap();
-        fs::create_dir_all(&custom_skin_dir).unwrap();
+        fs::create_dir_all(&user_custom_skin_dir).unwrap();
+        fs::create_dir_all(&user_override_skin_dir).unwrap();
+        fs::create_dir_all(&legacy_custom_skin_dir).unwrap();
         fs::create_dir_all(&bundled_skin_dir).unwrap();
 
         fs::write(install_dir.join("musicspin-nano.exe"), b"old-app-v1.0.2").unwrap();
         fs::write(install_dir.join("music-spin-nano.exe"), b"old-cli-v1.0.2").unwrap();
         fs::write(bundled_skin_dir.join("base.svg"), b"<svg>old</svg>").unwrap();
         fs::write(
-            custom_skin_dir.join("base.svg"),
+            user_custom_skin_dir.join("base.svg"),
             b"<svg>custom-user-skin</svg>",
+        )
+        .unwrap();
+        fs::write(
+            user_override_skin_dir.join("base.svg"),
+            b"<svg>user-graphite-override</svg>",
+        )
+        .unwrap();
+        fs::write(
+            legacy_custom_skin_dir.join("base.svg"),
+            b"<svg>legacy-custom-skin</svg>",
         )
         .unwrap();
         fs::write(usrdata.join("settings.json"), r#"{"Theme":"light"}"#).unwrap();
@@ -1586,7 +1604,7 @@ mod tests {
             "Updated README"
         );
 
-        // User data, library/playlists, settings, and custom skins are preserved untouched!
+        // User data, library/playlists, settings, and custom skins (.usrdata/skins and legacy) are preserved untouched!
         assert_eq!(
             fs::read_to_string(usrdata.join("settings.json")).unwrap(),
             r#"{"Theme":"light"}"#
@@ -1596,8 +1614,16 @@ mod tests {
             b"sqlite-user-library-and-playlists"
         );
         assert_eq!(
-            fs::read(custom_skin_dir.join("base.svg")).unwrap(),
+            fs::read(user_custom_skin_dir.join("base.svg")).unwrap(),
             b"<svg>custom-user-skin</svg>"
+        );
+        assert_eq!(
+            fs::read(user_override_skin_dir.join("base.svg")).unwrap(),
+            b"<svg>user-graphite-override</svg>"
+        );
+        assert_eq!(
+            fs::read(legacy_custom_skin_dir.join("base.svg")).unwrap(),
+            b"<svg>legacy-custom-skin</svg>"
         );
     }
 
