@@ -2,14 +2,12 @@
 
 [![CI status](https://github.com/vgabi94/MusicSpinNano/actions/workflows/ci.yml/badge.svg)](https://github.com/vgabi94/MusicSpinNano/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/vgabi94/MusicSpinNano?label=release)](https://github.com/vgabi94/MusicSpinNano/releases)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](#license)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![Windows, macOS and Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-555555)](#build--test)
 
 **MusicSpinNano** is a lightweight, offline, hi-res local music player written in Rust with a [Slint](https://slint.dev) desktop UI (`musicspin-nano`), a full command-line interface (`music-spin-nano`), and a built-in stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server (`music-spin-nano mcp`) for AI agents.
 
 Every interface shares the same SQLite library, settings, queue, and live playback session. Start an album from your terminal or an AI agent, control it from OS media keys or the system tray, and seamlessly take over in the desktop turntable window (or vice versa).
-
----
 
 ## Screenshots
 
@@ -24,8 +22,6 @@ Every interface shares the same SQLite library, settings, queue, and live playba
 | 10-Band Graphic Equalizer | Compact Mode · Titanium & Brass Skin |
 | :---: | :---: |
 | <img src="docs/screenshots/player-dark-equalizer.png" alt="10-band graphic equalizer overlay with automatic headroom" width="420" /> | <img src="docs/screenshots/player-compact-skin.png" alt="Compact mini-player mode with Titanium and Brass CD player skin" height="287" /> |
-
----
 
 ## Highlights
 
@@ -44,8 +40,6 @@ Every interface shares the same SQLite library, settings, queue, and live playba
 - **Single live session:** Starting playback from the CLI or MCP spawns a detached background player (with optional system tray and configurable `--idle-timeout`, default 30 minutes). Opening the desktop app automatically hands over the running queue and position.
 - **Built-in MCP server:** `music-spin-nano mcp` exposes 44 JSON-RPC 2.0 tools over stdio for library search, playback, queue editing, playlists, radio, equalizer, normalization, and settings.
 
----
-
 ## Workspace Layout
 
 | Crate | Binary / Library | Description |
@@ -53,8 +47,6 @@ Every interface shares the same SQLite library, settings, queue, and live playba
 | `crates/musicspin-core` | `musicspin_core` | Audio engine, DSP (EQ, ReplayGain, EBU R128), SQLite library, cover/accent extraction, playlists, radio, IPC, OS media controls |
 | `crates/musicspin-app` | `musicspin-nano` | Slint desktop GUI + lightweight `--tray` companion process |
 | `crates/musicspin-cli` | `music-spin-nano` | CLI, headless `serve` daemon, and stdio MCP server |
-
----
 
 ## Build & Test
 
@@ -78,8 +70,6 @@ Release binaries are written to:
 - `target/release/musicspin-nano` (`.exe` on Windows)
 - `target/release/music-spin-nano` (`.exe` on Windows)
 
----
-
 ## Portable Mode, Data Directory & Skins
 
 MusicSpinNano is **portable by default** and never writes to OS application data folders (`%APPDATA%`, `%LOCALAPPDATA%`, `~/.config`, or `~/Library`). All user data (`library.db`, `settings.json`, `stations.json`, `queue.json`, `covers/`, `skins/`, `ipc.json`) lives strictly inside the data directory:
@@ -89,8 +79,6 @@ MusicSpinNano is **portable by default** and never writes to OS application data
 3. **Default portable directory:** `<exe_dir>/.usrdata` alongside `musicspin-nano` and `music-spin-nano`
 
 Bundled stock SVG CD player skins ship in `<exe_dir>/skins/` (app-owned and replaced on update). Place custom SVG skins and overrides in `<data_dir>/skins/<skin-id>/` (`.usrdata/skins/<skin-id>/` in default portable mode; `skin.json` + `base.svg`, optional `sheen.svg` and `lid.svg`). Custom skins in `.usrdata/skins/` are preserved across updates and override bundled skins with the same `id`. See [skins/README.md](skins/README.md) for the manifest format and live reload workflow.
-
----
 
 ## CLI Quick Reference
 
@@ -132,8 +120,6 @@ music-spin-nano radio start --station "Hi-Res Jazz"
 music-spin-nano serve --ipc --idle-timeout 1800
 ```
 
----
-
 ## MCP Configuration for AI Agents
 
 Point any MCP-compatible client at `music-spin-nano` with the `mcp` subcommand:
@@ -159,13 +145,6 @@ claude mcp add musicspin-nano -- /path/to/music-spin-nano mcp
 
 Pass `--data-dir <path>` before `mcp` (or set `MUSICSPIN_NANO_DATA_DIR`) to target a specific library directory.
 
----
+## Development Note
 
-## License
-
-Copyright (C) 2026 Gabriel-Eugen Vaduva.
-
-MusicSpinNano is licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). Combined binaries linked against Slint under its open-source license are distributed under `GPL-3.0-only`.
-
-- [LICENSE](LICENSE): GNU GPL v3 text
-- [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md): Bundled crates, fonts, and license notes
+AI coding agents implemented the codebase under human direction. The project author owns the product design, specification, review, and verification.
