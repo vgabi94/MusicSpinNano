@@ -54,12 +54,9 @@ Requires a recent stable Rust toolchain (edition 2024).
 
 ```bash
 # Run the full test suite (unit + cross-process CLI & MCP integration tests)
-cargo test --workspace
+cargo test --workspace --release
 
-# Build debug binaries
-cargo build --workspace
-
-# Build optimized release binaries (LTO, stripped, no console window for GUI on Windows)
+# Build optimized release binaries (LTO, stripped, no debug/PDB, no console window for GUI on Windows)
 cargo build --workspace --release
 
 # Launch the desktop app

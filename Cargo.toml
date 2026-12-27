@@ -40,52 +40,27 @@ wasapi = "0.16"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
+opt-level = 3
 debug = false
+debug-assertions = false
+overflow-checks = false
+lto = "thin"
+codegen-units = 1
+incremental = false
+strip = "symbols"
 
-[profile.dev.package.symphonia-core]
-opt-level = 2
-[profile.dev.package.symphonia-bundle-flac]
-opt-level = 2
-[profile.dev.package.symphonia-bundle-mp3]
-opt-level = 2
-[profile.dev.package.symphonia-codec-aac]
-opt-level = 2
-[profile.dev.package.symphonia-codec-alac]
-opt-level = 2
-[profile.dev.package.symphonia-codec-pcm]
-opt-level = 2
-[profile.dev.package.symphonia-codec-vorbis]
-opt-level = 2
-[profile.dev.package.symphonia-format-caf]
-opt-level = 2
-[profile.dev.package.symphonia-format-isomp4]
-opt-level = 2
-[profile.dev.package.symphonia-format-mkv]
-opt-level = 2
-[profile.dev.package.symphonia-format-ogg]
-opt-level = 2
-[profile.dev.package.symphonia-format-riff]
-opt-level = 2
-[profile.dev.package.symphonia-utils-xiph]
-opt-level = 2
-[profile.dev.package.rubato]
-opt-level = 2
-[profile.dev.package.image]
-opt-level = 2
-[profile.dev.package.png]
-opt-level = 2
-[profile.dev.package.zune-jpeg]
-opt-level = 2
-[profile.dev.package.flate2]
-opt-level = 2
-[profile.dev.package.lofty]
-opt-level = 2
+[profile.dev.build-override]
+debug = false
+strip = "symbols"
 
 [profile.release]
 opt-level = 3
+debug = false
 lto = "thin"
 codegen-units = 1
+incremental = false
+strip = "symbols"
+
+[profile.release.build-override]
+debug = false
 strip = "symbols"
